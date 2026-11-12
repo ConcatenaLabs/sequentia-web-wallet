@@ -102,6 +102,9 @@ export function mountUserComposer (ctx) {
   const listed = (a) => big(ctx.held(a)) + (ctx.vestingAtoms ? big(ctx.vestingAtoms(a)) : 0n) + (ctx.onItsWay ? big(ctx.onItsWay(a) || 0n) : 0n)
   function payList () { return payAssets(ctx.knownAssets(), listed, S.pay, name) }
   // What is paid starts as the first asset held, in the pickers' order (BTC first when held).
+  // What the balance shows of `a`, which a sentence about "your" amount names (#757); `fallback`
+  // when the page gives no balance.
+  function heldShown (a, fallback) { const h = ctx.held ? big(ctx.held(a) || 0n) : 0n; return h > 0n ? h : big(fallback || 0n) }
   function defaultPay () { const l = payList(); return l.find((a) => big(ctx.held(a)) > 0n) || l.find((a) => ctx.onItsWay && big(ctx.onItsWay(a) || 0n) > 0n) || l[0] }
   function offeredNow () { return S.offered.pay === S.pay ? S.offered.list.filter((a) => a !== S.pay) : [] }
   function getList () {
@@ -160,10 +163,11 @@ export function mountUserComposer (ctx) {
   // (engine.estimate), again a moment after each keystroke and every few seconds while shown.
   function schedule (ms = 350) {
     clearTimeout(S.estTimer)
+    if (paused || !visible()) return
     S.estTimer = setTimeout(() => { estimateNow().catch((e) => console.warn('[user composer] estimate:', e && e.message)) }, ms)
   }
   async function estimateNow () {
-    if (!ctx.engine.estimate || !S.pay || !S.get || S.ticket || S.busy) return
+    if (paused || !visible() || !ctx.engine.estimate || !S.pay || !S.get || S.ticket || S.busy) return
     const typed = S.fixed === 'pay' ? S.amount : S.recv
     const asset = S.fixed === 'pay' ? S.pay : S.get
     let atoms
@@ -218,7 +222,14 @@ export function mountUserComposer (ctx) {
     return b
   }
 
-  function reset () { S.ticket = null; S.choice = null; S.note = ''; S.error = ''; S.moving = false; S.answer = null; S.stays = 0n }
+  let reviewVersion = 0, activeReview = 0, destroyed = false
+  const wallet = () => ctx.tag ? ctx.tag() : 'default'
+  const visible = () => !destroyed && (!ctx.isOpen || ctx.isOpen())
+  function suspend () { paused = true; clearTimeout(S.estTimer); clearTimeout(readyTimer); readyTimer = null }
+  function resume () { paused = false; resumeRetry(); if (!S.busy && !S.ticket) schedule(0) }
+  function invalidate () { clearTimeout(readyTimer); readyTimer = null; pendingRetry = null; readyTries = 0; reviewVersion++ }
+  function destroy () { destroyed = true; invalidate(); clearTimeout(S.timer); clearTimeout(S.estTimer); clearTimeout(S.offeredTimer); closeCard(); closeProgress() }
+  function reset () { invalidate(); S.ticket = null; S.choice = null; S.note = ''; S.error = ''; S.moving = false; S.answer = null; S.stays = 0n }
 
   // "about" beside the amount that follows the price, while it is an estimate.
   function paintAbout () {
@@ -243,6 +254,7 @@ export function mountUserComposer (ctx) {
   }
 
   function render () {
+    paused = false; resumeRetry()
     const r = ctx.root
     if (!S.pay || !S.payChosen) S.pay = defaultPay()
     r.innerHTML = ''
@@ -256,7 +268,7 @@ export function mountUserComposer (ctx) {
     row1.appendChild(chooser('ucPay', payList(), S.pay, (v) => { S.pay = v; S.maxed = false; S.payChosen = true; S.getChosen = false; S.get = null; reset(); render() }))
     const inp = el('input', 'uc-amount'); inp.id = 'ucAmount'; inp.inputMode = 'decimal'; inp.placeholder = USER_WORDS.amount; inp.value = S.amount
     const payAbout = el('span', 'sub uc-about'); payAbout.id = 'ucPayAbout'
-    inp.oninput = () => { S.amount = inp.value; S.fixed = 'pay'; S.maxed = false; S.error = ''; keep(); if (S.ticket) { reset(); paintTicket() } paintValues(); schedule() }
+    inp.oninput = () => { invalidate(); S.amount = inp.value; S.fixed = 'pay'; S.maxed = false; S.error = ''; S.note = ''; paintNote(); keep(); if (S.ticket) { reset(); paintTicket() } paintValues(); schedule() }
     row1.appendChild(payAbout)
     row1.appendChild(inp)
     const payValue = el('div', 'sub uc-value'); payValue.id = 'ucPayValue'
@@ -270,7 +282,7 @@ export function mountUserComposer (ctx) {
     // coins, and the ticket's You pay is that same figure. When one trade cannot take all of it, the
     // amount becomes what goes, and the ticket names what stays (S.maxed and S.maxOf, cleared by
     // anything typed or chosen).
-    max.onclick = () => { const a = big(ctx.held(S.pay) || 0n) + onWay(S.pay); if (a <= 0n) return; S.amount = ctx.fmtAtoms(a, prec(S.pay)); inp.value = S.amount; S.fixed = 'pay'; S.maxed = true; S.maxOf = a; S.maxAgain = false; if (S.ticket) { reset(); paintTicket() } schedule(0) }
+    max.onclick = () => { invalidate(); S.error = ''; S.note = ''; paintNote(); const a = big(ctx.held(S.pay) || 0n) + onWay(S.pay); if (a <= 0n) return; S.amount = ctx.fmtAtoms(a, prec(S.pay)); inp.value = S.amount; S.fixed = 'pay'; S.maxed = true; S.maxOf = a; S.maxAgain = false; if (S.ticket) { reset(); paintTicket() } schedule(0) }
     have.appendChild(max)
     row1.appendChild(have)
     box.appendChild(row1)
@@ -297,7 +309,7 @@ export function mountUserComposer (ctx) {
     // one ("about"); Review's ticket gives the exact amounts.
     const recvAbout = el('span', 'sub uc-about'); recvAbout.id = 'ucRecvAbout'
     row2.appendChild(recvAbout)
-    rin.oninput = () => { S.recv = rin.value; S.fixed = 'receive'; S.maxed = false; S.error = ''; keep(); if (S.ticket) { reset(); paintTicket() } paintValues(); schedule() }
+    rin.oninput = () => { invalidate(); S.recv = rin.value; S.fixed = 'receive'; S.maxed = false; S.error = ''; S.note = ''; paintNote(); keep(); if (S.ticket) { reset(); paintTicket() } paintValues(); schedule() }
     row2.appendChild(rin)
     const recvValue = el('div', 'sub uc-value'); recvValue.id = 'ucRecvValue'
     row2.appendChild(recvValue)
@@ -401,8 +413,10 @@ export function mountUserComposer (ctx) {
     act.appendChild(btn(USER_WORDS.cancel, 'ucCancel', () => { ctx.engine.drop(S.choice); reset(); paintTicket() }, 'ghost'))
   }
 
-  async function review () {
+  async function review ({ quiet = false } = {}) {
     reset()
+    const version = reviewVersion, tag = wallet()
+    const current = () => version === reviewVersion && tag === wallet() && !destroyed
     let atoms
     try { atoms = ctx.parseAtoms(String(S.amount || '').trim(), prec(S.pay)) } catch { atoms = 0n }
     if (!(big(atoms) > 0n)) { S.error = USER_WORDS.enter; paintTicket(); return }
@@ -410,10 +424,12 @@ export function mountUserComposer (ctx) {
     // A wallet still opening (a restore finding what it holds) is waited for, saying so, as a
     // payment waits for it (ctx.opening(say), the page's one wait): the trade is priced once it has
     // opened. One that cannot open says why, in the page's words.
+    activeReview = version
     if (ctx.opening) {
       S.busy = true; paintTicket()
       let why = null
-      try { why = await ctx.opening((t) => { S.note = t; paintTicket() }) } catch (e) { console.warn('[user composer] opening:', e && e.message) }
+      try { why = await ctx.opening((t) => { if (!current()) return; S.note = t; paintTicket() }) } catch (e) { console.warn('[user composer] opening:', e && e.message) }
+      if (!current()) { if (activeReview === version) { S.busy = false; S.note = ''; paintTicket() } return }
       S.note = ''
       if (why) { S.busy = false; S.error = why; paintTicket(); return }
     }
@@ -421,11 +437,12 @@ export function mountUserComposer (ctx) {
     let allOf = null
     // Past the makers' window the wallet may still be checking the price it was given: said so.
     const longTimer = setTimeout(() => { if (S.busy && !S.ticket) { S.pricingLong = true; paintTicket() } }, QUOTE_FIRM_MS + 1000)
-    const withBtc = S.pay === 'BTC' || S.get === 'BTC'
+    const withBtc = !quiet && visible() && (S.pay === 'BTC' || S.get === 'BTC')
     if (withBtc) openProgress(S.pay, S.get)
     try {
       const q = await ctx.engine.quote({ payAsset: S.pay, receiveAsset: S.get, amount: String(atoms),
         onStep: withBtc ? (k) => paintProgress(k) : null })
+      if (!current()) { if (q.ok) ctx.engine.drop(q.choice); return }
       if (withBtc && q.ok) paintProgress('priced')
       if (q.ok) {
         S.ticket = q.ticket; S.choice = q.choice; S.moving = !!q.moving
@@ -445,7 +462,7 @@ export function mountUserComposer (ctx) {
       // Max asked for all of it and no trade takes that much: what emptying the coins the wallet
       // can pay from pays in all (the engine's `all`, the fees in) is priced, once.
       else if (q.why === 'own-short' && q.all && S.maxed && !S.maxAgain && S.fixed === 'pay' && big(q.all) < big(atoms)) { S.maxAgain = true; allOf = big(q.all) }
-      else S.error = q.why === 'vesting' ? USER_WORDS.notVested(show(big(q.atoms), prec(S.pay)), name(S.pay), q.vests) : q.why === 'no-funds' ? USER_WORDS.noFunds(name(S.pay)) : q.why === 'not-ready' ? USER_WORDS.notReady(name(S.pay), q.soon) : q.why === 'redoing' ? USER_WORDS.redoing(name(S.pay)) : q.why === 'busy' ? USER_WORDS.busy(name(S.pay)) : q.why === 'freeing' ? USER_WORDS.freeing(name(S.pay), q.soon) : q.why === 'readying' ? USER_WORDS.readying(name(S.pay), q.soon) : q.why === 'restoring' ? USER_WORDS.restoring : q.why === 'part-ready' ? USER_WORDS.moreThanHeld(amt(S.pay, q.ready)) : q.why === 'too-small' ? USER_WORDS.tooSmall
+      else S.error = q.why === 'vesting' ? USER_WORDS.notVested(show(big(q.atoms), prec(S.pay)), name(S.pay), q.vests) : q.why === 'no-funds' ? USER_WORDS.noFunds(name(S.pay)) : q.why === 'not-ready' ? USER_WORDS.notReady(name(S.pay), q.soon) : q.why === 'redoing' ? USER_WORDS.redoing(name(S.pay)) : q.why === 'busy' ? USER_WORDS.busy(name(S.pay)) : q.why === 'freeing' ? USER_WORDS.freeing(name(S.pay), q.soon) : q.why === 'readying' ? USER_WORDS.readying(name(S.pay), q.soon) : q.why === 'restoring' ? USER_WORDS.restoring : q.why === 'part-ready' ? (big(atoms) > heldShown(S.pay, q.ready) ? USER_WORDS.moreThanHeld(amt(S.pay, heldShown(S.pay, q.ready))) : USER_WORDS.notReady(name(S.pay), q.soon)) : q.why === 'too-small' ? USER_WORDS.tooSmall
         : q.why === 'own-short' ? USER_WORDS.ownShort(amt(S.pay, q.most))
         : q.why === 'no-firm-offer' ? USER_WORDS.noFirmOffer
         : q.why === 'wallet-busy' ? USER_WORDS.walletBusy
@@ -463,14 +480,18 @@ export function mountUserComposer (ctx) {
       // comes once that one is paid.
       if (!q.ok && (q.why === 'readying' || q.why === 'btc-moving' || q.why === 'btc-ahead')) readyAgain()
       else if (!q.ok && q.again) readyAgain(OFFERED_AGAIN_EVERY_MS, false)
+      // No maker confirmed a price in time, or the wallet was finishing something it started: asked
+      // again by itself, for as long as the screen is open and nothing typed changed, as its words say.
+      else if (!q.ok && (q.why === 'no-firm-offer' || q.why === 'wallet-busy')) readyAgain(READY_RETRY_MS, false)
     } catch (e) {
+      if (!current()) return
       console.warn('[user composer] quote:', e && e.message)
       S.error = USER_WORDS.notOffered(name(S.get), name(S.pay))
     } finally { clearTimeout(longTimer); S.busy = false; S.pricingLong = false; closeProgress(); paintTicket() }
     if (allOf != null) {
       S.amount = ctx.fmtAtoms(allOf, prec(S.pay))
       const i = ctx.root.querySelector('#ucAmount'); if (i) i.value = S.amount
-      return review()
+      return review({ quiet })
     }
   }
 
@@ -524,15 +545,26 @@ export function mountUserComposer (ctx) {
     c.appendChild(ol)
   }
 
-  let readyTimer = null, readyTries = 0
+  let readyTimer = null, readyTries = 0, pendingRetry = null, paused = false
+  const retryInputs = () => `${S.pay}|${S.get}|${S.fixed}|${S.fixed === 'receive' ? S.recv : S.amount}`
   function readyAgain (ms = READY_RETRY_MS, counted = true) {
-    const asked = `${S.pay}|${S.get}|${S.amount}`
-    clearTimeout(readyTimer)
+    clearTimeout(readyTimer); readyTimer = null
     if (counted && ++readyTries > READY_TRIES) { readyTries = 0; return }
+    pendingRetry = { asked: retryInputs(), tag: wallet(), version: reviewVersion, ms }
+    resumeRetry()
+  }
+  function resumeRetry () {
+    const retry = pendingRetry
+    if (!retry || readyTimer != null || paused || !visible()) return
+    if (retry.tag !== wallet() || retry.version !== reviewVersion || retry.asked !== retryInputs()) { pendingRetry = null; readyTries = 0; return }
     readyTimer = setTimeout(() => {
-      if (`${S.pay}|${S.get}|${S.amount}` !== asked || S.busy || S.ticket) { readyTries = 0; return }
-      review()
-    }, ms)
+      readyTimer = null
+      if (pendingRetry !== retry || paused || !visible()) return
+      if (retry.tag !== wallet() || retry.version !== reviewVersion || retry.asked !== retryInputs() || S.ticket) { pendingRetry = null; readyTries = 0; return }
+      if (S.busy) { resumeRetry(); return }
+      pendingRetry = null
+      return review({ quiet: true })
+    }, retry.ms)
   }
 
   // Trade: the step is taken in the background. If it is not done within CONFIRM_SHOWN_MS, the
@@ -558,7 +590,7 @@ export function mountUserComposer (ctx) {
       // A trade refused at once is said here, under the button: no notice repeats it.
       seenEnds()
       // A price no longer held is priced again, and shown before anything is signed.
-      if (e && e.code === 'lapsed') { reset(); S.note = USER_WORDS.priceMoved; S.busy = false; await review(); S.note = S.ticket ? USER_WORDS.priceMoved : S.note; paintTicket(); return }
+      if (e && e.code === 'lapsed') { reset(); S.note = USER_WORDS.priceMoved; S.busy = false; await review({ quiet: true }); S.note = S.ticket ? USER_WORDS.priceMoved : S.note; paintTicket(); return }
       // A record the browser has no room to keep refuses the trade before anything is signed: said as it is.
       reset(); S.error = e && e.code === 'storage-full' ? e.message : /require-checkpoint-exit/.test(String((e && e.message) || '')) ? USER_WORDS.notYet : USER_WORDS.failed
     } finally { S.busy = false; paintTicket(); paintTrades(); follow() }
@@ -681,8 +713,22 @@ export function mountUserComposer (ctx) {
       const a = el('a', null, k.text); a.href = k.href; a.target = '_blank'; a.rel = 'noopener'
       line(USER_WORDS.txOn(k.chain), a, 'mono')
     }
+    // A trade that came back because the price moved while it waited: the price now, which the
+    // person can take from here (the composer asks firm terms for it, as Review does) (#758).
+    const nt = r.state === 'returned' && r.newTicket && r.newTicket.amountOut ? r.newTicket : null
+    if (nt) line(USER_WORDS.priceNow, `${amt(nt.payAsset, nt.amountIn)} → ${amt(nt.receiveAsset, nt.amountOut)}`, 'uc-new-price').id = 'ucNewPrice'
     const act = el('div', 'row'); act.style.marginTop = '16px'
-    const close = el('button', 'primary', USER_WORDS.done); close.type = 'button'; close.onclick = closeCard; act.appendChild(close)
+    if (nt) {
+      const b = el('button', 'primary', USER_WORDS.takeNewPrice); b.type = 'button'; b.id = 'ucTakeNewPrice'
+      b.onclick = () => {
+        closeCard(); reset()
+        Object.assign(S, { pay: nt.payAsset, get: nt.receiveAsset, payChosen: true, getChosen: true, maxed: false, maxAgain: false, fixed: 'pay', amount: ctx.fmtAtoms(big(nt.amountIn), prec(nt.payAsset)), recv: '', error: '' })
+        if (ctx.openTrade) ctx.openTrade()
+        render(); review()
+      }
+      act.appendChild(b)
+    }
+    const close = el('button', nt ? 'ghost' : 'primary', USER_WORDS.done); close.type = 'button'; close.onclick = closeCard; act.appendChild(close)
     if (ctx.openHistory) { const h = el('button', 'ghost', USER_WORDS.viewHistory); h.type = 'button'; h.onclick = () => { closeCard(); ctx.openHistory() }; act.appendChild(h) }
     c.appendChild(act)
   }
@@ -731,5 +777,5 @@ export function mountUserComposer (ctx) {
     S.timer = setTimeout(follow, followFast(openRecs) ? (ctx.followMs || 4000) : (ctx.followSlowMs || FOLLOW_SLOW_MS))
   }
 
-  return { render, follow, state: S, paintHave }
+  return { render, follow, state: S, paintHave, suspend, resume, destroy }
 }

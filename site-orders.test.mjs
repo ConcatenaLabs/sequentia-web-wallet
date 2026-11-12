@@ -2,7 +2,7 @@
 // placement, against fakes; the engine and the library are driven live by the browser drives.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { makeSiteOrders, readParams, readOptions, restTerms, meetsLimit, SITE_WORDS, ORDER_FEATURES } from './site-orders.js'
+import { makeSiteOrders, readParams, readOptions, restTerms, meetsLimit, SITE_WORDS, ORDER_FEATURES, SITE_PRICE_AGAIN_MS } from './site-orders.js'
 import { forbiddenIn, USER_WORDS } from './user-trade.js'
 
 const B = 'bb'.repeat(32), Q = 'cc'.repeat(32)
@@ -318,8 +318,8 @@ test('a pair asked again is given up at the Trade tab\'s bound, with its words',
   E.estimate = async () => ({ ok: false, why: 'not-offered', again: true })
   let t = 0
   const S = makeSiteOrders({ engine: E, leaves: L, assetMeta: meta, fmtAtoms, store: mem(), tag: () => 't', now: () => t, wait: async (ms) => { t += ms } })
-  await assert.rejects(S.quote({ type: 'market', base: B, quote: Q, side: 'buy', amount: String(10n ** 8n) }, 'https://s/dex/'), (e) => e.message === USER_WORDS.offeredAgain('GOLD', 'USDX'))
-  assert.ok(t >= 180_000 && t < 190_000, 'asked again for the three minutes the engine counts it offered: ' + t)
+  await assert.rejects(S.quote({ type: 'market', base: B, quote: Q, side: 'buy', amount: String(10n ** 8n) }, 'https://s/dex/'), (e) => e.message === SITE_WORDS.offeredSoon('GOLD', 'USDX'))
+  assert.ok(t === SITE_PRICE_AGAIN_MS, 'asked again for the site retry bound: ' + t)
   // Never offered: refused at once, as before.
   const E2 = fakeEngine()
   E2.estimate = async () => ({ ok: false, why: 'not-offered' })
@@ -372,4 +372,156 @@ test('site review calls the page fmtAmount at runtime', async () => {
   const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'buy', amount: '100000000' }, 'https://s/dex/')
   assert.ok(calls > 0)
   assert.ok(JSON.stringify(q.display).includes(ctx.fmtAmount(400000000000n, 8) + ' USDX'))
+})
+
+// A pair offered a moment ago, or a price nobody confirmed in time: the site's order asks again by
+// itself and goes, never ending on words that tell the person to repeat it (#755; the box's
+// DX-TRADE-BTC-USDX-SELL, a maker not offering again yet after the trade before).
+const clock = () => { const c = { t: 1_000_000 }; c.now = () => c.t; c.sleep = async (ms) => { c.t += ms }; return c }
+test('a site\'s order that nobody offers a moment after a trade is asked again by itself, and goes once offered', async () => {
+  for (const why of ['not-offered', 'no-firm-offer', 'wallet-busy']) {
+    const E = fakeEngine(), c = clock(); const inner = E.quote; let n = 0
+    E.quote = async (a) => (++n <= 2 ? { ok: false, why, ...(why === 'not-offered' ? { again: true } : {}) } : inner(a))
+    const S = makeSiteOrders({ engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(), now: c.now, sleep: c.sleep })
+    const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o')
+    assert.ok(q.id, why + ': a review to approve')
+    assert.equal(n, 3, why + ': asked three times')
+    assert.ok(c.t - 1_000_000 <= SITE_PRICE_AGAIN_MS, why + ': within the bound')
+  }
+})
+
+test('a site\'s order nobody offers for the whole bound ends in words that name the wait, never "try again"', async () => {
+  for (const [why, re] of [['not-offered', /Nobody offers USDX for GOLD at this moment\. It is usually offered again within a few minutes\. Nothing has moved\./],
+    ['no-firm-offer', /No one confirmed a price for this within 30 seconds\. Nothing has moved\./],
+    ['wallet-busy', /Your wallet was finishing something it started and could not price this within 30 seconds\. Nothing has moved\./]]) {
+    const E = fakeEngine(), c = clock(); let n = 0
+    E.quote = async () => { n++; return { ok: false, why, ...(why === 'not-offered' ? { again: true } : {}) } }
+    const S = makeSiteOrders({ engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(), now: c.now, sleep: c.sleep })
+    await assert.rejects(S.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o'), (e) => { assert.match(e.message, re); assert.ok(!/try again|again later|place the order again/i.test(e.message), e.message); return true })
+    assert.ok(n >= 2 && c.t - 1_000_000 <= SITE_PRICE_AGAIN_MS, `${why}: asked ${n} times within the bound`)
+  }
+})
+
+test('an approved trade whose price lapsed is priced again at once and sent when it is what was approved or better', async () => {
+  const E = fakeEngine(); const inner = E.confirm, quote = E.quote; let lapsed = 0, heldBusy = false
+  E.quote = async (args) => { assert.equal(heldBusy, true, 'busy while repricing after a lapsed confirm'); return quote(args) }
+  E.confirm = async (ch, t) => { if (lapsed++ === 0) { const e = new Error('the price is no longer held'); e.code = 'lapsed'; throw e } return inner(ch, t) }
+  const S = makeSiteOrders({ engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(), tag: () => 't', busy: (on) => { heldBusy = on } })
+  const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o')
+  const r = await S.confirm(q.id)
+  assert.equal(r.filled, 1, JSON.stringify(r))
+  assert.equal(E.quotes.length, 2, 'priced again once')
+})
+
+test('an approved trade whose price lapsed and moved against it sends nothing and says the price now', async () => {
+  const E = fakeEngine(); const inner = E.quote; let n = 0
+  E.quote = async (a) => { const q = await inner(a); if (++n > 1) q.ticket.amountOut = String(BigInt(q.ticket.amountOut) - 1n); return q }
+  E.confirm = async () => { const e = new Error('the price is no longer held'); e.code = 'lapsed'; throw e }
+  const S = makeSiteOrders({ engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(), tag: () => 't' })
+  const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o')
+  await assert.rejects(S.confirm(q.id), /The price moved before this was sent: it is now 0\.00000005 GOLD for 0\.00019499 USDX\. Nothing has moved\./)
+  assert.equal(E.dropped.length, 1, 'the new price let go')
+})
+
+test('no trade sentence of a site\'s order or the Trade tab tells the person to repeat it (#755)', () => {
+  const words = [SITE_WORDS.lapsed, SITE_WORDS.priceMoved('1 A', '2 B'), SITE_WORDS.offeredSoon('A', 'B'), SITE_WORDS.noFirmOffer(30), SITE_WORDS.walletBusy(30),
+    USER_WORDS.noFirmOffer, USER_WORDS.walletBusy, USER_WORDS.notYet]
+  for (const w of words) {
+    assert.ok(!/try again|place the order again|again later/i.test(w), w)
+    assert.deepEqual(forbiddenIn(w), [], w)
+  }
+})
+
+for (const side of ['buy', 'sell']) for (const change of ['equal', 'better', 'worse', 'more-paid', 'other-asset']) {
+  test(`expired ${side} approval reprices safely: ${change}`, async () => {
+    const E = fakeEngine(), c = clock(), quote = E.quote
+    let calls = 0
+    E.quote = async (args) => {
+      const q = await quote(args)
+      if (++calls > 1) {
+        if (change === 'better') q.ticket.amountOut = String(BigInt(q.ticket.amountOut) + 1n)
+        if (change === 'worse') q.ticket.amountOut = String(BigInt(q.ticket.amountOut) - 1n)
+        if (change === 'more-paid') q.ticket.amountIn = String(BigInt(q.ticket.amountIn) + 1n)
+        if (change === 'other-asset') q.ticket.receiveAsset = 'dd'.repeat(32)
+      }
+      return q
+    }
+    const S = makeSiteOrders({ engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(), now: c.now })
+    const review = await S.quote({ type: 'market', base: B, quote: Q, side, amount: '50000' }, 'o')
+    c.t += 600_000
+    if (['equal', 'better'].includes(change)) {
+      assert.equal((await S.confirm(review.id)).filled, 1)
+      assert.equal(E.recs.length, 1)
+    } else {
+      await assert.rejects(S.confirm(review.id), (e) => change === 'other-asset' ? e.message === SITE_WORDS.lapsed : /The price moved before this was sent: it is now/.test(e.message))
+      assert.equal(E.recs.length, 0, 'nothing sent outside the approval')
+    }
+    assert.equal(calls, side === 'buy' && change === 'better' ? 3 : 2, 'a better buy is resized to the requested amount')
+    assert.ok(E.dropped.length >= 1, 'expired terms released')
+  })
+}
+
+for (const [label, before, after, accepted, moved] of [
+  ['higher pay fee', {}, { fees: [{ asset: B, atoms: '11' }] }, false],
+  ['higher receive fee', { fees: [{ asset: Q, atoms: '10' }] }, { fees: [{ asset: Q, atoms: '11' }] }, false],
+  ['higher third fee', { fees: [{ asset: 'BTC', atoms: '10' }] }, { fees: [{ asset: 'BTC', atoms: '11' }] }, false],
+  ['new fee asset', {}, { fees: [{ asset: 'BTC', atoms: '1' }] }, false],
+  ['summed fees', {}, { fees: [{ asset: B, atoms: '6' }, { asset: B, atoms: '5' }] }, false],
+  ['new bring in', {}, { bringIn: 1 }, false],
+  ['longer bring in', { bringIn: 1 }, { bringIn: 2 }, false],
+  ['new minutes', {}, { minutes: 1 }, false],
+  ['longer minutes', { minutes: 1 }, { minutes: 2 }, false],
+  ['equal fees and wait', { bringIn: 2, minutes: 2 }, { bringIn: 2, minutes: 2 }, true],
+  ['lower fees and wait', { bringIn: 2, minutes: 2 }, { bringIn: 1, minutes: 1, fees: [{ asset: B, atoms: '4' }, { asset: B, atoms: '5' }] }, true],
+  ['approved indicative', { indicative: true, about: '19500' }, {}, false],
+  ['new indicative', {}, { indicative: true, about: '19500' }, false],
+  ['both indicative', { indicative: true, about: '19500' }, { indicative: true, about: '19500' }, false],
+]) test('expired approval checks ' + label, async () => {
+  const E = fakeEngine(), quote = E.quote
+  let time = 0, count = 0, heldBusy = false
+  E.quote = async (a) => {
+    assert.equal(heldBusy, true, 'busy throughout repricing')
+    const q = await quote(a); Object.assign(q.ticket, count++ ? after : before); return q
+  }
+  const S = makeSiteOrders({ engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(), now: () => time, busy: (on) => { heldBusy = on } })
+  const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o')
+  time = 300001
+  if (accepted) assert.equal((await S.confirm(q.id)).filled, 1)
+  else await assert.rejects(S.confirm(q.id), (e) => moved ? e.message.startsWith('The price moved') : e.message === SITE_WORDS.lapsed)
+  assert.equal(E.recs.length, accepted ? 1 : 0)
+  assert.equal(heldBusy, false)
+})
+
+test('expired approval retries transient no-firm-offer up to 30 seconds before failing or filling', async () => {
+  const E = fakeEngine(), quote = E.quote
+  let time = 0, calls = 0, sleeps = 0
+  E.quote = async (a) => {
+    calls++
+    if (calls === 1) return quote(a)
+    if (calls < 4) return { ok: false, why: 'no-firm-offer' }
+    return quote(a)
+  }
+  const S = makeSiteOrders({
+    engine: E, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(),
+    now: () => time, sleep: async (ms) => { sleeps++; time += ms },
+  })
+  const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o')
+  time = 300001
+  assert.equal((await S.confirm(q.id)).filled, 1)
+  assert.equal(calls, 4)
+  assert.equal(sleeps, 2)
+  assert.equal(E.recs.length, 1)
+
+  // Exhausting retries during reprice waits the full 30 seconds before naming 30 seconds.
+  const E2 = fakeEngine(), quote2 = E2.quote
+  let time2 = 0, calls2 = 0, sleeps2 = 0
+  E2.quote = async (a) => { calls2++; return calls2 === 1 ? quote2(a) : { ok: false, why: 'no-firm-offer' } }
+  const S2 = makeSiteOrders({
+    engine: E2, leaves: fakeLeaves(), assetMeta: meta, fmtAtoms, store: mem(),
+    now: () => time2, sleep: async (ms) => { sleeps2++; time2 += ms },
+  })
+  const q2 = await S2.quote({ type: 'market', base: B, quote: Q, side: 'sell', amount: '5' }, 'o')
+  time2 = 300001
+  await assert.rejects(S2.confirm(q2.id), (e) => e.message === SITE_WORDS.noFirmOffer(30))
+  assert.ok(sleeps2 >= 5 && time2 - 300001 >= 25000, 'actually waited through retries')
 })

@@ -54,3 +54,29 @@ test('a refusal is said in the words of the user composer', () => {
   assert.equal(refusalWords({ why: 'no-funds', payAsset: 'BTC', receiveAsset: X }, name, amt), USER_WORDS.noFunds('BTC'));
   assert.equal(refusalWords({ why: 'something-new', payAsset: X, receiveAsset: 'BTC' }, name, amt), USER_WORDS.notOffered('BTC', 'USDX'));
 });
+
+for (const why of ['no-firm-offer', 'wallet-busy', 'readying', 'not-offered']) test('Ark resumes hidden retry for ' + why + ' and cancels after editing', async () => {
+  const { mountArkRail } = await import('./ark-rail.js')
+  const original = globalThis.setTimeout, clear = globalThis.clearTimeout
+  const timers = new Map(), nodes = new Map(); let hidden = false, calls = 0
+  const el = (tag, cls, text) => ({ children: [], className: cls, textContent: text,
+    set id (v) { nodes.set(v, this) }, set innerHTML (v) { this.children = [] },
+    appendChild (c) { this.children.push(c); return c }, isConnected: true,
+    closest: () => hidden ? {} : null, classList: { toggle () {} } })
+  const box = el('div'); nodes.set('swArkBox', box)
+  const c = { payAsset: 'BTC', receiveAsset: X, payRail: 'ark', recvRail: 'leaf', payText: '100', mode: 'take' }
+  globalThis.setTimeout = (fn) => { const id = {}; timers.set(id, fn); return id }
+  globalThis.clearTimeout = (id) => timers.delete(id)
+  try {
+    const engine = { records: () => [], quote: async () => { calls++; return { ok: false, why, again: why === 'not-offered' } } }
+    const ui = mountArkRail({ el, $: (id) => nodes.get(id), composer: () => c, engine: () => engine, dev: () => true, open: () => true,
+      spendable: () => 1000n, assetMeta: () => ({ ticker: 'X', precision: 0 }), fmtAtoms: String, parseAtoms: BigInt })
+    ui.paint(); await nodes.get('swArkReview').onclick()
+    const fire = async () => { const [id, fn] = timers.entries().next().value; timers.delete(id); await fn() }
+    hidden = true; await fire(); assert.equal(calls, 1)
+    hidden = false; ui.paint(); assert.equal(timers.size, 1)
+    await fire(); assert.equal(calls, 2)
+    c.payText = '200'; ui.paint(); assert.equal(timers.size, 0)
+    assert.equal(ui.state.error, null)
+  } finally { globalThis.setTimeout = original; globalThis.clearTimeout = clear }
+})

@@ -195,12 +195,12 @@ export const USER_WORDS = Object.freeze({
   nothingOffered: (pay) => `Not offered right now: nobody offers anything for ${pay}.`,
   enter: 'Enter how much you pay.',
   tooSmall: 'That amount is too small to trade.',
-  noFirmOffer: 'Nobody could confirm a price for this just now. Nothing has moved: try again in a moment.',
+  noFirmOffer: 'No one has confirmed a price for this yet. Your wallet asks again by itself while this is open. Nothing has moved.',
   // The wallet's own refusal: what it holds of the asset, less the fees the trade keeps back, does
   // not cover the amount (nothing more is on its way). `most`: what can be traded now, as Max fills it.
   ownShort: (most) => `You can trade up to ${most} now: the fees of this trade come out of what you hold. Nothing has moved.`,
   // The wallet's own library was busy finishing something it started for longer than a quote waits.
-  walletBusy: 'Your wallet is still finishing something it started, so it could not get a price in time. Nothing has moved: try again in a moment.',
+  walletBusy: 'Your wallet is still finishing something it started. It asks for a price again by itself while this is open. Nothing has moved.',
   noFunds: (pay) => `You have no ${pay} to trade.`,
   // More than can be traded now, the rest vesting later (the wallet's one sentence for it).
   notVested: DEFAULT_WORDS.notVested,
@@ -338,7 +338,7 @@ export const USER_WORDS = Object.freeze({
   failed: 'This trade could not be made. Nothing moved.',
   // A trade whose other side cannot yet give what default mode asks of every trade (that what it
   // gives comes home if the trade dies): nothing moved, and the other sides offer it again shortly.
-  notYet: 'This trade isn\'t available right now. Nothing moved; try again in a few minutes.',
+  notYet: 'This trade isn\'t available right now. It usually is again within a few minutes. Nothing moved.',
   recent: 'Your trades',
   openTrades: 'Open',
   pastTrades: 'Past',
@@ -347,6 +347,8 @@ export const USER_WORDS = Object.freeze({
   cardSent: 'Trade sent',
   cardSettled: 'Trade complete',
   cardReturned: 'Trade returned',
+  priceNow: 'Price now',
+  takeNewPrice: 'Trade at the price now',
   cardState: 'Status',
   markDone: '✓',
   markBack: '↩',
