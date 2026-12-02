@@ -236,15 +236,16 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   const posted = []
   const ch = { postMessage: (m) => posted.push(m), onmessage: null }
   const shown = []
-  let approve = true, mine = { ins: [1], outs: [2, 3] }
+  let approve = true, mine = { ins: [1], outs: [2, 3] }, sighash = [1, 1]
   const calls = []
   const site = {
     unlocked: () => true, account: () => ({ network: 'sequentia-testnet', address: 'tb1qx' }),
     network: () => ({ network: 'sequentia-testnet', genesis: 'g' }),
     address: async () => ({ address: 'tb1qx', index: 0 }),
     utxos: async () => [{ txid: 't', vout: 0, asset: A, value: '5', scriptPubkey: '0014', explicit: true }, { txid: 't', vout: 1, asset: B, value: '7', scriptPubkey: '0014', explicit: true }],
-    detailed: (b64) => withOrigins(b64, mine.ins, mine.outs),
-    signPset: async (b64) => { calls.push(['sign', b64]); return 'SIGNED' },
+    detailed: (b64) => ({ pset: withOrigins(b64, mine.ins, mine.outs), sighash: sighash.slice() }),
+    scriptAddress: (hex) => 'addr:' + hex.slice(0, 6),
+    signPset: async (b64, allow, key) => { calls.push(['sign', b64, allow, key]); return 'SIGNED' },
     broadcast: async (a) => { calls.push(['broadcast', a]); return { txid: 'T' } },
     shortOnChain: async (coins) => coins.filter((c) => c.asset === B).map((c) => ({ asset: B, atoms: c.atoms - 7n, fee: { asset: B, atoms: 30000n } })).filter((c) => c.atoms > 0n),
     prepareCoins: async (coins, name) => { calls.push(['prepare', coins.map((c) => [c.asset, String(c.atoms)]), name]) },
@@ -283,6 +284,39 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   approve = true
   a = await req(8, 'signPset', { pset: PSET })
   assert.deepEqual(a.result, { pset: 'SIGNED' }); assert.equal(calls[0][1], PSET, 'the siteâ€™s own bytes are signed')
+  assert.equal(calls[0][2], null); assert.match(calls[0][3], /"signed":\[\[1,1\]\]/, 'the page signs only the plan its dialog showed')
+  calls.length = 0
+  // What each signature covers: a type other than all only when declared, none never, and the
+  // dialog then counts only the coin and the one payment the signature covers.
+  let refusedBefore = shown.length
+  sighash = [1, 0x83]
+  a = await req(81, 'signPset', { pset: PSET })
+  assert.match(a.error, /input 1 asks for a signature with hash type single\|anyonecanpay, which the site did not declare \(allowSighash: "single\|anyonecanpay"\)/)
+  sighash = [1, 0x02]
+  a = await req(82, 'signPset', { pset: PSET, allowSighash: 'single|anyonecanpay' })
+  assert.match(a.error, /cover none of the outputs/)
+  a = await req(83, 'signPset', { pset: PSET, allowSighash: 'none' })
+  assert.match(a.error, /never signs it/)
+  sighash = [1, 0x41]
+  a = await req(84, 'signPset', { pset: PSET })
+  assert.match(a.error, /the rangeproof flag/)
+  assert.equal(shown.length, refusedBefore, 'every refusal came before any dialog')
+  assert.deepEqual(calls, [])
+  sighash = [1, 0x83]
+  a = await req(85, 'signPset', { pset: PSET, allowSighash: 'single|anyonecanpay' })
+  assert.deepEqual(a.result, { pset: 'SIGNED' })
+  assert.equal(calls[0][2], 'single|anyonecanpay')
+  const nd = shown.pop()
+  assert.deepEqual(nd.rows, [
+    ['Your signature', 'covers only this coin and this one payment. Everything else in the transaction can still change after you sign: other coins and payments can be added, removed or replaced.'],
+    ['Your coin it spends', '5000 USDX'],
+    ['The one payment it covers', '900 GOLD to addr:5120cd'],
+    ['Your signature', 'What you pay and receive here counts only what all of your signatures cover.'],
+    ['You pay', '5000 USDX'],   // the change (output 2) and the 100 GOLD (output 3) are not covered
+    ['Network fee', 'not covered by your signature: whoever completes the transaction sets it'],
+    ['Asked by', key]])
+  calls.length = 0
+  sighash = [1, 1]
   // Refused before any dialog: nothing of this wallet's, or no PSET at all.
   const before = shown.length
   mine = { ins: [], outs: [2] }

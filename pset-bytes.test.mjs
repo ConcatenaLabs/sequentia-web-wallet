@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { describeTransparent, stripBip32 } from './pset-bytes.js'
 
-const BODY_SHA256 = 'c92baf461dc51084b77a5d0147e5763cb8e7e8c1f44ec5bd596a50639014d731'
+const BODY_SHA256 = '5af4ed46888a6ce85ebda6f3178677c229414c7556abc9ed96cfc42de14ad58e'
 const HEADER = /^\/\/ Vendored from ConcatenaLabs\/sequentia-extension (\S+) at ([0-9a-f]{40}), unchanged below this line/
 
 function vendored () {

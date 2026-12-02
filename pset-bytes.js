@@ -1,4 +1,4 @@
-// Vendored from ConcatenaLabs/sequentia-extension src/psetbytes.js at 5c901e15d1d606e5807da74cd46b9b17cba9934a, unchanged below this line: edit it there, then vendor it again (pset-bytes.test.mjs).
+// Vendored from ConcatenaLabs/sequentia-extension src/psetbytes.js at b9b7637a129da974c0bda449779f5c07773f6cb5, unchanged below this line: edit it there, then vendor it again (pset-bytes.test.mjs).
 // Reading and trimming a PSET as bytes.
 //
 // The wallet's own decoder answers most questions, but two it cannot: it
@@ -101,9 +101,10 @@ function explicitWitnessUtxo(val) {
 /**
  * What a fully transparent PSET does, from the bytes alone.
  *
- * `mine` on an input or output is the wallet's own key origin, which
- * `Pset.addDetails(wollet)` writes for the scripts this wallet derives, so
- * pass a PSET that has been through it. Amounts are BigInt atoms.
+ * `mine` on an input or output is a key origin, which `Pset.addDetails(wollet)`
+ * writes for the scripts this wallet derives. So pass a PSET that went through
+ * `withoutKeyOrigins` and then `addDetails`: an origin a site wrote would
+ * otherwise read as the wallet's. Amounts are BigInt atoms.
  */
 export function describeTransparent(b64) {
   const b = b64ToBytes(b64);
@@ -167,6 +168,22 @@ export function describeTransparent(b64) {
  * them, and finalising does not either.
  */
 export function stripBip32(b64) {
+  return dropKeys(b64, new Set([0x01]), new Set([0x06]), new Set([0x02]));
+}
+
+/**
+ * The same PSET with no key origin at all, the taproot ones included (input
+ * 0x06 and 0x16, output 0x02 and 0x07, global xpubs 0x01). A site's PSET goes
+ * through this before the wallet adds its own origins, so that every origin
+ * left on it is the wallet's: the signer signs the inputs that carry one, and
+ * the approval counts as the wallet's what carries one, so both then mean the
+ * scripts the wallet's own descriptor derives, never what a site wrote.
+ */
+export function withoutKeyOrigins(b64) {
+  return dropKeys(b64, new Set([0x01]), new Set([0x06, 0x16]), new Set([0x02, 0x07]));
+}
+
+function dropKeys(b64, globalTypes, inputTypes, outputTypes) {
   const b = b64ToBytes(b64);
   for (let k = 0; k < 5; k++) if (b[k] !== MAGIC[k]) throw new Error('not a PSET');
   const out = [...MAGIC];
@@ -192,8 +209,8 @@ export function stripBip32(b64) {
     if (key.length === 1 && key[0] === 0x04) inCount = leNumber(val);
     if (key.length === 1 && key[0] === 0x05) outCount = leNumber(val);
   }
-  copy(global, new Set([0x01]));
-  for (let n = 0; n < inCount; n++) copy(r.map(), new Set([0x06]));
-  for (let n = 0; n < outCount; n++) copy(r.map(), new Set([0x02]));
+  copy(global, globalTypes);
+  for (let n = 0; n < inCount; n++) copy(r.map(), inputTypes);
+  for (let n = 0; n < outCount; n++) copy(r.map(), outputTypes);
   return bytesToB64(Uint8Array.from(out));
 }

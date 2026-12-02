@@ -19,6 +19,7 @@
 import { readRequest, planSend, leafBalancesAnswer } from './leaf-request.js'
 import { ORDER_FEATURES } from './site-orders.js'
 import { describeTransparent } from './pset-bytes.js'
+import { scopePlan, readAllow, planKey, scopeWords, SCOPE_WORDS } from './pset-scope.js'
 
 export const CHANNEL = 'sequentia-wallet'
 export const NOT_DEVELOPER = 'leaves are a developer-mode rail: turn developer mode on in the wallet’s Settings'
@@ -60,6 +61,25 @@ export const PSET_WORDS = Object.freeze({
   move: 'Moves',
   moveFee: 'Fee for the move',
 })
+// A site's PSET as this wallet reads it, for the dialog and again for the signature: `detailed` is
+// what the page's `site.detailed(b64)` answers, the PSET with every key origin the site wrote taken
+// off and the wallet's own put on (so what carries one is exactly what the wallet's descriptor
+// derives, and what its signer signs), and each input's hash type as the kit reads it from that same
+// PSET. The plan (pset-scope.js) is what every one of the wallet's signatures covers; anything the
+// wallet cannot read, or a hash type it does not sign, is refused here, before any dialog.
+export function readSitePset (detailed, allow) {
+  let t
+  try { t = describeTransparent(detailed.pset) } catch { throw new Error(PSET_WORDS.unreadable) }
+  if (t.inputs.some((i) => i.mine && i.blinded)) throw new Error(PSET_WORDS.blinded)
+  if (!t.inputs.some((i) => i.mine)) throw new Error(PSET_WORDS.nothingOfYours)
+  if (t.outputs.some((o) => o.atoms == null || o.asset == null)) throw new Error(PSET_WORDS.unreadable)
+  const plan = scopePlan({ inputs: t.inputs, outputs: t.outputs, sighash: detailed.sighash, allow })
+  if (!plan.readable) throw new Error(PSET_WORDS.unreadable)
+  return plan
+}
+// The key of a plan: the page signs only a PSET that still reads as the plan its dialog showed.
+export { planKey, readAllow }
+
 // What a message to sign may hold: one line of text a person can read whole in the dialog. Control
 // characters, line breaks and the marks that reorder text are refused, so what is shown is what is
 // signed.
@@ -276,7 +296,7 @@ export function mountPageApi (ctx) {
       case 'getCapabilities': {
         const psets = typeof site.signPset === 'function'
         return { provider: PROVIDER, methods: psets ? [...SITE_METHODS, ...PSET_METHODS] : SITE_METHODS, events: ['accountsChanged', 'modeChanged'],
-          features: ['orders', 'balances-total', 'sign-message', ...(psets ? ['pset-site-built', 'prepare-coins'] : []), ...ORDER_FEATURES] }
+          features: ['orders', 'balances-total', 'sign-message', ...(psets ? ['pset-site-built', 'pset-sighash', 'prepare-coins'] : []), ...ORDER_FEATURES] }
       }
       case 'getWalletMode':
         return { mode: leaves.mode() }
@@ -348,12 +368,14 @@ export function mountPageApi (ctx) {
       case 'signPset': {
         const pset = String(params.pset ?? '')
         if (!pset) throw new Error('pset is required')
+        const allowSighash = params.allowSighash ?? null
+        const allow = readAllow(allowSighash)
         return oneAtATime(async () => {
-          const d = readPset(pset)
+          const plan = readPset(pset, allow)
           site.attention && site.attention()
           const name = siteName(pageKey)
-          await approved({ title: PSET_WORDS.title(name), text: PSET_WORDS.text(name), rows: psetRows(d, pageKey) })
-          return { pset: await site.signPset(pset) }
+          await approved({ title: PSET_WORDS.title(name), text: PSET_WORDS.text(name), rows: psetRows(plan, pageKey) })
+          return { pset: await site.signPset(pset, allowSighash, planKey(plan)) }
         })
       }
       case 'broadcast': {
@@ -386,28 +408,38 @@ export function mountPageApi (ctx) {
     const t = m.ticker && m.ticker !== '?' ? m.ticker : String(hex).slice(0, 12) + '…'
     return ctx.fmtAtoms(BigInt(atoms), m.precision ?? 8) + ' ' + t
   }
-  // What a site's transaction does to this wallet: read from its bytes once the wallet's own key
-  // origins are on it (the site cannot know them), so a covenant's transparent transaction reads.
-  function readPset (b64) {
-    let t
-    try { t = describeTransparent(ctx.site.detailed(b64)) } catch { throw new Error(PSET_WORDS.unreadable) }
-    if (t.inputs.some((i) => i.mine && i.blinded)) throw new Error(PSET_WORDS.blinded)
-    if (!t.inputs.some((i) => i.mine)) throw new Error(PSET_WORDS.nothingOfYours)
-    if (t.outputs.some((o) => o.atoms == null || o.asset == null)) throw new Error(PSET_WORDS.unreadable)
-    return t
+  // What a site's transaction does to this wallet, and what each of its signatures covers
+  // (readSitePset).
+  function readPset (b64, allow) {
+    let d
+    try { d = ctx.site.detailed(b64) } catch { throw new Error(PSET_WORDS.unreadable) }
+    return readSitePset(d, allow)
   }
-  // You pay and You receive are what moves between this wallet and others; the fee is its own row,
-  // taken out of what you pay when your coins pay it.
-  function psetRows (t, pageKey) {
+  // A signature narrower than "all": the coin it spends and the one payment it covers, and what can
+  // still change. You pay and You receive count only what every signature covers; the fee is its own
+  // row, taken out of what you pay when your coins pay it, or words when no signature covers it.
+  function psetRows (plan, pageKey) {
     const rows = []
-    const d = { ...t.deltas }
-    const fee = t.fee != null && t.feeAsset ? t.fee : null
-    const yoursPaysFee = fee != null && (d[t.feeAsset] || 0n) <= -fee
-    if (yoursPaysFee) d[t.feeAsset] += fee
+    const W = SCOPE_WORDS
+    for (const sc of plan.scope) {
+      rows.push([W.signature, scopeWords(sc)])
+      rows.push([W.coin, plain(sc.input.atoms, sc.input.asset)])
+      if (sc.output) {
+        const o = sc.output
+        const to = o.fee ? W.feePayment : o.mine ? W.toYou : W.to((ctx.site.scriptAddress && ctx.site.scriptAddress(o.script)) || o.script)
+        rows.push([W.payment, plain(o.atoms, o.asset) + ' ' + to])
+      }
+    }
+    if (plan.scope.length) rows.push([W.signature, W.counts])
+    const d = { ...plan.deltas }
+    const fee = plan.fee
+    const yoursPaysFee = fee != null && (d[fee.asset] || 0n) <= -fee.atoms
+    if (yoursPaysFee) d[fee.asset] += fee.atoms
     const deltas = Object.entries(d).filter(([, v]) => v !== 0n)
     for (const [h, v] of deltas) if (v < 0n) rows.push([PSET_WORDS.youPay, plain(-v, h)])
     for (const [h, v] of deltas) if (v > 0n) rows.push([PSET_WORDS.youReceive, plain(v, h)])
-    if (fee != null) rows.push([PSET_WORDS.fee, plain(fee, t.feeAsset) + (yoursPaysFee ? '' : PSET_WORDS.feeNotYours)])
+    if (fee != null) rows.push([PSET_WORDS.fee, plain(fee.atoms, fee.asset) + (yoursPaysFee ? '' : PSET_WORDS.feeNotYours)])
+    else rows.push([PSET_WORDS.fee, plan.feeCovered ? W.feeUnknown : W.feeFree])
     rows.push([PSET_WORDS.askedBy, pageKey])
     return rows
   }
