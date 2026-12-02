@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { SCOPE_WORDS, scopeWords, approvalLines } from './pset-scope.js'
 import { forbiddenIn } from './user-trade.js'
 
-const BODY_SHA256 = '894f4b4335aaf35024b825bc00cf5d7a0e24640ff32dceb96d8b792a83e7717d'
+const BODY_SHA256 = 'd20d347fd6610f177086ee44f54b725346b5f15897957aaafb07a33cf84389bd'
 const HEADER = /^\/\/ Vendored from ConcatenaLabs\/sequentia-extension (\S+) at ([0-9a-f]{40}), unchanged below this line/
 
 function vendored () {

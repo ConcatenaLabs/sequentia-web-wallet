@@ -113,7 +113,7 @@ try {
     unlocked: () => true, account: () => ({ network: 'sequentia-regtest', address: me }),
     scope: (b64, allow) => {
       let p; try { p = new lwk.Pset(String(b64)) } catch { throw new Error('this wallet cannot read that transaction, so it signs nothing') }
-      try { return JSON.parse(wollet.signingScope(p, allow)) } catch (e) { throw new Error(String((e && e.message) || e)) }
+      return JSON.parse(wollet.signingScope(p, allow))
     },
     scriptAddress: (hex) => { try { return btc.Address({ bech32: me.split('1')[0], pubKeyHash: 0x6f, scriptHash: 0xc4, wif: 0xef }).encode(btc.OutScript.decode(Buffer.from(hex, 'hex'))) } catch { return null } },
     signPset: async (b64, allow, digest) => {
@@ -198,7 +198,7 @@ try {
     const dl = shown.pop(); await shot('W1_all', dl)
     say(`W1 all: 3 GOLD away, 6.999 GOLD change, 0.001 GOLD fee; dialog:\n    ${rows(dl)}`)
     assert.ok(a.ok, a.error)
-    assert.deepEqual(dl.rows.slice(0, 2), [['You send', '3 GOLD'], ['Network fee', '0.001 GOLD']])
+    assert.deepEqual(dl.rows.slice(0, 2), [['You send', '3.001 GOLD'], ['Network fee', '0.001 GOLD for the whole transaction; what your coins pay of it is in You send']])
     assert.equal(sigType(a.result.pset, 0), 0x01)
     const fin = await call('finalizepsbt', [a.result.pset])
     const blk = await call('generateblock', [other, [fin.hex]])
@@ -276,7 +276,7 @@ try {
     decide = true
     const dl = shown.pop(); await shot('W5_page_written_origin', dl)
     say(`W5 a key origin the page wrote on the output paying it; dialog (rejected):\n    ${rows(dl)}`)
-    assert.deepEqual(dl.rows.find(([k]) => k === 'You send'), ['You send', '9.999 GOLD'])
+    assert.deepEqual(dl.rows.find(([k]) => k === 'You send'), ['You send', '10 GOLD'])
     assert.equal(a.error, 'the user rejected the request')
   }
   say('every case passed')

@@ -238,7 +238,7 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
     network: () => ({ network: 'sequentia-testnet', genesis: 'g' }),
     address: async () => ({ address: 'tb1qx', index: 0 }),
     utxos: async () => [{ txid: 't', vout: 0, asset: A, value: '5', scriptPubkey: '0014', explicit: true }, { txid: 't', vout: 1, asset: B, value: '7', scriptPubkey: '0014', explicit: true }],
-    scope: (b64, allow) => { calls.push(['scope', allow]); if (refuseNow) throw new Error(refuseNow); return scopeNow },
+    scope: (b64, allow) => { calls.push(['scope', allow]); return refuseNow ? { refusal: refuseNow } : scopeNow },
     scriptAddress: (hex) => 'addr:' + hex.slice(0, 6),
     signPset: async (b64, allow, digest) => { calls.push(['sign', b64, allow, digest]); return 'SIGNED' },
     broadcast: async (a) => { calls.push(['broadcast', a]); return { txid: 'T' } },
@@ -276,7 +276,7 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   const d = shown.pop()
   assert.equal(d.title, 'Sign a transaction for Pignus?')
   assert.equal(d.text, 'Pignus built this transaction. This is what your signature commits you to; approve it only if it is what you asked for there.')
-  assert.deepEqual(d.rows, [['You send', '250 USDX'], ['You receive', '100 GOLD'], ['Network fee', '0.01 USDX'], ['Asked by', key]])
+  assert.deepEqual(d.rows, [['You send', '250.01 USDX'], ['You receive', '100 GOLD'], ['Network fee', '0.01 USDX for the whole transaction; what your coins pay of it is in You send'], ['Asked by', key]])
   approve = true
   calls.length = 0
   a = await req(8, 'signPset', { pset: PSET })
@@ -292,7 +292,7 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
     ['Your signature', 'covers only this coin and this one payment. Everything else in the transaction can still change after you sign: other coins and payments can be added, removed or replaced.'],
     ['Your coin it spends', '5000 USDX'],
     ['The one payment it covers', '900 GOLD to addr:5120cd'],
-    ['Note', 'It stays valid until you spend this coin: whoever holds it can complete the transaction at any time before that.'],
+    ['Note', 'It stays valid until this coin is spent: to cancel the order, send this coin to yourself.'],
     ['Note', 'What you send and receive here counts only what all of your signatures cover.'],
     ['You send', '5000 USDX'],
     ['Network fee', 'not covered by your signature: whoever completes the transaction sets it'],
@@ -300,10 +300,11 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   // The kit's refusals reach the site before any dialog, in its words; nothing is signed.
   const before = shown.length
   calls.length = 0
-  for (const why of ['input 1 asks for a signature with hash type none: it would cover none of the outputs, so anyone could send the coin anywhere; this wallet never signs that',
-    'input 0 describes this wallet\'s coin differently from the coin the wallet holds; it signs nothing',
-    'this wallet holds none of the inputs in that transaction']) {
-    refuseNow = why
+  for (const [refusal, why] of [
+    [{ code: 'sighash-covers-no-output', input: 1, sighash: 2, sighashName: 'none' }, 'input 1 asks for a signature with hash type none: it would cover none of the outputs, so anyone could send the coin anywhere; this wallet never signs that'],
+    [{ code: 'witness-utxo-mismatch', input: 0 }, 'input 0 describes this wallet\'s coin differently from the coin the wallet holds; it signs nothing'],
+    [{ code: 'no-own-input' }, 'this wallet holds none of the inputs in that transaction']]) {
+    refuseNow = refusal
     a = await req(9, 'signPset', { pset: PSET })
     assert.equal(a.error, why)
   }

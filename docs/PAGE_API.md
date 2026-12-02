@@ -145,8 +145,8 @@ The last six serve a site that builds its own transactions, such as Pignus, whic
 loan's transaction from the coins `getUtxos` lists and the terms it checked itself. `getNetwork`
 needs no connection; the others do. `signPset` is the provider protocol's (the extension's
 `doc/PROVIDER.md`, `signPset`), read and signed by the wallet kit: `Wollet.signingScope` reads the
-transaction the signer will sign and the wallet's own records (its coins by outpoint, its scripts
-and blinding keys), never a field the site wrote beside it, and `Signer.signScoped` signs only the
+transaction the signer will sign, witnesses aside, and the wallet's own records (its coins by
+outpoint, its scripts), never a field the site wrote beside it, and `Signer.signScoped` signs only the
 coins it named, and only while the PSET still gives the reading the dialog showed. Each coin is
 signed with the hash type its `PSBT_IN_SIGHASH_TYPE` names: `all` (or none written); `single`,
 `all|anyonecanpay` and `single|anyonecanpay` only when the request declares them in
@@ -155,18 +155,20 @@ signed with the hash type its `PSBT_IN_SIGHASH_TYPE` names: `all` (or none writt
 index, the rangeproof flag and any other value never. The dialog's rows are the extension's
 (`pset-scope.js`): for a declared type, **Your signature** (what it covers and what can still
 change), **Your coin it spends**, **The one payment it covers** and a **Note** that a resting
-order's signature stays valid until the coin is spent; then **You send** and **You receive**,
-absolute amounts counting only payments every signature covers; **Network fee**, an amount of its
-asset (with ", paid by the transaction, not from your coins" when another coin pays it), or "not
-covered by your signature: whoever completes the transaction sets it"; notes for a payment to the
-wallet hidden by a key it does not hold, another coin creating new units of an asset, and a lock
-time; and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
+order's signature stays valid until the coin is spent, so sending the coin to yourself cancels it;
+then **You send**, everything that leaves the wallet, its part of the fee included, and **You
+receive**, absolute amounts counting only payments every signature covers; **Network fee**, the
+transaction's fee in its asset, never who pays it, or "not covered by your signature: whoever
+completes the transaction sets it"; notes for a hidden payment to the wallet (included and not
+counted: opening it takes a range proof no signature covers), another coin creating new units of
+an asset, and a lock time; and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
 it. Before any dialog it refuses a PSET that gives no transaction (`this wallet cannot read that
 transaction, so it signs nothing`), one in which none of the inputs is the wallet's (`this wallet
 holds none of the inputs in that transaction`), a coin described differently from the coin the
 wallet holds or one it does not hold unspent, an issuance or a peg-in on the wallet's coin, and a
 hash type it does not sign or that the request did not declare (the reason names the
-`allowSighash` it needs). A page whose wallet kit lacks `Wollet.signingScope` signs nothing for a
+`allowSighash` it needs). The kit refuses with a code, and `pset-scope.js` `refusalWords` gives the
+sentence. A page whose wallet kit lacks `Wollet.signingScope` signs nothing for a
 site.
 `broadcast` sends Sequentia transactions only; `chain: 'bitcoin'` is refused.
 

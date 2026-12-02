@@ -1,12 +1,12 @@
-// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 8b4d275e976aed8d72ec479ad49080d68cf9fa95, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
+// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 6c27ef6584bfbc4e0c0df4fe74db63230a855928, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
 // What the approval of a site's transaction says, in either wallet and in either mode.
 //
 // The facts come from the kit, never from here: `Wollet.signingScope(pset, allowSighash)` reads
-// the transaction the signer will sign and the wallet's own records (its coins by outpoint, its
-// scripts and blinding keys), refuses what the wallet does not sign, and answers what each of the
-// wallet's signatures covers. `Signer.signScoped(wollet, pset, allowSighash, digest)` signs only
-// that. This module turns the kit's answer into the approval's rows, so the extension and the web
-// wallet say the same thing for the same transaction. Its words carry none of default mode's
+// the transaction the signer will sign, witnesses aside, and the wallet's own records (its coins by
+// outpoint, its scripts), refuses what the wallet does not sign with a code, and answers what each
+// of the wallet's signatures covers. `Signer.signScoped(wollet, pset, allowSighash, digest)` signs
+// only that. This module puts the wallets' words on the kit's answer and on its refusal codes, so
+// the extension and the web wallet say the same thing for the same transaction. Its words carry none of default mode's
 // developer words (the web wallet's `forbiddenIn`): an input is "a coin it spends", an output "a
 // payment".
 //
@@ -25,12 +25,12 @@ export const SCOPE_WORDS = Object.freeze({
   youSend: 'You send',
   youReceive: 'You receive',
   fee: 'Network fee',
-  feeNotYours: ', paid by the transaction, not from your coins',
+  feeOf: (amount) => amount + ' for the whole transaction; what your coins pay of it is in You send',
   counts: 'What you send and receive here counts only what all of your signatures cover.',
   feeFree: 'not covered by your signature: whoever completes the transaction sets it',
   feeUnknown: 'this wallet cannot tell how much it is or in which asset',
-  staysValid: 'It stays valid until you spend this coin: whoever holds it can complete the transaction at any time before that.',
-  unopened: 'A payment to this wallet is hidden by a key this wallet does not hold, so it is counted as paid away.',
+  staysValid: 'It stays valid until this coin is spent: to cancel the order, send this coin to yourself.',
+  hidden: 'A hidden payment to this wallet is included and is not counted, because the wallet cannot be sure it will be able to read it.',
   otherIssues: 'Another coin in this transaction creates new units of an asset; none of yours are used for it.',
   lockHeight: (h) => 'It cannot be confirmed before block ' + h + '.',
   lockTime: (iso) => 'It cannot be confirmed before ' + iso + '.',
@@ -53,8 +53,8 @@ export function scopeWords(s) {
  *   amount(atoms, asset) -> "1.5 GOLD": the wallet's own formatting
  *   address(scriptHex)   -> an address, or null
  *
- * Every amount is absolute; the fee has its own row and is taken out of "You send" when the
- * wallet's coins pay it.
+ * Every amount is absolute. You send is everything that leaves the wallet, its part of the fee
+ * included; the fee row states the transaction's fee in its asset.
  */
 export function approvalLines(scope, { amount, address }) {
   const W = SCOPE_WORDS;
@@ -66,26 +66,24 @@ export function approvalLines(scope, { amount, address }) {
     rows.push([W.coin, amount(s.value, s.asset)]);
     if (s.output != null) {
       const o = byIndex.get(s.output);
-      const what = o.asset != null && o.value != null ? amount(o.value, o.asset) : 'an amount this wallet cannot see';
-      const to = o.fee ? W.feePayment : o.mine ? W.toYou : W.to((address && address(o.script)) || o.script);
+      const what = o.asset != null && o.value != null ? amount(o.value, o.asset) : 'a hidden amount';
+      const to = o.fee ? W.feePayment : (o.mine || o.hiddenToWallet) ? W.toYou : W.to((address && address(o.script)) || o.script);
       rows.push([W.payment, what + ' ' + to]);
     }
     if (s.thisInputOnly) rows.push([W.note, W.staysValid]);
   }
   if (scope.signed.some((s) => s.sighash !== 1)) rows.push([W.note, W.counts]);
 
-  const d = {};
-  for (const [a, v] of Object.entries(scope.balance)) d[a] = BigInt(v);
-  const fee = scope.fee ? { asset: scope.fee.asset, atoms: BigInt(scope.fee.value) } : null;
-  const yoursPaysFee = fee != null && (d[fee.asset] || 0n) <= -fee.atoms;
-  if (yoursPaysFee) d[fee.asset] += fee.atoms;
-  const deltas = Object.entries(d).filter(([, v]) => v !== 0n);
+  // What leaves the wallet and what reaches it, each in its asset, as the kit counts them: whatever
+  // the wallet's coins pay of the fee is in what leaves it. The fee row says the transaction's fee
+  // and never guesses who paid it.
+  const deltas = Object.entries(scope.balance).map(([a, v]) => [a, BigInt(v)]).filter(([, v]) => v !== 0n);
   for (const [a, v] of deltas) if (v < 0n) rows.push([W.youSend, amount(-v, a)]);
   for (const [a, v] of deltas) if (v > 0n) rows.push([W.youReceive, amount(v, a)]);
-  if (fee) rows.push([W.fee, amount(fee.atoms, fee.asset) + (yoursPaysFee ? '' : W.feeNotYours)]);
+  if (scope.fee) rows.push([W.fee, W.feeOf(amount(scope.fee.value, scope.fee.asset))]);
   else rows.push([W.fee, scope.feeCovered ? W.feeUnknown : W.feeFree]);
 
-  if (scope.covered.some((n) => byIndex.get(n).mineUnopened)) rows.push([W.note, W.unopened]);
+  if (scope.outputs.some((o) => o.hiddenToWallet)) rows.push([W.note, W.hidden]);
   if (scope.otherIssuances.length) rows.push([W.note, W.otherIssues]);
   if (scope.lockTime) {
     rows.push([W.note, scope.lockTime < 500000000 ? W.lockHeight(scope.lockTime)
@@ -98,4 +96,34 @@ export function approvalLines(scope, { amount, address }) {
 export function allowList(allowSighash) {
   if (allowSighash == null || allowSighash === '') return [];
   return (Array.isArray(allowSighash) ? allowSighash : [allowSighash]).map(String);
+}
+
+// The wallets' words for the kit's refusal codes (`refusal` as the kit gives it: { code, input,
+// sighash, sighashName, name, message }): what a site is told when the wallet signs nothing.
+export function refusalWords(refusal) {
+  const r = refusal || {};
+  const i = r.input, name = r.sighashName, at = `input ${i} asks for a signature with hash type ${name}`;
+  switch (r.code) {
+    case 'unreadable': return UNREADABLE;
+    case 'no-own-input': return 'this wallet holds none of the inputs in that transaction';
+    case 'coin-not-held': return `input ${i} spends a coin of this wallet that it does not hold unspent; it signs only coins it holds`;
+    case 'witness-utxo-mismatch': return `input ${i} describes this wallet's coin differently from the coin the wallet holds; it signs nothing`;
+    case 'issuance-on-own-coin': return `input ${i} would issue an asset with this wallet's coin; this wallet does not sign that for a site`;
+    case 'pegin-on-own-coin': return `input ${i} claims this wallet's coin is a peg-in; it signs nothing`;
+    case 'sighash-covers-no-output': return `${at}: it would cover none of the outputs, so anyone could send the coin anywhere; this wallet never signs that`;
+    case 'sighash-no-output-at-index': return `${at}, and the transaction has no output ${i}: the signature would cover no output; this wallet never signs that`;
+    case 'sighash-not-allowed': return `${at}, which the site did not declare (allowSighash: "${name}")`;
+    case 'sighash-rangeproof-flag': return `${at} (the rangeproof flag), which this wallet does not sign with`;
+    case 'sighash-unsupported': return `${at}, which this wallet does not sign with`;
+    case 'sighash-name-covers-no-output': return `allowSighash: "${r.name}" covers no output, and this wallet never signs it`;
+    case 'sighash-name-unknown': return `allowSighash: "${r.name}" is not a hash type name (all, single, all|anyonecanpay, single|anyonecanpay)`;
+    case 'digest-mismatch': return 'the transaction is not the one shown; nothing was signed';
+    case 'not-all-signed': return 'this wallet could not sign every coin it showed; nothing was signed';
+    default: return String(r.message || UNREADABLE);
+  }
+}
+
+// The kit's refusal inside an error it threw (its message is JSON `{ refusal }`), or null.
+export function kitRefusal(e) {
+  try { const j = JSON.parse(String((e && e.message) || e)); return j && j.refusal ? j.refusal : null; } catch { return null; }
 }

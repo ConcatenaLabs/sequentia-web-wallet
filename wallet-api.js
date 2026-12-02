@@ -18,7 +18,7 @@
 
 import { readRequest, planSend, leafBalancesAnswer } from './leaf-request.js'
 import { ORDER_FEATURES } from './site-orders.js'
-import { approvalLines, allowList } from './pset-scope.js'
+import { approvalLines, allowList, refusalWords, kitRefusal } from './pset-scope.js'
 
 export const CHANNEL = 'sequentia-wallet'
 export const NOT_DEVELOPER = 'leaves are a developer-mode rail: turn developer mode on in the wallet’s Settings'
@@ -357,7 +357,10 @@ export function mountPageApi (ctx) {
           site.attention && site.attention()
           const name = siteName(pageKey)
           await approved({ title: PSET_WORDS.title(name), text: PSET_WORDS.text(name), rows: psetRows(scope, pageKey) })
-          return { pset: await site.signPset(pset, allow, scope.digest) }
+          try { return { pset: await site.signPset(pset, allow, scope.digest) } } catch (e) {
+            const r = kitRefusal(e)
+            throw new Error(r ? refusalWords(r) : String((e && e.message) || e))
+          }
         })
       }
       case 'broadcast': {
@@ -393,7 +396,9 @@ export function mountPageApi (ctx) {
   // What a site's transaction commits this wallet to: the kit's reading (site.scope), or its refusal.
   function readPset (b64, allow) {
     if (typeof ctx.site.scope !== 'function') throw new Error(PSET_WORDS.unreadable)
-    return ctx.site.scope(b64, allow)
+    const scope = ctx.site.scope(b64, allow)
+    if (scope && scope.refusal) throw new Error(refusalWords(scope.refusal))
+    return scope
   }
   function psetRows (scope, pageKey) {
     const address = (hex) => (ctx.site.scriptAddress && ctx.site.scriptAddress(hex)) || null
