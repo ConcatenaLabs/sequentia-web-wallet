@@ -1,17 +1,17 @@
 // pset-scope.js is the browser extension's src/psetscope.js, vendored: one header line naming the
-// source commit, then the upstream file unchanged. These checks fail when the body is edited here,
-// or differs from that commit upstream (read from GitHub, skipped without the network). To update
-// it, vendor the file again from a new commit and set BODY_SHA256 to the new body's hash. The
-// rule itself is tested upstream (the extension's test/psetscope.test.mjs); here, that its words
-// carry none of this wallet's default-mode developer words.
+// source commit, then the upstream file unchanged. It holds the words of a site's transaction in
+// this page's dialog; every fact in it is the wallet kit's (Wollet.signingScope). These checks fail
+// when the body is edited here, and when it differs from the extension's default branch (read from
+// GitHub, skipped without the network): a change upstream turns this red until it is vendored
+// again, with BODY_SHA256 set to the new body's hash.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { SCOPE_WORDS, scopeWords, scopePlan, readAllow } from './pset-scope.js'
+import { SCOPE_WORDS, scopeWords, approvalLines } from './pset-scope.js'
 import { forbiddenIn } from './user-trade.js'
 
-const BODY_SHA256 = '2095594de8fab7fa66d820c1c6c4afd6a1ac9e3582c4bf8c24f3b8080e100f25'
+const BODY_SHA256 = '894f4b4335aaf35024b825bc00cf5d7a0e24640ff32dceb96d8b792a83e7717d'
 const HEADER = /^\/\/ Vendored from ConcatenaLabs\/sequentia-extension (\S+) at ([0-9a-f]{40}), unchanged below this line/
 
 function vendored () {
@@ -22,33 +22,33 @@ function vendored () {
   return { src: m[1], commit: m[2], body: text.slice(nl + 1) }
 }
 
-test('the vendored signature scope is unchanged here', () => {
+test('the vendored words are unchanged here', () => {
   const { body } = vendored()
   assert.equal(createHash('sha256').update(body).digest('hex'), BODY_SHA256,
     'pset-scope.js was edited here: change it in sequentia-extension and vendor it again')
 })
 
-test('the vendored signature scope matches its commit upstream', async (t) => {
-  const { src, commit, body } = vendored()
+test('the vendored words are the extension\'s default branch', async (t) => {
+  const { src, body } = vendored()
   let r
-  try { r = await fetch(`https://raw.githubusercontent.com/ConcatenaLabs/sequentia-extension/${commit}/${src}`, { signal: AbortSignal.timeout(20000) }) } catch (e) { t.skip('GitHub unreachable: ' + e.message); return }
+  try { r = await fetch(`https://raw.githubusercontent.com/ConcatenaLabs/sequentia-extension/master/${src}`, { signal: AbortSignal.timeout(20000) }) } catch (e) { t.skip('GitHub unreachable: ' + e.message); return }
   assert.equal(r.status, 200)
-  assert.equal(await r.text(), body)
+  assert.equal(await r.text(), body, 'the extension changed src/psetscope.js: vendor it again')
 })
 
 test('its words carry none of default mode\'s developer words', () => {
   const texts = Object.values(SCOPE_WORDS).map((w) => (typeof w === 'function' ? w('ADDRESS') : w))
-  for (const s of [{ otherOutputsFree: true, otherInputsFree: true }, { otherOutputsFree: true }, { otherInputsFree: true }]) texts.push(scopeWords(s))
+  for (const s of [{ output: 0, thisInputOnly: true }, { output: 0 }, { output: null, thisInputOnly: true }]) texts.push(scopeWords(s))
   for (const t of texts) assert.deepEqual(forbiddenIn(t), [], t)
 })
 
-test('a resting order\'s signature counts only its coin and its one payment', () => {
+test('a resting order reads as the extension reads it', () => {
   const G = 'a'.repeat(64), U = 'b'.repeat(64)
-  const p = scopePlan({
-    inputs: [{ mine: true, asset: G, atoms: 1000n }],
-    outputs: [{ mine: true, asset: U, atoms: 4000n, fee: false, script: '00' }, { mine: true, asset: G, atoms: 5n, fee: false, script: '01' }],
-    sighash: [0x83], allow: readAllow('single|anyonecanpay'),
-  })
-  assert.deepEqual(p.covered, [0])
-  assert.deepEqual(p.deltas, { [G]: -1000n, [U]: 4000n })
+  const rows = approvalLines({
+    txid: 't', lockTime: 0, digest: 'd', covered: [0], otherIssuances: [], fee: null, feeCovered: false,
+    balance: { [G]: '-1000', [U]: '4000' },
+    signed: [{ index: 0, asset: G, value: '1000', sighash: 0x83, output: 0, thisInputOnly: true }],
+    outputs: [{ index: 0, script: '00', mine: true, mineUnopened: false, fee: false, asset: U, value: '4000' }],
+  }, { amount: (a, h) => a + (h === G ? ' G' : ' U'), address: () => null })
+  assert.deepEqual(rows.filter(([k]) => k === 'You send' || k === 'You receive'), [['You send', '1000 G'], ['You receive', '4000 U']])
 })

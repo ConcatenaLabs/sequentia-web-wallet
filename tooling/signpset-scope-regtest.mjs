@@ -1,21 +1,24 @@
 #!/usr/bin/env node
-// A site's signPset over the page channel on a private chain, one case per hash type (pset-scope.js):
-// the page's own wallet-api.js on a channel, the page's own sitePsetRead (taken from index.html, so
-// the reading under test is the page's), the wallet library (pkg/), and the repository's explorer
-// shim. Each signature is put into a block by a node checking scripts one at a time.
+// A site's signPset over the page channel on a private chain: the page's own wallet-api.js on a
+// channel, index.html's site functions over the wallet library (pkg/: Wollet.signingScope reads the
+// transaction the signer will sign and the wallet's records, Signer.signScoped signs only that), and
+// the repository's explorer shim. Each signature is put into a block by a node checking scripts one
+// at a time.
 //
 //   SEQUENTIAD=/path/to/sequentiad PORT_BASE=<first of 8 free ports> [PKG=<lwk_wasm build>] \
 //     [CHROME=<headless shell>] node tooling/signpset-scope-regtest.mjs [evidence-dir]
 //
-// W1 all: the dialog's You pay / You receive / Network fee in its asset; signed; mined; the fee
-//    shown is the fee the block recorded
+// W1 all: the dialog's You send / Network fee in its asset; signed; mined; the fee shown is the
+//    fee the block recorded
 // W2 refused before any dialog: none and none|anyonecanpay, declared or not; single and
 //    single|anyonecanpay undeclared; single with no output at its index; the rangeproof flag;
-//    default on a segwit v0 key; a coin the wallet cannot read; nothing of the wallet's
+//    default on a segwit v0 key; the wallet's coin described with another value; no transaction
 // W3 single|anyonecanpay declared: the dialog shows the coin and the one payment; signed with that
 //    type; the payments it leaves free changed after signing, and the result mined
 // W4 a resting order (single|anyonecanpay): signed, completed by a second party, mined
 // W5 a key origin the page wrote on the output paying it: counted as paid away
+// The extension's test/regtest/signpset-scope.mjs walks every row of the field table, with this
+// page's wallet-api.js beside it (WEB=) saying the same thing for every request.
 //
 // PORT_BASE is required (no port is picked at random). With CHROME, each dialog is drawn by
 // wallet-api.js's dialog() with the page's styles, headless with no GPU, into the evidence dir.
@@ -44,8 +47,6 @@ const { rpcCall, startEsploraShim } = await import(pathToFileURL(path.join(root,
 const lwk = await import(pathToFileURL(path.join(PKG, 'lwk_wasm.js')).href)
 lwk.initSync({ module: fs.readFileSync(path.join(PKG, 'lwk_wasm_bg.wasm')) })
 const { mountPageApi, dialog } = await import(pathToFileURL(path.join(root, 'wallet-api.js')).href)
-const { stripBip32, withoutKeyOrigins } = await import(pathToFileURL(path.join(root, 'pset-bytes.js')).href)
-const { readSitePset, readAllow, planKey } = await import(pathToFileURL(path.join(root, 'wallet-api.js')).href)
 const { btc } = await import(pathToFileURL(path.join(root, 'btc.js')).href)
 
 // The PSET map editor of a site and of whoever completes or changes a transaction: test tooling.
@@ -107,19 +108,16 @@ try {
   const client = new lwk.EsploraClient(network, shim.url, false, 1, false)
   const sync = async () => { const u = await client.fullScan(wollet); if (u) wollet.applyUpdate(u) }
   const me = wollet.address(0).address().toUnconfidential().toString()
-  // The page's own reading, as index.html writes it.
-  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8')
-  const src = html.match(/\nfunction sitePsetRead\(b64\)\{[\s\S]*?\n\}\n/)[0]
-  const sitePsetRead = new Function('Pset', 'withoutKeyOrigins', 'wollet', src + '\nreturn sitePsetRead;')(lwk.Pset, withoutKeyOrigins, wollet)
+  // index.html's site functions for a site's transaction, over the library's objects.
   const site = {
     unlocked: () => true, account: () => ({ network: 'sequentia-regtest', address: me }),
-    detailed: (b64) => sitePsetRead(b64).detailed,
+    scope: (b64, allow) => {
+      let p; try { p = new lwk.Pset(String(b64)) } catch { throw new Error('this wallet cannot read that transaction, so it signs nothing') }
+      try { return JSON.parse(wollet.signingScope(p, allow)) } catch (e) { throw new Error(String((e && e.message) || e)) }
+    },
     scriptAddress: (hex) => { try { return btc.Address({ bech32: me.split('1')[0], pubKeyHash: 0x6f, scriptHash: 0xc4, wif: 0xef }).encode(btc.OutScript.decode(Buffer.from(hex, 'hex'))) } catch { return null } },
-    // index.html's signPset, its body as written there.
-    signPset: async (b64, allowSighash, shownKey) => {
-      const { p, detailed } = sitePsetRead(b64)
-      if (planKey(readSitePset(detailed, readAllow(allowSighash))) !== shownKey) throw new Error('the transaction is not the one shown; nothing was signed')
-      return stripBip32(signer.sign(p).toString())
+    signPset: async (b64, allow, digest) => {
+      try { return signer.signScoped(wollet, new lwk.Pset(String(b64)), allow, String(digest || '')).toString() } catch (e) { throw new Error(String((e && e.message) || e)) }
     },
   }
   const meta = (h) => (h === X ? { ticker: 'GOLD', precision: 8 } : h === Y ? { ticker: 'USDX', precision: 8 } : {})
@@ -139,7 +137,7 @@ try {
   // Dialog screenshots: dialog() with the page's styles, drawn in a headless shell.
   let shot = async () => {}
   if (CHROME && EVIDENCE) {
-    const style = (html.match(/<style>[\s\S]*?<\/style>/) || [''])[0]
+    const style = (fs.readFileSync(path.join(root, 'index.html'), 'utf8').match(/<style>[\s\S]*?<\/style>/) || [''])[0]
     let current = null
     shotServer = http.createServer((q, res) => {
       const f = path.normalize(path.join(root, q.url.split('?')[0]))
@@ -200,7 +198,7 @@ try {
     const dl = shown.pop(); await shot('W1_all', dl)
     say(`W1 all: 3 GOLD away, 6.999 GOLD change, 0.001 GOLD fee; dialog:\n    ${rows(dl)}`)
     assert.ok(a.ok, a.error)
-    assert.deepEqual(dl.rows.slice(0, 2), [['You pay', '3 GOLD'], ['Network fee', '0.001 GOLD']])
+    assert.deepEqual(dl.rows.slice(0, 2), [['You send', '3 GOLD'], ['Network fee', '0.001 GOLD']])
     assert.equal(sigType(a.result.pset, 0), 0x01)
     const fin = await call('finalizepsbt', [a.result.pset])
     const blk = await call('generateblock', [other, [fin.hex]])
@@ -217,7 +215,7 @@ try {
   await refused('single (0x03) undeclared', await one(0x03), /which the site did not declare \(allowSighash: "single"\)/)
   await refused('single|anyonecanpay (0x83) undeclared', await one(0x83), /which the site did not declare \(allowSighash: "single\|anyonecanpay"\)/)
   await refused('the rangeproof flag (0xc3)', await one(0xc3, 'single|anyonecanpay'), /the rangeproof flag/)
-  await refused('default (0x00) on a segwit v0 key', await one(0x00), /hash type 0x00, which this wallet does not sign with/)
+  await refused('default (0x00) on a segwit v0 key', await one(0x00), /hash type default, which this wallet does not sign with/)
   {
     const cs = [await coin(), await coin(), await coin()]
     const d = withType(await sitePset(cs, [{ address: other, amount: 29.999 }, { address: 'fee', amount: 0.001 }]), 2, 0x83)
@@ -229,7 +227,7 @@ try {
     const d = await sitePset([c], [{ address: other, amount: 9.999 }, { address: 'fee', amount: 0.001 }])
     const wu = d.inputs[0].find(([k]) => k.length === 1 && k[0] === 0x01)[1]
     set(d.inputs[0], Buffer.from([0x01]), Buffer.concat([wu.subarray(0, 33), Buffer.from('0879be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798', 'hex'), wu.subarray(42)]))
-    await refused('the wallet\'s coin read as a commitment', { pset: serialize(d) }, /spends a confidential coin of this wallet/)
+    await refused('the wallet\'s coin described with a value commitment', { pset: serialize(d) }, /input 0 describes this wallet's coin differently from the coin the wallet holds/)
     await refused('not a PSET', { pset: 'bm90IGEgcHNldA==' }, /^this wallet cannot read that transaction, so it signs nothing$/)
   }
   // ---- W3 single|anyonecanpay declared, changed where the dialog said it could be ----
@@ -240,7 +238,7 @@ try {
     const dl = shown.pop(); await shot('W3_single_anyonecanpay', dl)
     say(`W3 single|anyonecanpay declared: 1 GOLD away at output 0, 8.999 GOLD change at output 1; dialog:\n    ${rows(dl)}`)
     assert.ok(a.ok, a.error)
-    assert.deepEqual(dl.rows.find(([k]) => k === 'You pay'), ['You pay', '10 GOLD'])
+    assert.deepEqual(dl.rows.find(([k]) => k === 'You send'), ['You send', '10 GOLD'])
     assert.ok(!dl.rows.some(([k]) => k === 'You receive'))
     assert.equal(sigType(a.result.pset, 0), 0x83)
     const d2 = await sitePset([c], [{ address: other, amount: 1 }, { address: other2, amount: 8.999 }, { address: 'fee', amount: 0.001 }])
@@ -278,7 +276,7 @@ try {
     decide = true
     const dl = shown.pop(); await shot('W5_page_written_origin', dl)
     say(`W5 a key origin the page wrote on the output paying it; dialog (rejected):\n    ${rows(dl)}`)
-    assert.deepEqual(dl.rows.find(([k]) => k === 'You pay'), ['You pay', '9.999 GOLD'])
+    assert.deepEqual(dl.rows.find(([k]) => k === 'You send'), ['You send', '9.999 GOLD'])
     assert.equal(a.error, 'the user rejected the request')
   }
   say('every case passed')

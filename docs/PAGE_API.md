@@ -143,29 +143,31 @@ and these are its rules in every wallet that serves it.
 
 The last six serve a site that builds its own transactions, such as Pignus, which composes every
 loan's transaction from the coins `getUtxos` lists and the terms it checked itself. `getNetwork`
-needs no connection; the others do. `signPset` takes every key origin off the site's PSET and
-writes the wallet's own on it (a site cannot know them), so what counts as the wallet's, and what
-its signer signs, are exactly the scripts the wallet's descriptor derives; it then reads the PSET
-from its bytes, so a transparent transaction, which is what a covenant settles, reads in full. Each
-input is signed with the hash type its `PSBT_IN_SIGHASH_TYPE` names, read from the same parsed PSET
-the signer signs, under the provider protocol's rule (the extension's `doc/PROVIDER.md`, `signPset`;
-`pset-scope.js` here): `all` (or none written) is signed; `single`, `all|anyonecanpay` and
-`single|anyonecanpay` only when the request declares them in `allowSighash` (one name or a list, as
-the kit spells them; a resting order declares `single|anyonecanpay`); `none` in any combination,
-`single` on an input with no output at its index, the rangeproof flag and any other value never.
-The dialog shows, for a declared type, **Your signature** (in words, what it covers and what can
-still change after signing), **Your coin it spends** and **The one payment it covers**; then
-**You pay** (each asset the wallet sends, the fee apart) and **You receive**, which count only
-what every one of the wallet's signatures covers; **Network fee**, an amount of its asset (with ",
-paid by the transaction, not from your coins" when another coin pays it), or "not covered by your
-signature: whoever completes the transaction sets it"; and **Asked by**, then **Approve** or
-**Reject**. On approval the page reads the PSET again and signs only if it still reads as the
-dialog showed; only the site's own bytes are signed, and no key origin is left on the PSET that
-goes back. Before any dialog it refuses a PSET it cannot read (`this wallet cannot read that
+needs no connection; the others do. `signPset` is the provider protocol's (the extension's
+`doc/PROVIDER.md`, `signPset`), read and signed by the wallet kit: `Wollet.signingScope` reads the
+transaction the signer will sign and the wallet's own records (its coins by outpoint, its scripts
+and blinding keys), never a field the site wrote beside it, and `Signer.signScoped` signs only the
+coins it named, and only while the PSET still gives the reading the dialog showed. Each coin is
+signed with the hash type its `PSBT_IN_SIGHASH_TYPE` names: `all` (or none written); `single`,
+`all|anyonecanpay` and `single|anyonecanpay` only when the request declares them in
+`allowSighash` (one name or a list, as the kit spells them; a resting order declares
+`single|anyonecanpay`); `none` in any combination, `single` on an input with no output at its
+index, the rangeproof flag and any other value never. The dialog's rows are the extension's
+(`pset-scope.js`): for a declared type, **Your signature** (what it covers and what can still
+change), **Your coin it spends**, **The one payment it covers** and a **Note** that a resting
+order's signature stays valid until the coin is spent; then **You send** and **You receive**,
+absolute amounts counting only payments every signature covers; **Network fee**, an amount of its
+asset (with ", paid by the transaction, not from your coins" when another coin pays it), or "not
+covered by your signature: whoever completes the transaction sets it"; notes for a payment to the
+wallet hidden by a key it does not hold, another coin creating new units of an asset, and a lock
+time; and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
+it. Before any dialog it refuses a PSET that gives no transaction (`this wallet cannot read that
 transaction, so it signs nothing`), one in which none of the inputs is the wallet's (`this wallet
-holds none of the inputs in that transaction`), one that spends a confidential coin of the
-wallet's, and a hash type it does not sign or that the request did not declare (the reason names
-the `allowSighash` it needs).
+holds none of the inputs in that transaction`), a coin described differently from the coin the
+wallet holds or one it does not hold unspent, an issuance or a peg-in on the wallet's coin, and a
+hash type it does not sign or that the request did not declare (the reason names the
+`allowSighash` it needs). A page whose wallet kit lacks `Wollet.signingScope` signs nothing for a
+site.
 `broadcast` sends Sequentia transactions only; `chain: 'bitcoin'` is refused.
 
 `prepareCoins` asks for coins on the chain in the clear, which a site's transaction can spend.

@@ -1941,8 +1941,7 @@ import { hostedBtcLightning } from './btc-lightning.js';
 import { admittedReceives, admittedSources } from './tooling/lsp/single-step-book.mjs';
 import { postExisting, orderFromCovenantTerms } from './covenant-order.js';
 import { composerState, setComposerRail, canonicalPair } from './swap.js';
-import { mountPageApi, readSitePset, readAllow, planKey } from './wallet-api.js';
-import { stripBip32, withoutKeyOrigins } from './pset-bytes.js';
+import { mountPageApi } from './wallet-api.js';
 import { mountContracts } from './contracts.js';
 import { watchTips } from './tip-watch.js';
 import { reapplyUnseen } from './own-txs.js';
@@ -4728,16 +4727,6 @@ function initLeaves(){
 // What a site its owner connects on this page may reach over the page API's channel
 // (wallet-api.js, docs/PAGE_API.md): the account, the balances, and orders settled the way the
 // Trade tab settles a trade (site-orders.js), each shown in this page's dialog first.
-// A site's PSET read as the page signs it: every key origin the site wrote taken off and the
-// wallet's own put on, so the inputs the signer signs and what counts as the wallet's are exactly
-// the scripts its descriptor derives; and each input's hash type as the kit reads it from that same
-// PSET (`PsetInput.sighash()`), so the type checked is the type signed.
-function sitePsetRead(b64){
-  const p = new Pset(withoutKeyOrigins(String(b64)));
-  p.addDetails(wollet);
-  const detailed = { pset: p.toString(), sighash: p.inputs().map((i)=> i.sighash()) };
-  return { p, detailed };
-}
 // The wallet's coins on the chain that a site's transaction can spend: those in the clear (a
 // confidential coin cannot be spent where every amount is read), in the provider's shape.
 function siteUtxos(){
@@ -4834,23 +4823,25 @@ function siteDeps(){
     network: ()=> ({ network: DEV_CHAIN ? 'sequentia-regtest' : 'sequentia-testnet', genesis: network.genesisBlockHash().toString() }),
     address: async ()=>{ const r = wollet.address(addrIndex == null ? undefined : addrIndex); const a = r.address(); return { address: (a.toUnconfidential ? a.toUnconfidential() : a).toString(), index: r.index() }; },
     utxos: async ()=> siteUtxos(),
-    // The site's PSET with every key origin it wrote taken off and the wallet's own put on, and each
-    // input's hash type as the kit reads it there (wallet-api.js readSitePset).
-    detailed: (b64)=> sitePsetRead(b64).detailed,
+    // What a site's PSET commits this wallet to, read by the kit from the transaction its signer
+    // will sign and the wallet's own records (Wollet.signingScope); a kit without that reading signs
+    // nothing for a site.
+    scope: (b64, allow)=>{
+      if(typeof wollet.signingScope !== 'function') throw new Error('this wallet cannot read that transaction, so it signs nothing');
+      let p; try{ p = new Pset(String(b64)); }catch{ throw new Error('this wallet cannot read that transaction, so it signs nothing'); }
+      try{ return JSON.parse(wollet.signingScope(p, allow)); }catch(e){ throw new Error(String((e && e.message) || e)); }
+    },
     scriptAddress: (hex)=>{
       try{
         const hrp = String(wollet.address(0).address().toUnconfidential().toString()).split('1')[0];
         return btc.Address({ bech32: hrp, pubKeyHash: 0x6f, scriptHash: 0xc4, wif: 0xef }).encode(btc.OutScript.decode(Uint8Array.from(String(hex).match(/../g) || [], (h)=> parseInt(h, 16))));
       }catch{ return null; }
     },
-    // Signs only a PSET that still reads as the plan its dialog showed, read on the object signed.
-    signPset: async (b64, allowSighash, shownKey)=> withWollet(async ()=>{
-      const { p, detailed } = sitePsetRead(b64);
-      if(planKey(readSitePset(detailed, readAllow(allowSighash))) !== shownKey) throw new Error('the transaction is not the one shown; nothing was signed');
-      let signed;
-      try{ signed = signer.sign(p); }
-      catch(e){ if(/No signature added/i.test(String(e && e.message))) throw new Error('this wallet holds none of the inputs in that transaction'); throw e; }
-      return stripBip32(signed.toString());
+    // Signs through the kit's Signer.signScoped: it reads the PSET again and signs only what gives the
+    // digest the dialog showed, and returns it with no key origin on it.
+    signPset: async (b64, allow, digest)=> withWollet(async ()=>{
+      try{ return signer.signScoped(wollet, new Pset(String(b64)), allow, String(digest || '')).toString(); }
+      catch(e){ throw new Error(String((e && e.message) || e)); }
     }),
     broadcast: async ({ pset, hex })=> withWollet(async ()=>{
       const tx = pset ? wollet.finalize(new Pset(pset)) : new Transaction(hex);

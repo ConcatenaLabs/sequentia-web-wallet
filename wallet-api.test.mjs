@@ -209,24 +209,9 @@ test('a site over the channel: signMessage behind its own dialog, and only a rea
 })
 
 // A site that builds its own transactions (Pignus): its network, address and coins; a transaction
-// it composed, signed behind this page's dialog with what it does to this wallet; the broadcast;
-// coins moved onto the chain for it. The fixture is a site-built transparent PSET whose input 1
-// and outputs 2 and 3 pay the wallet's script; `detailed` marks them as the wallet's own the way
-// Pset.addDetails writes key origins.
-function withOrigins (b64, ins, outs) {
-  const b = Buffer.from(b64, 'base64'); let i = 5
-  const varint = () => { const x = b[i++]; if (x < 0xfd) return x; if (x === 0xfd) { const v = b.readUInt16LE(i); i += 2; return v } const v = b.readUInt32LE(i); i += 4; return v }
-  const map = () => { const e = []; for (;;) { const kl = varint(); if (!kl) return e; const k = b.subarray(i, i + kl); i += kl; const vl = varint(); const v = b.subarray(i, i + vl); i += vl; e.push([k, v]) } }
-  const vi = (n) => n < 0xfd ? Buffer.from([n]) : Buffer.from([0xfd, n & 0xff, n >> 8])
-  const emit = (e) => Buffer.concat([...e.map(([k, v]) => Buffer.concat([vi(k.length), k, vi(v.length), v])), Buffer.from([0])])
-  const origin = (type) => [Buffer.concat([Buffer.from([type]), Buffer.alloc(33, 2)]), Buffer.alloc(8, 1)]
-  const g = map(); const n = (t) => { const e = g.find(([k]) => k.length === 1 && k[0] === t); return e[1][0] }
-  const parts = [b.subarray(0, 5), emit(g)]
-  for (let k = 0; k < n(4); k++) { const e = map(); if (ins.includes(k)) e.push(origin(0x06)); parts.push(emit(e)) }
-  for (let k = 0; k < n(5); k++) { const e = map(); if (outs.includes(k)) e.push(origin(0x02)); parts.push(emit(e)) }
-  return Buffer.concat(parts).toString('base64')
-}
-
+// it composed, signed behind this page's dialog with what the wallet kit reads it commits the
+// wallet to (site.scope, the kit's Wollet.signingScope, faked here as the kit answers it); the
+// broadcast; coins moved onto the chain for it.
 test('a site over the channel: a transaction it built, signed behind this pageâ€™s dialog; coins moved onto the chain only on approval', async () => {
   const { readFileSync } = await import('node:fs')
   const PSET = readFileSync(new URL('./tooling/fixtures/levo-buy.pset', import.meta.url), 'utf8').trim()
@@ -236,16 +221,26 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   const posted = []
   const ch = { postMessage: (m) => posted.push(m), onmessage: null }
   const shown = []
-  let approve = true, mine = { ins: [1], outs: [2, 3] }, sighash = [1, 1]
+  let approve = true
+  // The kit's answers: the levo-buy fixture as the kit reads it for the wallet holding input 1.
+  const ALL = { txid: 't', lockTime: 0, digest: 'D1', covered: [0, 1, 2, 3, 4], otherIssuances: [],
+    signed: [{ index: 1, outpoint: 'o:1', asset: A, value: '500000000000', sighash: 1, sighashName: 'all', output: null, thisInputOnly: false }],
+    outputs: [{ index: 0, script: '5120aa', mine: false, mineUnopened: false, fee: false, asset: A, value: '25000000000' }, { index: 1, script: '5120cd', mine: false, mineUnopened: false, fee: false, asset: B, value: '90000000000' },
+      { index: 2, script: '0014bd', mine: true, mineUnopened: false, fee: false, asset: A, value: '474999000000' }, { index: 3, script: '0014bd', mine: true, mineUnopened: false, fee: false, asset: B, value: '10000000000' },
+      { index: 4, script: '', mine: false, mineUnopened: false, fee: true, asset: A, value: '1000000' }],
+    balance: { [A]: '-25001000000', [B]: '10000000000' }, fee: { asset: A, value: '1000000' }, feeCovered: true }
+  const SINGLE = { ...ALL, digest: 'D2', covered: [1], fee: null, feeCovered: false, balance: { [A]: '-500000000000' },
+    signed: [{ ...ALL.signed[0], sighash: 0x83, sighashName: 'single|anyonecanpay', output: 1, thisInputOnly: true }] }
+  let scopeNow = ALL, refuseNow = null
   const calls = []
   const site = {
     unlocked: () => true, account: () => ({ network: 'sequentia-testnet', address: 'tb1qx' }),
     network: () => ({ network: 'sequentia-testnet', genesis: 'g' }),
     address: async () => ({ address: 'tb1qx', index: 0 }),
     utxos: async () => [{ txid: 't', vout: 0, asset: A, value: '5', scriptPubkey: '0014', explicit: true }, { txid: 't', vout: 1, asset: B, value: '7', scriptPubkey: '0014', explicit: true }],
-    detailed: (b64) => ({ pset: withOrigins(b64, mine.ins, mine.outs), sighash: sighash.slice() }),
+    scope: (b64, allow) => { calls.push(['scope', allow]); if (refuseNow) throw new Error(refuseNow); return scopeNow },
     scriptAddress: (hex) => 'addr:' + hex.slice(0, 6),
-    signPset: async (b64, allow, key) => { calls.push(['sign', b64, allow, key]); return 'SIGNED' },
+    signPset: async (b64, allow, digest) => { calls.push(['sign', b64, allow, digest]); return 'SIGNED' },
     broadcast: async (a) => { calls.push(['broadcast', a]); return { txid: 'T' } },
     shortOnChain: async (coins) => coins.filter((c) => c.asset === B).map((c) => ({ asset: B, atoms: c.atoms - 7n, fee: { asset: B, atoms: 30000n } })).filter((c) => c.atoms > 0n),
     prepareCoins: async (coins, name) => { calls.push(['prepare', coins.map((c) => [c.asset, String(c.atoms)]), name]) },
@@ -273,58 +268,49 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   assert.deepEqual(a.result.utxos.map((u) => u.vout), [1])
   a = await req(6, 'getUtxos', { asset: 'zz' })
   assert.match(a.error, /64-hex/)
-  // The dialog: what the wallet pays (the fee apart), what it receives, the fee, the site.
+  // The dialog: what the wallet sends (the fee apart), what it receives, the fee, the site.
   approve = false
   a = await req(7, 'signPset', { pset: PSET })
   assert.equal(a.error, 'the user rejected the request')
-  assert.deepEqual(calls, [])
+  assert.deepEqual(calls.filter(([k]) => k === 'sign'), [])
   const d = shown.pop()
   assert.equal(d.title, 'Sign a transaction for Pignus?')
-  assert.deepEqual(d.rows, [['You pay', '250 USDX'], ['You receive', '100 GOLD'], ['Network fee', '0.01 USDX'], ['Asked by', key]])
+  assert.equal(d.text, 'Pignus built this transaction. This is what your signature commits you to; approve it only if it is what you asked for there.')
+  assert.deepEqual(d.rows, [['You send', '250 USDX'], ['You receive', '100 GOLD'], ['Network fee', '0.01 USDX'], ['Asked by', key]])
   approve = true
-  a = await req(8, 'signPset', { pset: PSET })
-  assert.deepEqual(a.result, { pset: 'SIGNED' }); assert.equal(calls[0][1], PSET, 'the siteâ€™s own bytes are signed')
-  assert.equal(calls[0][2], null); assert.match(calls[0][3], /"signed":\[\[1,1\]\]/, 'the page signs only the plan its dialog showed')
   calls.length = 0
-  // What each signature covers: a type other than all only when declared, none never, and the
-  // dialog then counts only the coin and the one payment the signature covers.
-  let refusedBefore = shown.length
-  sighash = [1, 0x83]
-  a = await req(81, 'signPset', { pset: PSET })
-  assert.match(a.error, /input 1 asks for a signature with hash type single\|anyonecanpay, which the site did not declare \(allowSighash: "single\|anyonecanpay"\)/)
-  sighash = [1, 0x02]
-  a = await req(82, 'signPset', { pset: PSET, allowSighash: 'single|anyonecanpay' })
-  assert.match(a.error, /cover none of the outputs/)
-  a = await req(83, 'signPset', { pset: PSET, allowSighash: 'none' })
-  assert.match(a.error, /never signs it/)
-  sighash = [1, 0x41]
-  a = await req(84, 'signPset', { pset: PSET })
-  assert.match(a.error, /the rangeproof flag/)
-  assert.equal(shown.length, refusedBefore, 'every refusal came before any dialog')
-  assert.deepEqual(calls, [])
-  sighash = [1, 0x83]
+  a = await req(8, 'signPset', { pset: PSET })
+  assert.deepEqual(a.result, { pset: 'SIGNED' })
+  assert.deepEqual(calls, [['scope', []], ['sign', PSET, [], 'D1']], 'the siteâ€™s own bytes, signed only as the digest shown')
+  calls.length = 0
+  // A declared resting order: the coin, the one payment, how long it stays valid.
+  scopeNow = SINGLE
   a = await req(85, 'signPset', { pset: PSET, allowSighash: 'single|anyonecanpay' })
   assert.deepEqual(a.result, { pset: 'SIGNED' })
-  assert.equal(calls[0][2], 'single|anyonecanpay')
-  const nd = shown.pop()
-  assert.deepEqual(nd.rows, [
+  assert.deepEqual(calls.at(-1), ['sign', PSET, ['single|anyonecanpay'], 'D2'])
+  assert.deepEqual(shown.pop().rows, [
     ['Your signature', 'covers only this coin and this one payment. Everything else in the transaction can still change after you sign: other coins and payments can be added, removed or replaced.'],
     ['Your coin it spends', '5000 USDX'],
     ['The one payment it covers', '900 GOLD to addr:5120cd'],
-    ['Your signature', 'What you pay and receive here counts only what all of your signatures cover.'],
-    ['You pay', '5000 USDX'],   // the change (output 2) and the 100 GOLD (output 3) are not covered
+    ['Note', 'It stays valid until you spend this coin: whoever holds it can complete the transaction at any time before that.'],
+    ['Note', 'What you send and receive here counts only what all of your signatures cover.'],
+    ['You send', '5000 USDX'],
     ['Network fee', 'not covered by your signature: whoever completes the transaction sets it'],
     ['Asked by', key]])
-  calls.length = 0
-  sighash = [1, 1]
-  // Refused before any dialog: nothing of this wallet's, or no PSET at all.
+  // The kit's refusals reach the site before any dialog, in its words; nothing is signed.
   const before = shown.length
-  mine = { ins: [], outs: [2] }
-  a = await req(9, 'signPset', { pset: PSET })
-  assert.equal(a.error, 'this wallet holds none of the inputs in that transaction')
-  a = await req(10, 'signPset', { pset: 'bm90IGEgcHNldA==' })
-  assert.equal(a.error, 'this wallet cannot read that transaction, so it signs nothing')
+  calls.length = 0
+  for (const why of ['input 1 asks for a signature with hash type none: it would cover none of the outputs, so anyone could send the coin anywhere; this wallet never signs that',
+    'input 0 describes this wallet\'s coin differently from the coin the wallet holds; it signs nothing',
+    'this wallet holds none of the inputs in that transaction']) {
+    refuseNow = why
+    a = await req(9, 'signPset', { pset: PSET })
+    assert.equal(a.error, why)
+  }
+  refuseNow = null
   assert.equal(shown.length, before)
+  assert.deepEqual(calls.filter(([k]) => k === 'sign'), [])
+  scopeNow = ALL
   a = await req(11, 'broadcast', { pset: 'SIGNED' })
   assert.deepEqual(a.result, { txid: 'T' })
   a = await req(12, 'broadcast', { hex: 'zz' })
