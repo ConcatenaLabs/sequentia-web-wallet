@@ -9790,7 +9790,18 @@ async function fillMax(r){
       else {
       // Another operator's code: the Ark pays it with a fee Max can't size yet.
       if(!inTree && max<=0n && tree>0n) throw new Error(DEFAULT_WORDS.maxArkElsewhere);
-      if(!inTree && sendFee && sendFee.hex===hex && !isOampAsset(hex)){
+      if(!inTree && sendFee && sendFee.hex===hex && hex===POLICY_HEX && others===0n && !isConfidentialAddress(r.querySelector('.raddr').value)){
+        // Max of tSEQ with its fee in tSEQ, to an address in the clear: the kit's drain, every tSEQ
+        // coin in and no change out. The amount shown is what the drain pays this address; the
+        // review shows the same.
+        const addr=r.querySelector('.raddr').value.trim();
+        if(!addr) throw new Error('enter the address first, so the fee can be sized');
+        const rows=collectRows().filter(x=>x.addr && x.amtS && x.asset!==POLICY_HEX);
+        rows.push({ addr, asset:hex, amtS:'1', ref:null, drain:true });
+        max = drainedAtoms(buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }), addr);
+        r._drainFor = { addr, amtS: fmtAtoms(max, m.precision).replace(/,/g,'') };
+      }
+      else if(!inTree && sendFee && sendFee.hex===hex && !isOampAsset(hex)){
         // Size the transaction with every coin of the asset in it, then take its fee off.
         const addr=r.querySelector('.raddr').value.trim();
         if(!addr) throw new Error('enter the address first, so the fee can be sized');
@@ -9892,6 +9903,16 @@ function addRecipientRow(){
   assetChooser(rsel);
   updateFeeForSendType();
 }
+// What a drained payment pays its address: the tSEQ of the outputs to that address's script.
+function drainedAtoms(pset, addr){
+  const spk = new Address(addr).scriptPubkey().toString();
+  let n = 0n;
+  for(const o of pset.outputs()){
+    try{ if(o.scriptPubkey().toString()===spk && o.asset() && o.asset().toString()===POLICY_HEX) n += BigInt(o.amount()); }catch{}
+  }
+  if(n<=0n) throw new Error('nothing left to send after the fee');
+  return n;
+}
 function collectRows(){
   const out=[];
   for(const r of $('recipients').children){
@@ -9903,7 +9924,9 @@ function collectRows(){
     // Preserve the ⇄ reference-input details so the review can show "typed X REF -> sending Y TICKER".
     const ref = (amtInput && amtInput._refMode && (amtInput.value||'').trim())
       ? { typed:(amtInput.value||'').trim(), ccy:(amtInput._refCcy||REF) } : null;
-    out.push({addr, amtS, asset, ref});
+    // Still the Max it was (same address and amount, tSEQ): sent as the kit's drain.
+    const d=r._drainFor, drain = !!d && asset===POLICY_HEX && d.addr===addr && d.amtS===amtS;
+    out.push(drain ? {addr, amtS, asset, ref, drain} : {addr, amtS, asset, ref});
   }
   return out;
 }
@@ -10018,6 +10041,10 @@ function buildSendPset(rows, fee){
     const sats=parseAtoms(r.amtS, sendPrecision(r.asset));
     if(sats<=0n) throw new Error('amount must be greater than zero');
     const assetId = r.asset===POLICY_HEX ? POLICY : new AssetId(r.asset);
+    // Max of tSEQ, its fee in tSEQ (fillMax): every tSEQ coin goes in and all of it, less the fee,
+    // goes to this address, with no change, so nothing stays behind (no confidential change, no
+    // change too small to relay).
+    if(r.drain && r.asset===POLICY_HEX){ b = b.drainLbtcWallet().drainLbtcTo(a); continue; }
     // Sequentia default addresses are non-confidential (tb1…): lwk only accepts
     // those via addExplicitRecipient. Confidential (tsqb1…) go through the blinded path.
     if(a.isBlinded()) b = r.asset===POLICY_HEX ? b.addLbtcRecipient(a, sats) : b.addRecipient(a, sats, assetId);
@@ -11107,7 +11134,8 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       const pset = buildSendPset(rows, { hex: faHex, unitsPerVb: sendFee ? sendFee.unitsPerVb : 0 });
       endBuild();
       // Structured review rows (recipient, resolved atoms, asset, ⇄ ref details) — never blind-sign.
-      const reviewRows = rows.map(r=>({ addr:r.addr, atoms:parseAtoms(r.amtS, sendPrecision(r.asset)), hex:r.asset, ref:r.ref }));
+      // A drained row shows what the drain pays, read from the transaction itself.
+      const reviewRows = rows.map(r=>({ addr:r.addr, atoms: r.drain ? drainedAtoms(pset, r.addr) : parseAtoms(r.amtS, sendPrecision(r.asset)), hex:r.asset, ref:r.ref }));
       // Default mode says plainly what a payment to a confidential address does not hide (#585).
       const seen = !devMode() && rows.some(r=>isConfidentialAddress(r.addr)) ? [['', DEFAULT_WORDS.confidentialSeen]] : [];
       // Default mode: one asset reads as the contract's review (reviewBroadcast `plain`).
