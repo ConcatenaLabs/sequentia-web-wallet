@@ -121,7 +121,7 @@ answers and refusals:
 | `getNetwork()` | silent | `{ network, genesis }`: the network's name and its genesis block hash |
 | `getAddress()` | silent | `{ address, index }`: the shared `tb1` address |
 | `getUtxos({ asset? })` | silent | `{ utxos: [{ txid, vout, asset, value, scriptPubkey, address, height, explicit }] }`: the wallet's coins on the chain in the clear, the ones a site's transaction can spend |
-| `signPset({ pset })` | this page's dialog: "Sign a transaction for Pignus?" | `{ pset }`: signed for this wallet's inputs, neither finalized nor broadcast |
+| `signPset({ pset, allowSighash? })` | this page's dialog: "Sign a transaction for Pignus?" | `{ pset }`: signed for this wallet's inputs, neither finalized nor broadcast |
 | `broadcast({ pset? , hex? })` | silent | `{ txid }`: a signed PSET finalized and sent, or a raw transaction sent, on Sequentia |
 | `prepareCoins({ coins: [{ asset, amount }] })` | this page's dialog when anything moves: "Get coins ready for Pignus?" | `{ moved: [{ asset, amount }] }`: what was moved onto the chain, empty when the coins were there |
 
@@ -143,15 +143,38 @@ and these are its rules in every wallet that serves it.
 
 The last six serve a site that builds its own transactions, such as Pignus, which composes every
 loan's transaction from the coins `getUtxos` lists and the terms it checked itself. `getNetwork`
-needs no connection; the others do. `signPset` reads the PSET from its bytes once the wallet has
-written its own key origins on it (a site cannot know them), so a transparent transaction, which is
-what a covenant settles, reads in full. The dialog shows **You pay** (each asset the wallet sends,
-the fee apart), **You receive**, **Network fee** (with ", paid by the transaction, not from your
-coins" when another input pays it) and **Asked by**, then **Approve** or **Reject**; only the
-site's own bytes are signed, and the key origins are taken out again before the PSET goes back.
-Before any dialog it refuses a PSET it cannot read (`this wallet cannot read that transaction, so
-it signs nothing`), one in which none of the inputs is the wallet's (`this wallet holds none of
-the inputs in that transaction`), and one that spends a confidential coin of the wallet's.
+needs no connection; the others do. `signPset` is the provider protocol's (the extension's
+`doc/PROVIDER.md`, `signPset`), read and signed by the wallet kit: `Wollet.signingScope` reads the
+transaction the signer will sign, witnesses aside, and the wallet's own records (its coins by
+outpoint, its scripts), never a field the site wrote beside it, and `Signer.signScoped` signs only the
+coins it named, and only while the PSET still gives the reading the dialog showed. Each coin is
+signed with the hash type its `PSBT_IN_SIGHASH_TYPE` names: `all` (or none written); `single`,
+`all|anyonecanpay` and `single|anyonecanpay` only when the request declares them in
+`allowSighash` (one name or a list, as the kit spells them; a resting order declares
+`single|anyonecanpay`); `none` in any combination, `single` on an input with no output at its
+index, the rangeproof flag and any other value never. The dialog's rows are the extension's
+(`pset-scope.js`): for a declared type, **Your signature** (what it covers and what can still
+change), **Your coin it spends**, **The one payment it covers** and a **Note** that a resting
+order's signature stays valid until the coin is spent, so sending all of that asset to yourself,
+which spends that coin too, cancels it;
+then **You send**, everything that leaves the wallet, its part of the fee included, and **You
+receive**, absolute amounts counting only payments every signature covers; **Network fee**, one row per
+asset, every fee output the signatures cover totalled, never who pays it ("for the whole
+transaction" only when the signatures cover every output; "not covered by your signature: whoever
+completes the transaction sets it" when they cover no fee output; "none: this transaction pays no
+network fee" when they cover every output and none is a fee); notes, each only on what the signatures
+commit to, for a hidden payment to the wallet (not counted: whoever built the transaction can make
+it one the wallet can never read or spend), another coin issuing an asset (its asset and amount, in
+its smallest units when the wallet has no name for it), a relative lock on a coin the wallet signs,
+and a lock time when a node enforces it (every signature commits to a sequence that is not final); and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
+it. Before any dialog it refuses a PSET that gives no transaction (`this wallet cannot read that
+transaction, so it signs nothing`), one in which none of the inputs is the wallet's (`this wallet
+holds none of the inputs in that transaction`), a coin described differently from the coin the
+wallet holds or one it does not hold unspent, an issuance or a peg-in on the wallet's coin, a fee output whose amount is not in the clear,
+and a hash type it does not sign or that the request did not declare (the reason names the
+`allowSighash` it needs). The kit refuses with a code, and `pset-scope.js` `refusalWords` gives the
+sentence. A page whose wallet kit lacks `Wollet.signingScope` signs nothing for a
+site.
 `broadcast` sends Sequentia transactions only; `chain: 'bitcoin'` is refused.
 
 `prepareCoins` asks for coins on the chain in the clear, which a site's transaction can spend.

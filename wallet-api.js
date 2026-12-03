@@ -18,7 +18,7 @@
 
 import { readRequest, planSend, leafBalancesAnswer } from './leaf-request.js'
 import { ORDER_FEATURES } from './site-orders.js'
-import { describeTransparent } from './pset-bytes.js'
+import { approvalLines, allowList, refusalWords, kitRefusal } from './pset-scope.js'
 
 export const CHANNEL = 'sequentia-wallet'
 export const NOT_DEVELOPER = 'leaves are a developer-mode rail: turn developer mode on in the wallet’s Settings'
@@ -46,20 +46,23 @@ const siteName = (page) => siteEntry(page)[1]
 // The words of a site's transaction in this page's dialog (docs/DEFAULT_MODE.md, Connect).
 export const PSET_WORDS = Object.freeze({
   title: (name) => 'Sign a transaction for ' + name + '?',
-  text: (name) => name + ' built this transaction. This is what it does to your wallet; approve it only if it is what you asked for there.',
-  youPay: 'You pay',
-  youReceive: 'You receive',
-  fee: 'Network fee',
-  feeNotYours: ', paid by the transaction, not from your coins',
+  text: (name) => name + ' built this transaction. This is what your signature commits you to; approve it only if it is what you asked for there.',
   askedBy: 'Asked by',
   nothingOfYours: 'this wallet holds none of the inputs in that transaction',
   unreadable: 'this wallet cannot read that transaction, so it signs nothing',
-  blinded: 'that transaction spends a confidential coin of this wallet; a site’s transaction spends coins in the clear only',
   moveTitle: (name) => 'Get coins ready for ' + name + '?',
   moveText: (name) => name + ' needs coins on the chain for what you asked there. The wallet moves them to your own address; they stay yours, and only the fee for the move is paid.',
   move: 'Moves',
   moveFee: 'Fee for the move',
 })
+// A site's PSET is read by the wallet kit, from the transaction its signer will sign and the
+// wallet's own records, never from a field the site wrote beside it: the page's
+// `site.scope(b64, allowSighash)` answers the kit's `Wollet.signingScope` (refusing, before any
+// dialog, whatever the wallet does not sign), and `site.signPset(b64, allowSighash, digest)` signs
+// through the kit's `Signer.signScoped`, which reads it again and signs only what gives the digest
+// the dialog showed. The dialog's rows are pset-scope.js's, the extension's words.
+export { allowList }
+
 // What a message to sign may hold: one line of text a person can read whole in the dialog. Control
 // characters, line breaks and the marks that reorder text are refused, so what is shown is what is
 // signed.
@@ -276,7 +279,7 @@ export function mountPageApi (ctx) {
       case 'getCapabilities': {
         const psets = typeof site.signPset === 'function'
         return { provider: PROVIDER, methods: psets ? [...SITE_METHODS, ...PSET_METHODS] : SITE_METHODS, events: ['accountsChanged', 'modeChanged'],
-          features: ['orders', 'balances-total', 'sign-message', ...(psets ? ['pset-site-built', 'prepare-coins'] : []), ...ORDER_FEATURES] }
+          features: ['orders', 'balances-total', 'sign-message', ...(psets ? ['pset-site-built', 'pset-sighash', 'prepare-coins'] : []), ...ORDER_FEATURES] }
       }
       case 'getWalletMode':
         return { mode: leaves.mode() }
@@ -348,12 +351,16 @@ export function mountPageApi (ctx) {
       case 'signPset': {
         const pset = String(params.pset ?? '')
         if (!pset) throw new Error('pset is required')
+        const allow = allowList(params.allowSighash)
         return oneAtATime(async () => {
-          const d = readPset(pset)
+          const scope = readPset(pset, allow)
           site.attention && site.attention()
           const name = siteName(pageKey)
-          await approved({ title: PSET_WORDS.title(name), text: PSET_WORDS.text(name), rows: psetRows(d, pageKey) })
-          return { pset: await site.signPset(pset) }
+          await approved({ title: PSET_WORDS.title(name), text: PSET_WORDS.text(name), rows: psetRows(scope, pageKey) })
+          try { return { pset: await site.signPset(pset, allow, scope.digest) } } catch (e) {
+            const r = kitRefusal(e)
+            throw new Error(r ? refusalWords(r) : String((e && e.message) || e))
+          }
         })
       }
       case 'broadcast': {
@@ -381,35 +388,24 @@ export function mountPageApi (ctx) {
   }
 
   // An amount as default mode writes it: the asset's own decimals and its ticker, never atoms.
+  // The name from the wallet's record, or the start of the id when assetMeta made it up (unnamed).
   function plain (atoms, hex) {
     let m = {}; try { m = ctx.assetMeta(hex) || {} } catch {}
-    const t = m.ticker && m.ticker !== '?' ? m.ticker : String(hex).slice(0, 12) + '…'
+    const t = !m.unnamed && m.ticker ? m.ticker : String(hex).slice(0, 12) + '…'
     return ctx.fmtAtoms(BigInt(atoms), m.precision ?? 8) + ' ' + t
   }
-  // What a site's transaction does to this wallet: read from its bytes once the wallet's own key
-  // origins are on it (the site cannot know them), so a covenant's transparent transaction reads.
-  function readPset (b64) {
-    let t
-    try { t = describeTransparent(ctx.site.detailed(b64)) } catch { throw new Error(PSET_WORDS.unreadable) }
-    if (t.inputs.some((i) => i.mine && i.blinded)) throw new Error(PSET_WORDS.blinded)
-    if (!t.inputs.some((i) => i.mine)) throw new Error(PSET_WORDS.nothingOfYours)
-    if (t.outputs.some((o) => o.atoms == null || o.asset == null)) throw new Error(PSET_WORDS.unreadable)
-    return t
+  // What a site's transaction commits this wallet to: the kit's reading (site.scope), or its refusal.
+  function readPset (b64, allow) {
+    if (typeof ctx.site.scope !== 'function') throw new Error(PSET_WORDS.unreadable)
+    const scope = ctx.site.scope(b64, allow)
+    if (scope && scope.refusal) throw new Error(refusalWords(scope.refusal))
+    return scope
   }
-  // You pay and You receive are what moves between this wallet and others; the fee is its own row,
-  // taken out of what you pay when your coins pay it.
-  function psetRows (t, pageKey) {
-    const rows = []
-    const d = { ...t.deltas }
-    const fee = t.fee != null && t.feeAsset ? t.fee : null
-    const yoursPaysFee = fee != null && (d[t.feeAsset] || 0n) <= -fee
-    if (yoursPaysFee) d[t.feeAsset] += fee
-    const deltas = Object.entries(d).filter(([, v]) => v !== 0n)
-    for (const [h, v] of deltas) if (v < 0n) rows.push([PSET_WORDS.youPay, plain(-v, h)])
-    for (const [h, v] of deltas) if (v > 0n) rows.push([PSET_WORDS.youReceive, plain(v, h)])
-    if (fee != null) rows.push([PSET_WORDS.fee, plain(fee, t.feeAsset) + (yoursPaysFee ? '' : PSET_WORDS.feeNotYours)])
-    rows.push([PSET_WORDS.askedBy, pageKey])
-    return rows
+  function psetRows (scope, pageKey) {
+    const address = (hex) => (ctx.site.scriptAddress && ctx.site.scriptAddress(hex)) || null
+    // The asset's name from the wallet's record, or no name when it has none (assetMeta's unnamed).
+    const ticker = (h) => { let m = {}; try { m = ctx.assetMeta(h) || {} } catch {} return m.unnamed ? null : (m.ticker || null) }
+    return [...approvalLines(scope, { amount: (atoms, h) => plain(atoms, h), address, ticker }), [PSET_WORDS.askedBy, pageKey]]
   }
   function readCoins (coins) {
     if (!Array.isArray(coins) || !coins.length) throw new Error('coins must be a list of { asset, amount }')
