@@ -388,9 +388,10 @@ export function mountPageApi (ctx) {
   }
 
   // An amount as default mode writes it: the asset's own decimals and its ticker, never atoms.
+  // The name from the wallet's record, or the start of the id when assetMeta made it up (unnamed).
   function plain (atoms, hex) {
     let m = {}; try { m = ctx.assetMeta(hex) || {} } catch {}
-    const t = m.ticker && m.ticker !== '?' ? m.ticker : String(hex).slice(0, 12) + '…'
+    const t = !m.unnamed && m.ticker ? m.ticker : String(hex).slice(0, 12) + '…'
     return ctx.fmtAtoms(BigInt(atoms), m.precision ?? 8) + ' ' + t
   }
   // What a site's transaction commits this wallet to: the kit's reading (site.scope), or its refusal.

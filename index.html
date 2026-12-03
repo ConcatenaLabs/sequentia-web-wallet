@@ -2109,9 +2109,11 @@ async function loadRegistry(){
   } catch {}
 }
 loadRegistry();
-function assetMeta(hex){ if(!hex) return {ticker:'—', name:'Asset', precision:0};   // null/'' guard: live ref-hints value an asset before a market is selected
+// Every answer below that is not read from a record (the labels, the registry, the defaults, a
+// restricted asset's policy record) is made up for display and marked as having no name (unnamed).
+function assetMeta(hex){ if(!hex) return {ticker:'—', name:'Asset', precision:0, unnamed:true};   // null/'' guard: live ref-hints value an asset before a market is selected
   if(hex==='BTC') return {ticker:'BTC', name:'Bitcoin testnet4', precision:8};
-  if(hex.startsWith('oamp:')){ const m=oampAssets[hex.slice(5)]; return m ? {ticker:m.ticker||'?', name:m.name||'Restricted asset', precision:m.precision||0} : {ticker:'?', name:'Restricted asset', precision:0}; }
+  if(hex.startsWith('oamp:')){ const m=oampAssets[hex.slice(5)]; return m ? {ticker:m.ticker||'?', name:m.name||'Restricted asset', precision:m.precision||0, ...(m.ticker ? {} : {unnamed:true})} : {ticker:'?', name:'Restricted asset', precision:0, unnamed:true}; }
   if(hex===POLICY_HEX) return {ticker:'tSEQ', name:'Sequence', precision:8};
   // A restricted asset by the ticker its policy server lists (the issuer's own record), never by its id.
   let om = null; try{ om = !labels()[hex] && oampAssets[hex]; }catch{}
