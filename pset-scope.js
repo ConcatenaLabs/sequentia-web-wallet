@@ -1,4 +1,4 @@
-// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at d8e13ce30c2927a17114b593b395e1c752fec60b, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
+// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 9e0de6528c5594131115cbefc0f6f20344cf8587, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
 // What the approval of a site's transaction says, in either wallet and in either mode.
 //
 // The facts come from the kit, never from here: `Wollet.signingScope(pset, allowSighash)` reads
@@ -29,13 +29,15 @@ export const SCOPE_WORDS = Object.freeze({
   feeInPayment: (amount) => amount + ' in the one payment your signature covers; whoever completes the transaction can add more',
   counts: 'What you send and receive here counts only what all of your signatures cover.',
   feeFree: 'not covered by your signature: whoever completes the transaction sets it',
+  feeNone: 'none: this transaction pays no network fee',
   staysValid: (ticker) => 'It stays valid until this coin is spent: to cancel the order, send all your ' + ticker + ' to yourself, which spends this coin too.',
   hidden: 'A hidden payment to this wallet is not counted: whoever built this transaction can make it one this wallet can never read or spend.',
   issues: (what) => 'Another coin in this transaction creates ' + what + '; none of yours are used for it.',
+  unnamed: (atoms, asset) => atoms + ' of the smallest units of an asset this wallet has no name for (' + asset.slice(0, 8) + '…)',
   lockBlocks: (n, coin) => 'This transaction cannot confirm until ' + n + (n === 1 ? ' block' : ' blocks') + ' after your coin of ' + coin + ' confirmed.',
   lockTime: (span, coin) => 'This transaction cannot confirm until about ' + span + ' after your coin of ' + coin + ' confirmed.',
-  lockHeight: (h) => 'It cannot be confirmed before block ' + h + '.',
-  lockUntil: (iso) => 'It cannot be confirmed before ' + iso + '.',
+  lockHeight: (h) => 'It cannot be confirmed until after block ' + h + '.',
+  lockUntil: (iso) => 'It cannot be confirmed until after ' + iso + '.',
 });
 
 // What one signature narrower than "all" leaves free.
@@ -90,17 +92,23 @@ export function approvalLines(scope, { amount, address, ticker }) {
   const deltas = Object.entries(scope.balance).map(([a, v]) => [a, BigInt(v)]).filter(([, v]) => v !== 0n);
   for (const [a, v] of deltas) if (v < 0n) rows.push([W.youSend, amount(-v, a)]);
   for (const [a, v] of deltas) if (v > 0n) rows.push([W.youReceive, amount(v, a)]);
-  if (!scope.fees.length) rows.push([W.fee, W.feeFree]);
+  // No fee output among those covered: none at all when the signatures cover every output (nobody
+  // can add one), otherwise whoever completes the transaction sets it.
+  if (!scope.fees.length) rows.push([W.fee, scope.coversAllOutputs ? W.feeNone : W.feeFree]);
   for (const f of scope.fees) rows.push([W.fee, (scope.coversAllOutputs ? W.feeOf : W.feeInPayment)(amount(f.value, f.asset))]);
 
   // Notes only on what the signatures commit to.
   if (scope.outputs.some((o) => o.hiddenToWallet && covered.has(o.index))) rows.push([W.note, W.hidden]);
+  // An asset with no name here is counted in its smallest units, and said so.
+  const units = (atoms, asset) => (ticker && ticker(asset) ? amount(atoms, asset) : W.unnamed(String(atoms), asset));
   for (const i of scope.issuances) {
-    const what = i.amount != null ? amount(i.amount, i.asset) : 'a hidden amount of ' + nameOf(i.asset);
-    const token = i.tokenAmount != null && i.tokenAmount !== '0' ? ' and ' + amount(i.tokenAmount, i.token) : '';
+    const what = i.amount != null ? units(i.amount, i.asset) : 'a hidden amount of ' + nameOf(i.asset);
+    const token = i.tokenAmount != null && i.tokenAmount !== '0' ? ' and ' + units(i.tokenAmount, i.token) : '';
     rows.push([W.note, W.issues(what + token)]);
   }
-  if (scope.lockTime) {
+  // A lock time is a delay only when a node enforces it: when every signature commits to a sequence
+  // that is not final (the kit's lockTimeBinds). Otherwise nothing is said about it.
+  if (scope.lockTime && scope.lockTimeBinds) {
     rows.push([W.note, scope.lockTime < 500000000 ? W.lockHeight(scope.lockTime)
       : W.lockUntil(new Date(scope.lockTime * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC'))]);
   }

@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { SCOPE_WORDS, scopeWords, approvalLines } from './pset-scope.js'
 import { forbiddenIn } from './user-trade.js'
 
-const BODY_SHA256 = 'bd4eae5937df6dd019b1d31d16fe5d8c6fd314ab0995184e235294ab710167b2'
+const BODY_SHA256 = 'c97451afa88c38cc8c5448339107878897be53d386fcedeadf58dccd254414d3'
 const HEADER = /^\/\/ Vendored from ConcatenaLabs\/sequentia-extension (\S+) at ([0-9a-f]{40}), unchanged below this line/
 
 function vendored () {
@@ -37,7 +37,7 @@ test('the vendored words are the extension\'s default branch', async (t) => {
 })
 
 test('its words carry none of default mode\'s developer words', () => {
-  const texts = Object.values(SCOPE_WORDS).map((w) => (typeof w === 'function' ? w('ADDRESS') : w))
+  const texts = Object.values(SCOPE_WORDS).map((w) => (typeof w === 'function' ? w('ADDRESS', 'ASSET') : w))
   for (const s of [{ output: 0, thisInputOnly: true }, { output: 0 }, { output: null, thisInputOnly: true }]) texts.push(scopeWords(s))
   for (const t of texts) assert.deepEqual(forbiddenIn(t), [], t)
 })

@@ -161,10 +161,12 @@ then **You send**, everything that leaves the wallet, its part of the fee includ
 receive**, absolute amounts counting only payments every signature covers; **Network fee**, one row per
 asset, every fee output the signatures cover totalled, never who pays it ("for the whole
 transaction" only when the signatures cover every output; "not covered by your signature: whoever
-completes the transaction sets it" when they cover none); notes, each only on what the signatures
+completes the transaction sets it" when they cover no fee output; "none: this transaction pays no
+network fee" when they cover every output and none is a fee); notes, each only on what the signatures
 commit to, for a hidden payment to the wallet (not counted: whoever built the transaction can make
-it one the wallet can never read or spend), another coin issuing an asset (its asset and amount),
-a relative lock on a coin the wallet signs, and a lock time; and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
+it one the wallet can never read or spend), another coin issuing an asset (its asset and amount, in
+its smallest units when the wallet has no name for it), a relative lock on a coin the wallet signs,
+and a lock time when a node enforces it (every signature commits to a sequence that is not final); and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
 it. Before any dialog it refuses a PSET that gives no transaction (`this wallet cannot read that
 transaction, so it signs nothing`), one in which none of the inputs is the wallet's (`this wallet
 holds none of the inputs in that transaction`), a coin described differently from the coin the
