@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { SCOPE_WORDS, scopeWords, approvalLines } from './pset-scope.js'
 import { forbiddenIn } from './user-trade.js'
 
-const BODY_SHA256 = 'd20d347fd6610f177086ee44f54b725346b5f15897957aaafb07a33cf84389bd'
+const BODY_SHA256 = 'bd4eae5937df6dd019b1d31d16fe5d8c6fd314ab0995184e235294ab710167b2'
 const HEADER = /^\/\/ Vendored from ConcatenaLabs\/sequentia-extension (\S+) at ([0-9a-f]{40}), unchanged below this line/
 
 function vendored () {
@@ -45,7 +45,7 @@ test('its words carry none of default mode\'s developer words', () => {
 test('a resting order reads as the extension reads it', () => {
   const G = 'a'.repeat(64), U = 'b'.repeat(64)
   const rows = approvalLines({
-    txid: 't', lockTime: 0, digest: 'd', covered: [0], otherIssuances: [], fee: null, feeCovered: false,
+    signedTxid: 't', lockTime: 0, digest: 'd', covered: [0], coversAllOutputs: false, coversAllInputs: false, issuances: [], fees: [],
     balance: { [G]: '-1000', [U]: '4000' },
     signed: [{ index: 0, asset: G, value: '1000', sighash: 0x83, output: 0, thisInputOnly: true }],
     outputs: [{ index: 0, script: '00', mine: true, mineUnopened: false, fee: false, asset: U, value: '4000' }],

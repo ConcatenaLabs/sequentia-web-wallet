@@ -1,4 +1,4 @@
-// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 6c27ef6584bfbc4e0c0df4fe74db63230a855928, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
+// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at d8e13ce30c2927a17114b593b395e1c752fec60b, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
 // What the approval of a site's transaction says, in either wallet and in either mode.
 //
 // The facts come from the kit, never from here: `Wollet.signingScope(pset, allowSighash)` reads
@@ -26,14 +26,16 @@ export const SCOPE_WORDS = Object.freeze({
   youReceive: 'You receive',
   fee: 'Network fee',
   feeOf: (amount) => amount + ' for the whole transaction; what your coins pay of it is in You send',
+  feeInPayment: (amount) => amount + ' in the one payment your signature covers; whoever completes the transaction can add more',
   counts: 'What you send and receive here counts only what all of your signatures cover.',
   feeFree: 'not covered by your signature: whoever completes the transaction sets it',
-  feeUnknown: 'this wallet cannot tell how much it is or in which asset',
-  staysValid: 'It stays valid until this coin is spent: to cancel the order, send this coin to yourself.',
-  hidden: 'A hidden payment to this wallet is included and is not counted, because the wallet cannot be sure it will be able to read it.',
-  otherIssues: 'Another coin in this transaction creates new units of an asset; none of yours are used for it.',
+  staysValid: (ticker) => 'It stays valid until this coin is spent: to cancel the order, send all your ' + ticker + ' to yourself, which spends this coin too.',
+  hidden: 'A hidden payment to this wallet is not counted: whoever built this transaction can make it one this wallet can never read or spend.',
+  issues: (what) => 'Another coin in this transaction creates ' + what + '; none of yours are used for it.',
+  lockBlocks: (n, coin) => 'This transaction cannot confirm until ' + n + (n === 1 ? ' block' : ' blocks') + ' after your coin of ' + coin + ' confirmed.',
+  lockTime: (span, coin) => 'This transaction cannot confirm until about ' + span + ' after your coin of ' + coin + ' confirmed.',
   lockHeight: (h) => 'It cannot be confirmed before block ' + h + '.',
-  lockTime: (iso) => 'It cannot be confirmed before ' + iso + '.',
+  lockUntil: (iso) => 'It cannot be confirmed before ' + iso + '.',
 });
 
 // What one signature narrower than "all" leaves free.
@@ -52,44 +54,66 @@ export function scopeWords(s) {
  *
  *   amount(atoms, asset) -> "1.5 GOLD": the wallet's own formatting
  *   address(scriptHex)   -> an address, or null
+ *   ticker(asset)        -> "GOLD": the asset's short name, or null
  *
  * Every amount is absolute. You send is everything that leaves the wallet, its part of the fee
  * included; the fee row states the transaction's fee in its asset.
  */
-export function approvalLines(scope, { amount, address }) {
+export function approvalLines(scope, { amount, address, ticker }) {
   const W = SCOPE_WORDS;
   const rows = [];
   const byIndex = new Map(scope.outputs.map((o) => [o.index, o]));
+  const covered = new Set(scope.covered);
+  const nameOf = (asset) => (ticker && ticker(asset)) || amount(0, asset).replace(/^0 /, '');
   for (const s of scope.signed) {
-    if (s.sighash === 1) continue;
-    rows.push([W.signature, scopeWords(s)]);
-    rows.push([W.coin, amount(s.value, s.asset)]);
-    if (s.output != null) {
-      const o = byIndex.get(s.output);
-      const what = o.asset != null && o.value != null ? amount(o.value, o.asset) : 'a hidden amount';
-      const to = o.fee ? W.feePayment : (o.mine || o.hiddenToWallet) ? W.toYou : W.to((address && address(o.script)) || o.script);
-      rows.push([W.payment, what + ' ' + to]);
+    if (s.sighash !== 1) {
+      rows.push([W.signature, scopeWords(s)]);
+      rows.push([W.coin, amount(s.value, s.asset)]);
+      if (s.output != null) {
+        const o = byIndex.get(s.output);
+        const what = o.asset != null && o.value != null ? amount(o.value, o.asset) : 'a hidden amount';
+        const to = o.fee ? W.feePayment : (o.mine || o.hiddenToWallet) ? W.toYou : W.to((address && address(o.script)) || o.script);
+        rows.push([W.payment, what + ' ' + to]);
+      }
+      if (s.thisInputOnly) rows.push([W.note, W.staysValid(nameOf(s.asset))]);
     }
-    if (s.thisInputOnly) rows.push([W.note, W.staysValid]);
+    // A relative lock on the coin: every signature on it commits to its sequence.
+    const lock = s.relativeLock;
+    if (lock && lock.blocks != null) rows.push([W.note, W.lockBlocks(lock.blocks, amount(s.value, s.asset))]);
+    if (lock && lock.seconds != null) rows.push([W.note, W.lockTime(span(lock.seconds), amount(s.value, s.asset))]);
   }
   if (scope.signed.some((s) => s.sighash !== 1)) rows.push([W.note, W.counts]);
 
   // What leaves the wallet and what reaches it, each in its asset, as the kit counts them: whatever
-  // the wallet's coins pay of the fee is in what leaves it. The fee row says the transaction's fee
-  // and never guesses who paid it.
+  // the wallet's coins pay of the fee is in what leaves it. The fee rows say the fee the signatures
+  // cover, one row per asset, and never guess who paid it.
   const deltas = Object.entries(scope.balance).map(([a, v]) => [a, BigInt(v)]).filter(([, v]) => v !== 0n);
   for (const [a, v] of deltas) if (v < 0n) rows.push([W.youSend, amount(-v, a)]);
   for (const [a, v] of deltas) if (v > 0n) rows.push([W.youReceive, amount(v, a)]);
-  if (scope.fee) rows.push([W.fee, W.feeOf(amount(scope.fee.value, scope.fee.asset))]);
-  else rows.push([W.fee, scope.feeCovered ? W.feeUnknown : W.feeFree]);
+  if (!scope.fees.length) rows.push([W.fee, W.feeFree]);
+  for (const f of scope.fees) rows.push([W.fee, (scope.coversAllOutputs ? W.feeOf : W.feeInPayment)(amount(f.value, f.asset))]);
 
-  if (scope.outputs.some((o) => o.hiddenToWallet)) rows.push([W.note, W.hidden]);
-  if (scope.otherIssuances.length) rows.push([W.note, W.otherIssues]);
+  // Notes only on what the signatures commit to.
+  if (scope.outputs.some((o) => o.hiddenToWallet && covered.has(o.index))) rows.push([W.note, W.hidden]);
+  for (const i of scope.issuances) {
+    const what = i.amount != null ? amount(i.amount, i.asset) : 'a hidden amount of ' + nameOf(i.asset);
+    const token = i.tokenAmount != null && i.tokenAmount !== '0' ? ' and ' + amount(i.tokenAmount, i.token) : '';
+    rows.push([W.note, W.issues(what + token)]);
+  }
   if (scope.lockTime) {
     rows.push([W.note, scope.lockTime < 500000000 ? W.lockHeight(scope.lockTime)
-      : W.lockTime(new Date(scope.lockTime * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC'))]);
+      : W.lockUntil(new Date(scope.lockTime * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC'))]);
   }
   return rows;
+}
+
+// A relative lock's span in plain words, rounded.
+function span(seconds) {
+  const m = Math.round(seconds / 60);
+  if (m < 120) return m + (m === 1 ? ' minute' : ' minutes');
+  const h = Math.round(seconds / 3600);
+  if (h < 48) return h + ' hours';
+  return Math.round(seconds / 86400) + ' days';
 }
 
 // The request's `allowSighash` as the kit takes it: a list of names.
@@ -117,6 +141,7 @@ export function refusalWords(refusal) {
     case 'sighash-unsupported': return `${at}, which this wallet does not sign with`;
     case 'sighash-name-covers-no-output': return `allowSighash: "${r.name}" covers no output, and this wallet never signs it`;
     case 'sighash-name-unknown': return `allowSighash: "${r.name}" is not a hash type name (all, single, all|anyonecanpay, single|anyonecanpay)`;
+    case 'fee-not-explicit': return `output ${i} is a network fee whose amount this wallet cannot read; it signs nothing`;
     case 'digest-mismatch': return 'the transaction is not the one shown; nothing was signed';
     case 'not-all-signed': return 'this wallet could not sign every coin it showed; nothing was signed';
     default: return String(r.message || UNREADABLE);

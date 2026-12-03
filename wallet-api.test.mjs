@@ -223,13 +223,13 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   const shown = []
   let approve = true
   // The kit's answers: the levo-buy fixture as the kit reads it for the wallet holding input 1.
-  const ALL = { txid: 't', lockTime: 0, digest: 'D1', covered: [0, 1, 2, 3, 4], otherIssuances: [],
+  const ALL = { signedTxid: 't', lockTime: 0, digest: 'D1', covered: [0, 1, 2, 3, 4], coversAllOutputs: true, coversAllInputs: true, issuances: [],
     signed: [{ index: 1, outpoint: 'o:1', asset: A, value: '500000000000', sighash: 1, sighashName: 'all', output: null, thisInputOnly: false }],
     outputs: [{ index: 0, script: '5120aa', mine: false, mineUnopened: false, fee: false, asset: A, value: '25000000000' }, { index: 1, script: '5120cd', mine: false, mineUnopened: false, fee: false, asset: B, value: '90000000000' },
       { index: 2, script: '0014bd', mine: true, mineUnopened: false, fee: false, asset: A, value: '474999000000' }, { index: 3, script: '0014bd', mine: true, mineUnopened: false, fee: false, asset: B, value: '10000000000' },
       { index: 4, script: '', mine: false, mineUnopened: false, fee: true, asset: A, value: '1000000' }],
-    balance: { [A]: '-25001000000', [B]: '10000000000' }, fee: { asset: A, value: '1000000' }, feeCovered: true }
-  const SINGLE = { ...ALL, digest: 'D2', covered: [1], fee: null, feeCovered: false, balance: { [A]: '-500000000000' },
+    balance: { [A]: '-25001000000', [B]: '10000000000' }, fees: [{ asset: A, value: '1000000' }] }
+  const SINGLE = { ...ALL, digest: 'D2', covered: [1], coversAllOutputs: false, coversAllInputs: false, fees: [], balance: { [A]: '-500000000000' },
     signed: [{ ...ALL.signed[0], sighash: 0x83, sighashName: 'single|anyonecanpay', output: 1, thisInputOnly: true }] }
   let scopeNow = ALL, refuseNow = null
   const calls = []
@@ -292,7 +292,7 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
     ['Your signature', 'covers only this coin and this one payment. Everything else in the transaction can still change after you sign: other coins and payments can be added, removed or replaced.'],
     ['Your coin it spends', '5000 USDX'],
     ['The one payment it covers', '900 GOLD to addr:5120cd'],
-    ['Note', 'It stays valid until this coin is spent: to cancel the order, send this coin to yourself.'],
+    ['Note', 'It stays valid until this coin is spent: to cancel the order, send all your USDX to yourself, which spends this coin too.'],
     ['Note', 'What you send and receive here counts only what all of your signatures cover.'],
     ['You send', '5000 USDX'],
     ['Network fee', 'not covered by your signature: whoever completes the transaction sets it'],

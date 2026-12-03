@@ -155,18 +155,21 @@ signed with the hash type its `PSBT_IN_SIGHASH_TYPE` names: `all` (or none writt
 index, the rangeproof flag and any other value never. The dialog's rows are the extension's
 (`pset-scope.js`): for a declared type, **Your signature** (what it covers and what can still
 change), **Your coin it spends**, **The one payment it covers** and a **Note** that a resting
-order's signature stays valid until the coin is spent, so sending the coin to yourself cancels it;
+order's signature stays valid until the coin is spent, so sending all of that asset to yourself,
+which spends that coin too, cancels it;
 then **You send**, everything that leaves the wallet, its part of the fee included, and **You
-receive**, absolute amounts counting only payments every signature covers; **Network fee**, the
-transaction's fee in its asset, never who pays it, or "not covered by your signature: whoever
-completes the transaction sets it"; notes for a hidden payment to the wallet (included and not
-counted: opening it takes a range proof no signature covers), another coin creating new units of
-an asset, and a lock time; and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
+receive**, absolute amounts counting only payments every signature covers; **Network fee**, one row per
+asset, every fee output the signatures cover totalled, never who pays it ("for the whole
+transaction" only when the signatures cover every output; "not covered by your signature: whoever
+completes the transaction sets it" when they cover none); notes, each only on what the signatures
+commit to, for a hidden payment to the wallet (not counted: whoever built the transaction can make
+it one the wallet can never read or spend), another coin issuing an asset (its asset and amount),
+a relative lock on a coin the wallet signs, and a lock time; and **Asked by**, then **Approve** or **Reject**. The PSET goes back with no key origin on
 it. Before any dialog it refuses a PSET that gives no transaction (`this wallet cannot read that
 transaction, so it signs nothing`), one in which none of the inputs is the wallet's (`this wallet
 holds none of the inputs in that transaction`), a coin described differently from the coin the
-wallet holds or one it does not hold unspent, an issuance or a peg-in on the wallet's coin, and a
-hash type it does not sign or that the request did not declare (the reason names the
+wallet holds or one it does not hold unspent, an issuance or a peg-in on the wallet's coin, a fee output whose amount is not in the clear,
+and a hash type it does not sign or that the request did not declare (the reason names the
 `allowSighash` it needs). The kit refuses with a code, and `pset-scope.js` `refusalWords` gives the
 sentence. A page whose wallet kit lacks `Wollet.signingScope` signs nothing for a
 site.

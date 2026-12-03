@@ -402,7 +402,8 @@ export function mountPageApi (ctx) {
   }
   function psetRows (scope, pageKey) {
     const address = (hex) => (ctx.site.scriptAddress && ctx.site.scriptAddress(hex)) || null
-    return [...approvalLines(scope, { amount: (atoms, h) => plain(atoms, h), address }), [PSET_WORDS.askedBy, pageKey]]
+    const ticker = (h) => { let m = {}; try { m = ctx.assetMeta(h) || {} } catch {} return m.ticker && m.ticker !== '?' ? m.ticker : null }
+    return [...approvalLines(scope, { amount: (atoms, h) => plain(atoms, h), address, ticker }), [PSET_WORDS.askedBy, pageKey]]
   }
   function readCoins (coins) {
     if (!Array.isArray(coins) || !coins.length) throw new Error('coins must be a list of { asset, amount }')
