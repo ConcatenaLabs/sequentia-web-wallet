@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { SCOPE_WORDS, scopeWords, approvalLines } from './pset-scope.js'
 import { forbiddenIn } from './user-trade.js'
 
-const BODY_SHA256 = 'c97451afa88c38cc8c5448339107878897be53d386fcedeadf58dccd254414d3'
+const BODY_SHA256 = '85e487d5bfa378b531155106eaf055d69c2c55f09596b3779a337c12bffebfd4'
 const HEADER = /^\/\/ Vendored from ConcatenaLabs\/sequentia-extension (\S+) at ([0-9a-f]{40}), unchanged below this line/
 
 function vendored () {
@@ -49,6 +49,6 @@ test('a resting order reads as the extension reads it', () => {
     balance: { [G]: '-1000', [U]: '4000' },
     signed: [{ index: 0, asset: G, value: '1000', sighash: 0x83, output: 0, thisInputOnly: true }],
     outputs: [{ index: 0, script: '00', mine: true, mineUnopened: false, fee: false, asset: U, value: '4000' }],
-  }, { amount: (a, h) => a + (h === G ? ' G' : ' U'), address: () => null })
+  }, { amount: (a, h) => a + (h === G ? ' G' : ' U'), address: () => null, ticker: (h) => (h === G ? 'G' : 'U') })
   assert.deepEqual(rows.filter(([k]) => k === 'You send' || k === 'You receive'), [['You send', '1000 G'], ['You receive', '4000 U']])
 })

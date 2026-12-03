@@ -1,4 +1,4 @@
-// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 9e0de6528c5594131115cbefc0f6f20344cf8587, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
+// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 8e681be2a5967fbb335675e2e902ea9b1be1a9ce, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
 // What the approval of a site's transaction says, in either wallet and in either mode.
 //
 // The facts come from the kit, never from here: `Wollet.signingScope(pset, allowSighash)` reads
@@ -30,10 +30,11 @@ export const SCOPE_WORDS = Object.freeze({
   counts: 'What you send and receive here counts only what all of your signatures cover.',
   feeFree: 'not covered by your signature: whoever completes the transaction sets it',
   feeNone: 'none: this transaction pays no network fee',
-  staysValid: (ticker) => 'It stays valid until this coin is spent: to cancel the order, send all your ' + ticker + ' to yourself, which spends this coin too.',
+  staysValid: (ticker) => 'It stays valid until this coin is spent: to cancel the order, send all ' + (ticker ? 'your ' + ticker : 'of that asset') + ' to yourself, which spends this coin too.',
   hidden: 'A hidden payment to this wallet is not counted: whoever built this transaction can make it one this wallet can never read or spend.',
   issues: (what) => 'Another coin in this transaction creates ' + what + '; none of yours are used for it.',
   unnamed: (atoms, asset) => atoms + ' of the smallest units of an asset this wallet has no name for (' + asset.slice(0, 8) + '…)',
+  unnamedAsset: (asset) => 'an asset this wallet has no name for (' + asset.slice(0, 8) + '…)',
   lockBlocks: (n, coin) => 'This transaction cannot confirm until ' + n + (n === 1 ? ' block' : ' blocks') + ' after your coin of ' + coin + ' confirmed.',
   lockTime: (span, coin) => 'This transaction cannot confirm until about ' + span + ' after your coin of ' + coin + ' confirmed.',
   lockHeight: (h) => 'It cannot be confirmed until after block ' + h + '.',
@@ -56,7 +57,9 @@ export function scopeWords(s) {
  *
  *   amount(atoms, asset) -> "1.5 GOLD": the wallet's own formatting
  *   address(scriptHex)   -> an address, or null
- *   ticker(asset)        -> "GOLD": the asset's short name, or null
+ *   ticker(asset)        -> "GOLD": the asset's short name, or null. A ticker that is only the
+ *                           start of the asset's id (what the wallets show for an asset with no
+ *                           name) counts as no name.
  *
  * Every amount is absolute. You send is everything that leaves the wallet, its part of the fee
  * included; the fee row states the transaction's fee in its asset.
@@ -66,14 +69,23 @@ export function approvalLines(scope, { amount, address, ticker }) {
   const rows = [];
   const byIndex = new Map(scope.outputs.map((o) => [o.index, o]));
   const covered = new Set(scope.covered);
-  const nameOf = (asset) => (ticker && ticker(asset)) || amount(0, asset).replace(/^0 /, '');
+  // The asset's name, or null when the wallet has none: no ticker, or one made from the id itself.
+  const nameOf = (asset) => {
+    const t = ticker ? ticker(asset) : null;
+    if (!t || t === '?' || t === '—') return null;
+    const head = String(t).replace(/…$/, '').toLowerCase();
+    return head.length >= 8 && /^[0-9a-f]+$/.test(head) && String(asset).toLowerCase().startsWith(head) ? null : t;
+  };
+  // An amount in the wallet's own words, or, for an asset with no name, in its smallest units and
+  // said so.
+  const units = (atoms, asset) => (nameOf(asset) ? amount(atoms, asset) : W.unnamed(String(atoms), asset));
   for (const s of scope.signed) {
     if (s.sighash !== 1) {
       rows.push([W.signature, scopeWords(s)]);
-      rows.push([W.coin, amount(s.value, s.asset)]);
+      rows.push([W.coin, units(s.value, s.asset)]);
       if (s.output != null) {
         const o = byIndex.get(s.output);
-        const what = o.asset != null && o.value != null ? amount(o.value, o.asset) : 'a hidden amount';
+        const what = o.asset != null && o.value != null ? units(o.value, o.asset) : 'a hidden amount';
         const to = o.fee ? W.feePayment : (o.mine || o.hiddenToWallet) ? W.toYou : W.to((address && address(o.script)) || o.script);
         rows.push([W.payment, what + ' ' + to]);
       }
@@ -81,8 +93,8 @@ export function approvalLines(scope, { amount, address, ticker }) {
     }
     // A relative lock on the coin: every signature on it commits to its sequence.
     const lock = s.relativeLock;
-    if (lock && lock.blocks != null) rows.push([W.note, W.lockBlocks(lock.blocks, amount(s.value, s.asset))]);
-    if (lock && lock.seconds != null) rows.push([W.note, W.lockTime(span(lock.seconds), amount(s.value, s.asset))]);
+    if (lock && lock.blocks != null) rows.push([W.note, W.lockBlocks(lock.blocks, units(s.value, s.asset))]);
+    if (lock && lock.seconds != null) rows.push([W.note, W.lockTime(span(lock.seconds), units(s.value, s.asset))]);
   }
   if (scope.signed.some((s) => s.sighash !== 1)) rows.push([W.note, W.counts]);
 
@@ -90,19 +102,17 @@ export function approvalLines(scope, { amount, address, ticker }) {
   // the wallet's coins pay of the fee is in what leaves it. The fee rows say the fee the signatures
   // cover, one row per asset, and never guess who paid it.
   const deltas = Object.entries(scope.balance).map(([a, v]) => [a, BigInt(v)]).filter(([, v]) => v !== 0n);
-  for (const [a, v] of deltas) if (v < 0n) rows.push([W.youSend, amount(-v, a)]);
-  for (const [a, v] of deltas) if (v > 0n) rows.push([W.youReceive, amount(v, a)]);
+  for (const [a, v] of deltas) if (v < 0n) rows.push([W.youSend, units(-v, a)]);
+  for (const [a, v] of deltas) if (v > 0n) rows.push([W.youReceive, units(v, a)]);
   // No fee output among those covered: none at all when the signatures cover every output (nobody
   // can add one), otherwise whoever completes the transaction sets it.
   if (!scope.fees.length) rows.push([W.fee, scope.coversAllOutputs ? W.feeNone : W.feeFree]);
-  for (const f of scope.fees) rows.push([W.fee, (scope.coversAllOutputs ? W.feeOf : W.feeInPayment)(amount(f.value, f.asset))]);
+  for (const f of scope.fees) rows.push([W.fee, (scope.coversAllOutputs ? W.feeOf : W.feeInPayment)(units(f.value, f.asset))]);
 
   // Notes only on what the signatures commit to.
   if (scope.outputs.some((o) => o.hiddenToWallet && covered.has(o.index))) rows.push([W.note, W.hidden]);
-  // An asset with no name here is counted in its smallest units, and said so.
-  const units = (atoms, asset) => (ticker && ticker(asset) ? amount(atoms, asset) : W.unnamed(String(atoms), asset));
   for (const i of scope.issuances) {
-    const what = i.amount != null ? units(i.amount, i.asset) : 'a hidden amount of ' + nameOf(i.asset);
+    const what = i.amount != null ? units(i.amount, i.asset) : 'a hidden amount of ' + (nameOf(i.asset) || W.unnamedAsset(i.asset));
     const token = i.tokenAmount != null && i.tokenAmount !== '0' ? ' and ' + units(i.tokenAmount, i.token) : '';
     rows.push([W.note, W.issues(what + token)]);
   }

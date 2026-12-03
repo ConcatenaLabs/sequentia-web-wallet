@@ -245,7 +245,8 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
     shortOnChain: async (coins) => coins.filter((c) => c.asset === B).map((c) => ({ asset: B, atoms: c.atoms - 7n, fee: { asset: B, atoms: 30000n } })).filter((c) => c.atoms > 0n),
     prepareCoins: async (coins, name) => { calls.push(['prepare', coins.map((c) => [c.asset, String(c.atoms)]), name]) },
   }
-  const meta = (h) => (h === A ? { ticker: 'USDX', precision: 8 } : h === B ? { ticker: 'GOLD', precision: 8 } : {})
+  // As index.html's assetMeta answers: an asset with no name gets a ticker made from its id.
+  const meta = (h) => (h === A ? { ticker: 'USDX', precision: 8 } : h === B ? { ticker: 'GOLD', precision: 8 } : { ticker: String(h).slice(0, 8) + 'â€¦', name: 'Asset', precision: 0 })
   mountPageApi({ leaves: L, assetMeta: meta, fmtAtoms: (a, p) => (Number(a) / 10 ** p).toString(), confirm: async (d) => { shown.push(d); return approve }, channel: ch, site })
   const ask = async (msg) => { const n = posted.length; ch.onmessage({ data: msg }); for (let i = 0; i < 50 && posted.length === n; i++) await new Promise((r) => setTimeout(r, 1)); return posted[posted.length - 1] }
   ch.onmessage({ data: { type: 'hello', from: 's3' } })
@@ -297,6 +298,13 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
     ['You send', '5000 USDX'],
     ['Network fee', 'not covered by your signature: whoever completes the transaction sets it'],
     ['Asked by', key]])
+  // Another coin issuing an asset this wallet has no name for: its smallest units, said so.
+  const Z = '841a695e'.padEnd(64, '0')
+  scopeNow = { ...ALL, digest: 'D3', issuances: [{ index: 0, asset: Z, amount: '5000000000', token: B, tokenAmount: '0', reissuance: true }] }
+  a = await req(86, 'signPset', { pset: PSET })
+  assert.deepEqual(a.result, { pset: 'SIGNED' })
+  assert.deepEqual(shown.pop().rows.at(-2), ['Note', 'Another coin in this transaction creates 5000000000 of the smallest units of an asset this wallet has no name for (841a695eâ€¦); none of yours are used for it.'])
+  scopeNow = ALL
   // The kit's refusals reach the site before any dialog, in its words; nothing is signed.
   const before = shown.length
   calls.length = 0
