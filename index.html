@@ -8232,7 +8232,23 @@ let _onchainSeen = null;   // the on-chain balance the last sync read, to board 
 // Spendable balance (atoms) of an asset for the Send tab: BTC parent-chain or a Sequentia asset.
 function availableFor(hex){ if(hex==='BTC') return ((typeof btcBalance!=='undefined' && btcBalance) ? btcBalance : 0n) + (btcArkPays() ? btcArk.figures().spendable : 0n);
   if(isOampAsset(hex)) return (oampBalances[oampId(hex)]?.atoms) || 0n;
-  const b=balObj(); return BigInt(b[hex]||0n) - (chainUnconfirmed().get(hex) || 0n); }
+  let n=0n; for(const u of sendCoins(hex)) n+=BigInt(u.unblinded().value()); return n; }
+// The wallet's coins of an asset on the chain that a payment can spend now: those in a block, and
+// the wallet's own change that is not in a block yet. A payment from someone else that is not in a
+// block yet is left out, in every mode: its sender can still replace it, which would undo a payment
+// built on it. The Send row's figure is their sum (availableFor), and Max of tSEQ drains exactly
+// these coins (buildSendPset), so the figure, what Max fills and the review are one number.
+function sendCoins(hex){
+  const own=new Set();
+  try{ for(const t of wollet.transactions()){ if(Object.values(t.balance().toJSON()).some(v=>BigInt(v)<0n)) own.add(t.txid().toString()); } }catch{}
+  const out=[];
+  for(const u of wollet.utxos()){
+    if(u.unblinded().asset().toString()!==hex) continue;
+    if(u.height()==null && !own.has(u.outpoint().txid().toString())) continue;
+    out.push(u);
+  }
+  return out;
+}
 // Default mode: a payment someone else made to the wallet's address on the chain that is not in a
 // block yet. It is not the wallet's until it is (its sender can still replace it), so it is in no
 // figure that can be spent: the balance says it is arriving, in about a minute (a block), and
@@ -9790,14 +9806,14 @@ async function fillMax(r){
       else {
       // Another operator's code: the Ark pays it with a fee Max can't size yet.
       if(!inTree && max<=0n && tree>0n) throw new Error(DEFAULT_WORDS.maxArkElsewhere);
-      if(!inTree && sendFee && sendFee.hex===hex && hex===POLICY_HEX && others===0n && !isConfidentialAddress(r.querySelector('.raddr').value)){
-        // Max of tSEQ with its fee in tSEQ, to an address in the clear: the kit's drain, every tSEQ
-        // coin in and no change out. The amount shown is what the drain pays this address; the
-        // review shows the same.
+      if(!inTree && sendFee && sendFee.hex===hex && hex===POLICY_HEX && $('recipients').children.length===1 && !isConfidentialAddress(r.querySelector('.raddr').value)){
+        // Max of tSEQ, its fee in tSEQ, the only row, to an address in the clear: the kit's drain
+        // of the coins the row counts (sendCoins), all of them in and no change out. The amount
+        // shown is what the drain pays this address, the row's figure less the fee; the review
+        // shows the same.
         const addr=r.querySelector('.raddr').value.trim();
         if(!addr) throw new Error('enter the address first, so the fee can be sized');
-        const rows=collectRows().filter(x=>x.addr && x.amtS && x.asset!==POLICY_HEX);
-        rows.push({ addr, asset:hex, amtS:'1', ref:null, drain:true });
+        const rows=[{ addr, asset:hex, amtS:'1', ref:null, drain:true }];
         max = drainedAtoms(buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }), addr);
         r._drainFor = { addr, amtS: fmtAtoms(max, m.precision).replace(/,/g,'') };
       }
@@ -9924,8 +9940,8 @@ function collectRows(){
     // Preserve the ⇄ reference-input details so the review can show "typed X REF -> sending Y TICKER".
     const ref = (amtInput && amtInput._refMode && (amtInput.value||'').trim())
       ? { typed:(amtInput.value||'').trim(), ccy:(amtInput._refCcy||REF) } : null;
-    // Still the Max it was (same address and amount, tSEQ): sent as the kit's drain.
-    const d=r._drainFor, drain = !!d && asset===POLICY_HEX && d.addr===addr && d.amtS===amtS;
+    // Still the Max it was (same address and amount, tSEQ, the only row): sent as the kit's drain.
+    const d=r._drainFor, drain = !!d && asset===POLICY_HEX && d.addr===addr && d.amtS===amtS && $('recipients').children.length===1;
     out.push(drain ? {addr, amtS, asset, ref, drain} : {addr, amtS, asset, ref});
   }
   return out;
@@ -10041,10 +10057,10 @@ function buildSendPset(rows, fee){
     const sats=parseAtoms(r.amtS, sendPrecision(r.asset));
     if(sats<=0n) throw new Error('amount must be greater than zero');
     const assetId = r.asset===POLICY_HEX ? POLICY : new AssetId(r.asset);
-    // Max of tSEQ, its fee in tSEQ (fillMax): every tSEQ coin goes in and all of it, less the fee,
-    // goes to this address, with no change, so nothing stays behind (no confidential change, no
-    // change too small to relay).
-    if(r.drain && r.asset===POLICY_HEX){ b = b.drainLbtcWallet().drainLbtcTo(a); continue; }
+    // Max of tSEQ, its fee in tSEQ (fillMax): the coins the row counts go in, and no other (the kit
+    // spends exactly the coins it is handed), and all of it, less the fee, goes to this address,
+    // with no change (no confidential change, no change too small to relay).
+    if(r.drain && r.asset===POLICY_HEX){ b = b.setWalletUtxos(sendCoins(POLICY_HEX).map(u=>u.outpoint())).drainLbtcWallet().drainLbtcTo(a); continue; }
     // Sequentia default addresses are non-confidential (tb1…): lwk only accepts
     // those via addExplicitRecipient. Confidential (tsqb1…) go through the blinded path.
     if(a.isBlinded()) b = r.asset===POLICY_HEX ? b.addLbtcRecipient(a, sats) : b.addRecipient(a, sats, assetId);

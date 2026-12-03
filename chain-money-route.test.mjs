@@ -51,7 +51,9 @@ test('the page counts a payment received on the chain in what can be sent and tr
   assert.match(body('chainDeposits'), /if\(u\.height\(\)!=null\) continue;/)
   assert.match(body('chainDeposits'), /if\(own\.has\(id\)\) continue;/)
   assert.ok(!/boardable/.test(body('chainDeposits')), 'a coin in a block counts whether or not it can be moved in')
-  assert.match(body('availableFor'), /chainUnconfirmed\(\)\.get\(hex\)/)
+  // What can be sent is the sum of the coins the Send row counts, by the same rule.
+  assert.match(body('availableFor'), /for\(const u of sendCoins\(hex\)\) n\+=BigInt\(u\.unblinded\(\)\.value\(\)\);/)
+  assert.match(body('sendCoins'), /if\(u\.height\(\)==null && !own\.has\(u\.outpoint\(\)\.txid\(\)\.toString\(\)\)\) continue;/)
   assert.match(body('userHeld'), /chainHeld\(a\)/)
   assert.match(body('assetFigure'), /chainHeld\(v\)/)
   // Said: arriving under the figure, and marked in History, in about a minute.
