@@ -18,18 +18,23 @@ const availableFor = () => { const i = html.indexOf('\nfunction availableFor(');
 const T = 'aa'.repeat(32), X = 'bb'.repeat(32)
 const CLEAR = 'ert1clear', BLIND = 'el1blinded'
 
-// A stand-in wallet: its coins ({ id, asset, atoms, height }) and its transactions ({ id, spent }:
-// `spent` true for one that spends a coin of the wallet, its own).
+// A stand-in wallet: its coins ({ id, asset, atoms, height }) and its transactions ({ id, ins }:
+// each input the wallet's own coin, { parent, height } (height null: its parent is not in a block),
+// or someone else's, null).
 function wallet (coins, txs = []) {
   return {
     utxos: () => coins.map((c) => ({
       unblinded: () => ({ asset: () => ({ toString: () => c.asset }), value: () => c.atoms }),
       height: () => c.height,
-      outpoint: () => ({ id: c.id, atoms: c.atoms, txid: () => ({ toString: () => c.id.split(':')[0] }) }),
+      outpoint: () => ({ id: c.id, atoms: c.atoms, txid: () => ({ toString: () => c.id.split(':')[0] }), vout: () => Number(c.id.split(':')[1]) }),
     })),
-    transactions: () => txs.map((t) => ({ txid: () => ({ toString: () => t.id }), balance: () => ({ toJSON: () => ({ [T]: t.spent ? '-5' : '5' }) }) })),
+    transactions: () => txs.map((t) => ({
+      txid: () => ({ toString: () => t.id }),
+      inputs: () => t.ins.map((i) => ({ get: () => (i ? { height: () => i.height, outpoint: () => ({ txid: () => ({ toString: () => i.parent }) }) } : undefined) })),
+    })),
   }
 }
+const mine = (parent, height = 4) => ({ parent, height })
 // A stand-in kit: what the builder is asked, and a drain's outputs: the coins handed less the fee.
 function kit (fee = 10_000n) {
   const calls = []
@@ -57,14 +62,16 @@ function kit (fee = 10_000n) {
 const out = (addr, asset, amount) => ({ scriptPubkey: () => ({ toString: () => 'spk:' + addr }), asset: () => ({ toString: () => asset }), amount: () => amount })
 
 function run (k, w, extra = {}) {
-  const src = availableFor() + fn('sendCoins') + fn('buildSendPset') + fn('drainedAtoms') + fn('collectRows') +
-    '\nthis.avail = availableFor; this.coins = sendCoins; this.build = buildSendPset; this.drained = drainedAtoms; this.rows = collectRows;'
+  const src = availableFor() + fn('sendCoins') + fn('ownUnconfirmed') + fn('chainDeposits') + fn('refillDrains') + fn('drainFee') + fn('buildSendPset') + fn('drainedAtoms') + fn('collectRows') +
+    '\nthis.avail = availableFor; this.coins = sendCoins; this.build = buildSendPset; this.drained = drainedAtoms; this.rows = collectRows;' +
+    ' this.deposits = chainDeposits; this.refill = refillDrains; this.fee = drainFee;'
   const sb = {
     BigInt, Map, Set, Error, String, Number, Object,
     network: { txBuilder: () => k.b }, wollet: w, Address: k.Address, AssetId: k.AssetId,
     POLICY_HEX: T, POLICY: { h: T }, sendPrecision: () => 8, isOampAsset: () => false,
     parseAtoms: (s) => BigInt(Math.round(Number(s) * 1e8)),
-    applyFee: (b) => b, applyFeeUnits: (b) => b, $: () => null, REF: 'USD',
+    applyFee: (b) => b, applyFeeUnits: (b) => b, $: () => null, REF: 'USD', devMode: () => false,
+    fmtAtoms: (n) => (Number(n) / 1e8).toFixed(8),
     assetAmountOf: (input) => input.value, ...extra,
   }
   vm.createContext(sb)
@@ -81,22 +88,76 @@ const COINS = [
   { id: 'theirs:0', asset: T, atoms: 30_000_000n, height: undefined },
   { id: 'other:0', asset: X, atoms: 5n, height: 3 },
 ]
-const TXS = [{ id: 'mysend', spent: true }, { id: 'theirs', spent: false }]
+const TXS = [{ id: 'mysend', ins: [mine('old')] }, { id: 'theirs', ins: [null] }]
 
 test('the row counts the coins in a block and the wallet\'s own change, never a payment from someone else not in a block yet', () => {
   const sb = run(kit(), wallet(COINS, TXS))
   assert.strictEqual(sb.coins(T).map((u) => u.outpoint().id).join(' '), 'mined1:0 mined2:1 mysend:1')
   assert.strictEqual(sb.avail(T), 179_000_000n, 'the row\'s figure is their sum')
   // Right after the wallet's own send, all it holds is that send's change: all of it counts.
-  const after = run(kit(), wallet([{ id: 'mysend:1', asset: T, atoms: 149_999_486n, height: undefined }], [{ id: 'mysend', spent: true }]))
+  const after = run(kit(), wallet([{ id: 'mysend:1', asset: T, atoms: 149_999_486n, height: undefined }], [{ id: 'mysend', ins: [mine('old')] }]))
   assert.strictEqual(after.avail(T), 149_999_486n)
   // Once someone else's payment is in a block it counts.
   const mined = run(kit(), wallet(COINS.map((c) => (c.id === 'theirs:0' ? { ...c, height: 9 } : c)), TXS))
   assert.strictEqual(mined.avail(T), 209_000_000n)
 })
 
+test('the wallet\'s own change is a transaction nobody else can replace: every input the wallet\'s, down to a block', () => {
+  const c = (id, atoms) => ({ id, asset: T, atoms, height: undefined })
+  const sb = run(kit(), wallet(
+    [c('send:1', 10n), c('swap:0', 20n), c('child:0', 30n), c('badchild:0', 40n), c('nested:0', 50n)],
+    [
+      { id: 'send', ins: [mine('old'), mine('older')] }, // its own send: counted
+      { id: 'swap', ins: [mine('old2'), null] }, // a swap: someone else's input, not counted
+      { id: 'child', ins: [mine('send', null)] }, // spends its own change, itself its own: counted
+      { id: 'badchild', ins: [mine('swap', null)] }, // spends a swap's coin not in a block: not counted
+      { id: 'nested', ins: [mine('child', null)] }, // two levels of its own: counted
+    ]))
+  assert.strictEqual(sb.coins(T).map((u) => u.outpoint().id).join(' '), 'send:1 child:0 nested:0')
+  assert.strictEqual(sb.avail(T), 90n)
+  // Default mode says the rest is arriving: the swap's coin and what spends it.
+  assert.strictEqual(sb.deposits().map((d) => d.leaf_id).join(' '), 'chain:swap:0 chain:badchild:0')
+  // A transaction the wallet does not know, or one with no input of its own: not counted.
+  assert.strictEqual(run(kit(), wallet([c('lost:0', 5n)], [])).avail(T), 0n)
+  assert.strictEqual(run(kit(), wallet([c('gift:0', 5n)], [{ id: 'gift', ins: [null] }])).avail(T), 0n)
+  assert.strictEqual(run(kit(), wallet([c('none:0', 5n)], [{ id: 'none', ins: [] }])).avail(T), 0n, 'no input known to be its own')
+})
+
+test('at Review a drain is read again: a field that is no longer what it pays takes the new figure, and the review says so', () => {
+  const field = { value: '0.99999618' }
+  const el = { querySelector: () => field, _drainFor: { addr: CLEAR, amtS: '0.99999618' } }
+  let resized = 0
+  const sb = run(kit(), wallet([]), { $: () => ({ children: [el] }), sendFeeResize: () => { resized++ } })
+  const rows = [{ addr: CLEAR, asset: T, amtS: '0.99999618', drain: true }]
+  assert.strictEqual(sb.refill(rows, [{ atoms: 99_999_618n }]), false, 'the same figure: nothing changes')
+  assert.strictEqual(resized, 0)
+  assert.strictEqual(sb.refill(rows, [{ atoms: 139_999_482n }]), true)
+  assert.strictEqual(resized, 1, 'the fee line is sized again for the new payment')
+  assert.deepStrictEqual([field.value, el._drainFor.amtS, rows[0].amtS], ['1.39999482', '1.39999482', '1.39999482'], 'the field, the drain mark and the row take what it pays')
+  // Not a drain: never touched.
+  const plain = [{ addr: CLEAR, asset: T, amtS: '0.5' }]
+  assert.strictEqual(sb.refill(plain, [{ atoms: 1n }]), false)
+  const review = html.slice(html.indexOf("$('btnReview').onclick"), html.indexOf("$('btnReview').onclick") + 20000)
+  assert.match(review, /const maxAgain = refillDrains\(rows, reviewRows\) \? \[\['', MAX_CHANGED\]\] : \[\];/)
+  assert.match(review, /extra:\[\.\.\.maxAgain, /)
+})
+
+test('the fee line under a Max row is the drain\'s own fee', async () => {
+  const { totalFromPerKvb } = await import('./fee-panel.js')
+  const sb = run(kit(), wallet([]))
+  const feeOut = (n) => ({ outputs: () => [out(CLEAR, T, 1000n), { scriptPubkey: () => ({ toString: () => '' }), asset: () => ({ toString: () => T }), amount: () => n }] })
+  assert.strictEqual(sb.fee(feeOut(382n)), 382n)
+  // The size given to the panel makes its total exactly that fee, at any rate.
+  for (const perKvb of [1000, 2000, 2345.6, 100000]) for (const fee of [1n, 378n, 382n, 518n, 12345n]) {
+    const v = (Number(fee) - 0.5) * 1000 / perKvb
+    assert.strictEqual(totalFromPerKvb(perKvb, v), Number(fee), `${perKvb} ${fee}`)
+  }
+  const vs = fn('sendVsize')
+  assert.match(vs, /if\(hex===POLICY_HEX && sendFee && sendFee\.perKvb>0 && rows\.some\(r=>r\.drain && r\.asset===POLICY_HEX\)\)\{\n\s*const fee=drainFee\(buildSendPset\(rows, \{ hex, unitsPerVb: sendFee\.unitsPerVb \}\)\);\n\s*if\(fee>0n\) return \(Number\(fee\) - 0\.5\) \* 1000 \/ sendFee\.perKvb;/)
+})
+
 test('Max drains exactly the coins the row counts: what it pays is the row\'s figure less the fee', () => {
-  for (const [coins, txs] of [[COINS, TXS], [[{ id: 'mysend:1', asset: T, atoms: 149_999_486n, height: undefined }], [{ id: 'mysend', spent: true }]]]) {
+  for (const [coins, txs] of [[COINS, TXS], [[{ id: 'mysend:1', asset: T, atoms: 149_999_486n, height: undefined }], [{ id: 'mysend', ins: [mine('old')] }]]]) {
     const k = kit(10_000n), sb = run(k, wallet(coins, txs))
     const pset = sb.build([{ addr: CLEAR, asset: T, amtS: '1', drain: true }], { hex: T, unitsPerVb: 0 })
     const handed = sb.coins(T).map((u) => u.outpoint().id).join(',')

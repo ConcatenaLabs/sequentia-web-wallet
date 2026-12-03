@@ -49,11 +49,13 @@ test('the page counts a payment received on the chain in what can be sent and tr
   const body = (name) => { const i = html.search(new RegExp('\\nfunction ' + name + '\\(')); return html.slice(i, html.indexOf('\n}', i + 1)) }
   // Only a payment from someone else that is not in a block yet stays out of what can be spent.
   assert.match(body('chainDeposits'), /if\(u\.height\(\)!=null\) continue;/)
-  assert.match(body('chainDeposits'), /if\(own\.has\(id\)\) continue;/)
+  assert.match(body('chainDeposits'), /if\(own\(id\)\) continue;/)
+  // The wallet's own: every input its own, down to a block (ownUnconfirmed); a swap is not.
+  assert.match(body('ownUnconfirmed'), /if\(!o \|\| \(o\.height\(\)==null && !own\(o\.outpoint\(\)\.txid\(\)\.toString\(\), depth\+1\)\)\)\{ ok=false; break; \}/)
   assert.ok(!/boardable/.test(body('chainDeposits')), 'a coin in a block counts whether or not it can be moved in')
   // What can be sent is the sum of the coins the Send row counts, by the same rule.
   assert.match(body('availableFor'), /for\(const u of sendCoins\(hex\)\) n\+=BigInt\(u\.unblinded\(\)\.value\(\)\);/)
-  assert.match(body('sendCoins'), /if\(u\.height\(\)==null && !own\.has\(u\.outpoint\(\)\.txid\(\)\.toString\(\)\)\) continue;/)
+  assert.match(body('sendCoins'), /if\(u\.height\(\)==null && !own\(u\.outpoint\(\)\.txid\(\)\.toString\(\)\)\) continue;/)
   assert.match(body('userHeld'), /chainHeld\(a\)/)
   assert.match(body('assetFigure'), /chainHeld\(v\)/)
   // Said: arriving under the figure, and marked in History, in about a minute.

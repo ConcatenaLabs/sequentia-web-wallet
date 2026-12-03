@@ -156,9 +156,11 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   Bitcoin testnet4's fee estimates; a testnet4 estimate above 50 sat/vB is someone flooding
   testnet4 and is not followed. **Max** fills
   an amount with everything that can be sent after the fee. The row's figure counts the coins in a
-  block and the wallet's own change, never a payment from someone else that is not in a block yet;
-  Max of tSEQ, its fee paid in tSEQ, the only row, to an address in the clear, spends exactly those
-  coins and sends all of them, less the fee, with no change.
+  block and the wallet's own change (a transaction every input of which is the wallet's, down to a
+  block), never a payment from someone else or a swap that is not in a block yet; Max of tSEQ, its
+  fee paid in tSEQ, the only row, to an address in the clear, spends exactly those coins and sends
+  all of them, less the fee, with no change, and the fee line shows that payment's own fee. If the
+  coins or the fee change before Review, the review fills the amount again and says so.
   Every send shows a review dialog
   before broadcast. In default mode one BTC recipient is paid from the Bitcoin ark when it holds
   enough: an invoice over Lightning, a receive code at its Ark part inside the ark in seconds, an address out

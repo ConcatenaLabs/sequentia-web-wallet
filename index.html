@@ -8239,15 +8239,40 @@ function availableFor(hex){ if(hex==='BTC') return ((typeof btcBalance!=='undefi
 // built on it. The Send row's figure is their sum (availableFor), and Max of tSEQ drains exactly
 // these coins (buildSendPset), so the figure, what Max fills and the review are one number.
 function sendCoins(hex){
-  const own=new Set();
-  try{ for(const t of wollet.transactions()){ if(Object.values(t.balance().toJSON()).some(v=>BigInt(v)<0n)) own.add(t.txid().toString()); } }catch{}
+  const own=ownUnconfirmed();
   const out=[];
   for(const u of wollet.utxos()){
     if(u.unblinded().asset().toString()!==hex) continue;
-    if(u.height()==null && !own.has(u.outpoint().txid().toString())) continue;
+    if(u.height()==null && !own(u.outpoint().txid().toString())) continue;
     out.push(u);
   }
   return out;
+}
+// Whether a transaction not in a block yet is the wallet's own, so that nobody else can replace it:
+// every input is a coin of the wallet, and each of those coins is in a block or comes from such a
+// transaction of the wallet's, all the way down to a block. A swap, or any transaction with someone
+// else's input, is not: the other side can still replace it. -> (txid) => boolean
+function ownUnconfirmed(){
+  const txs=new Map();
+  try{ for(const t of wollet.transactions()) txs.set(t.txid().toString(), t); }catch{}
+  const known=new Map();
+  const own=(id, depth)=>{
+    if(known.has(id)) return known.get(id);
+    known.set(id, false);
+    const t=txs.get(id);
+    let ok=!!t && depth<100;
+    try{
+      const ins=ok ? t.inputs() : [];
+      ok = ok && ins.length>0;
+      for(const i of ins){
+        const o=i.get();
+        if(!o || (o.height()==null && !own(o.outpoint().txid().toString(), depth+1))){ ok=false; break; }
+      }
+    }catch{ ok=false; }
+    known.set(id, ok);
+    return ok;
+  };
+  return (id)=>own(id, 0);
 }
 // Default mode: a payment someone else made to the wallet's address on the chain that is not in a
 // block yet. It is not the wallet's until it is (its sender can still replace it), so it is in no
@@ -8257,12 +8282,11 @@ function sendCoins(hex){
 function chainDeposits(){
   const out=[];
   if(!wollet || devMode()) return out;
-  const own=new Set();
-  try{ for(const t of wollet.transactions()){ if(Object.values(t.balance().toJSON()).some(v=>BigInt(v)<0n)) own.add(t.txid().toString()); } }catch{}
+  const own=ownUnconfirmed();
   try{ for(const u of wollet.utxos()){
     if(u.height()!=null) continue;
     const op=u.outpoint(), id=op.txid().toString();
-    if(own.has(id)) continue;
+    if(own(id)) continue;
     const st=u.unblinded();
     out.push({ asset:st.asset().toString(), atoms:BigInt(st.value()), leaf_id:'chain:'+id+':'+op.vout(), txid:id });
   } }catch{}
@@ -9654,6 +9678,12 @@ async function sendVsize(hex){
       return btcVbytes(built.inputs, built.changeIndex!=null ? [...dests, null] : dests);
     }
     if(rows.some(r=>isOampAsset(r.asset))) return null;
+    // Max of tSEQ (a drain): the fee line shows the drain's own fee, the one the review shows,
+    // given as the size that fee pays for at the rate chosen.
+    if(hex===POLICY_HEX && sendFee && sendFee.perKvb>0 && rows.some(r=>r.drain && r.asset===POLICY_HEX)){
+      const fee=drainFee(buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }));
+      if(fee>0n) return (Number(fee) - 0.5) * 1000 / sendFee.perKvb;
+    }
     const p=buildSendPset(rows, { hex, unitsPerVb: 0 });
     return p.extractTx().bytes().length + 27 * Math.max(1, p.inputs().length);   // + a P2WPKH witness per input
   }catch{ return null; }
@@ -9919,6 +9949,14 @@ function addRecipientRow(){
   assetChooser(rsel);
   updateFeeForSendType();
 }
+// The fee a built payment pays in tSEQ: its fee output.
+function drainFee(pset){
+  let n=0n;
+  for(const o of pset.outputs()){ try{ if(o.scriptPubkey().toString()==='' && o.asset().toString()===POLICY_HEX) n+=BigInt(o.amount()); }catch{} }
+  return n;
+}
+// Said in a review whose Max amount was read again (the wallet's coins or the fee changed since Max).
+const MAX_CHANGED = 'The amount changed since you pressed Max, because the wallet\u2019s coins or the fee changed. It is still all of it, less the fee.';
 // What a drained payment pays its address: the tSEQ of the outputs to that address's script.
 function drainedAtoms(pset, addr){
   const spk = new Address(addr).scriptPubkey().toString();
@@ -9928,6 +9966,24 @@ function drainedAtoms(pset, addr){
   }
   if(n<=0n) throw new Error('nothing left to send after the fee');
   return n;
+}
+// A drain row whose payment is no longer its field's figure: the field and the drain mark take what
+// it pays now (`reviewRows`, read from the built payment). -> whether any field changed.
+function refillDrains(rows, reviewRows){
+  let changed=false;
+  rows.forEach((r, i)=>{
+    if(!r.drain) return;
+    const now=fmtAtoms(reviewRows[i].atoms, sendPrecision(r.asset)).replace(/,/g,'');
+    if(now===r.amtS) return;
+    for(const el of $('recipients').children){
+      const d=el._drainFor;
+      if(!d || d.addr!==r.addr || d.amtS!==r.amtS) continue;
+      const amt=el.querySelector('.ramt'); amt.value=now; d.amtS=now; r.amtS=now; changed=true;
+    }
+  });
+  // The fee line under the row follows the payment it now describes.
+  if(changed){ try{ sendFeeResize(); }catch{} }
+  return changed;
 }
 function collectRows(){
   const out=[];
@@ -11152,12 +11208,16 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       // Structured review rows (recipient, resolved atoms, asset, ⇄ ref details) — never blind-sign.
       // A drained row shows what the drain pays, read from the transaction itself.
       const reviewRows = rows.map(r=>({ addr:r.addr, atoms: r.drain ? drainedAtoms(pset, r.addr) : parseAtoms(r.amtS, sendPrecision(r.asset)), hex:r.asset, ref:r.ref }));
+      // Max read again: when what the drain pays is no longer the field's figure (a payment came
+      // into a block, a coin was spent, the fee moved), the field takes it and the review says so,
+      // so the field, the review and the payment are one number when it is confirmed.
+      const maxAgain = refillDrains(rows, reviewRows) ? [['', MAX_CHANGED]] : [];
       // Default mode says plainly what a payment to a confidential address does not hide (#585).
       const seen = !devMode() && rows.some(r=>isConfidentialAddress(r.addr)) ? [['', DEFAULT_WORDS.confidentialSeen]] : [];
       // Default mode: one asset reads as the contract's review (reviewBroadcast `plain`).
       const one = new Set(reviewRows.map(r=>r.hex)).size===1 ? reviewRows : null;
       const plain = one ? { amt: fmtAmount(one.reduce((n,r)=>n+r.atoms, 0n), assetMeta(one[0].hex).precision||0), ticker: assetMeta(one[0].hex).ticker } : null;
-      await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, faHex, {rows:reviewRows, feeAssetHex:faHex, extra:[...byAddressNote(false), ...seen], plain});
+      await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, faHex, {rows:reviewRows, feeAssetHex:faHex, extra:[...maxAgain, ...byAddressNote(false), ...seen], plain});
     }
   }catch(e){ $('sendErr').textContent=plainErr(e); }
   finally{ btn.disabled=false; btn.textContent=label; } };
