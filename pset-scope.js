@@ -1,4 +1,4 @@
-// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 8e681be2a5967fbb335675e2e902ea9b1be1a9ce, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
+// Vendored from ConcatenaLabs/sequentia-extension src/psetscope.js at 2a5007871a00d8384f05c4ffedffeab8032b0235, unchanged below this line: edit it there, then vendor it again (pset-scope.test.mjs).
 // What the approval of a site's transaction says, in either wallet and in either mode.
 //
 // The facts come from the kit, never from here: `Wollet.signingScope(pset, allowSighash)` reads
@@ -57,9 +57,8 @@ export function scopeWords(s) {
  *
  *   amount(atoms, asset) -> "1.5 GOLD": the wallet's own formatting
  *   address(scriptHex)   -> an address, or null
- *   ticker(asset)        -> "GOLD": the asset's short name, or null. A ticker that is only the
- *                           start of the asset's id (what the wallets show for an asset with no
- *                           name) counts as no name.
+ *   ticker(asset)        -> "GOLD": the asset's name in the wallet's own record, or null when
+ *                           the wallet has no record of it
  *
  * Every amount is absolute. You send is everything that leaves the wallet, its part of the fee
  * included; the fee row states the transaction's fee in its asset.
@@ -69,13 +68,8 @@ export function approvalLines(scope, { amount, address, ticker }) {
   const rows = [];
   const byIndex = new Map(scope.outputs.map((o) => [o.index, o]));
   const covered = new Set(scope.covered);
-  // The asset's name, or null when the wallet has none: no ticker, or one made from the id itself.
-  const nameOf = (asset) => {
-    const t = ticker ? ticker(asset) : null;
-    if (!t || t === '?' || t === '—') return null;
-    const head = String(t).replace(/…$/, '').toLowerCase();
-    return head.length >= 8 && /^[0-9a-f]+$/.test(head) && String(asset).toLowerCase().startsWith(head) ? null : t;
-  };
+  // The asset's name, or null when the wallet has no record of it (the caller says which).
+  const nameOf = (asset) => (ticker && ticker(asset)) || null;
   // An amount in the wallet's own words, or, for an asset with no name, in its smallest units and
   // said so.
   const units = (atoms, asset) => (nameOf(asset) ? amount(atoms, asset) : W.unnamed(String(atoms), asset));

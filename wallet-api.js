@@ -402,7 +402,8 @@ export function mountPageApi (ctx) {
   }
   function psetRows (scope, pageKey) {
     const address = (hex) => (ctx.site.scriptAddress && ctx.site.scriptAddress(hex)) || null
-    const ticker = (h) => { let m = {}; try { m = ctx.assetMeta(h) || {} } catch {} return m.ticker && m.ticker !== '?' ? m.ticker : null }
+    // The asset's name from the wallet's record, or no name when it has none (assetMeta's unnamed).
+    const ticker = (h) => { let m = {}; try { m = ctx.assetMeta(h) || {} } catch {} return m.unnamed ? null : (m.ticker || null) }
     return [...approvalLines(scope, { amount: (atoms, h) => plain(atoms, h), address, ticker }), [PSET_WORDS.askedBy, pageKey]]
   }
   function readCoins (coins) {

@@ -2116,7 +2116,8 @@ function assetMeta(hex){ if(!hex) return {ticker:'—', name:'Asset', precision:
   // A restricted asset by the ticker its policy server lists (the issuer's own record), never by its id.
   let om = null; try{ om = !labels()[hex] && oampAssets[hex]; }catch{}
   if(om && om.ticker) return { ...(REGISTRY_ASSETS[hex] || {}), ticker: om.ticker, name: om.name || 'Restricted asset', precision: om.precision || 0 };
-  return labels()[hex] || REGISTRY_ASSETS[hex] || DEFAULT_ASSETS[hex] || {ticker:hex.slice(0,8)+'…', name:'Asset', precision:0}; }
+  // No record of the asset: shown by the start of its id, and marked as having no name.
+  return labels()[hex] || REGISTRY_ASSETS[hex] || DEFAULT_ASSETS[hex] || {ticker:hex.slice(0,8)+'…', name:'Asset', precision:0, unnamed:true}; }
 // Asset TRUST signals (E1): distinguish a registry-verified asset, a merely-known one, and an
 // unknown id the wallet just happens to hold (a potential impostor). tSEQ (policy asset) and BTC
 // (parent chain) are inherently known. A user's OWN label does NOT confer verification — it only

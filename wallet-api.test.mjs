@@ -245,8 +245,11 @@ test('a site over the channel: a transaction it built, signed behind this page�
     shortOnChain: async (coins) => coins.filter((c) => c.asset === B).map((c) => ({ asset: B, atoms: c.atoms - 7n, fee: { asset: B, atoms: 30000n } })).filter((c) => c.atoms > 0n),
     prepareCoins: async (coins, name) => { calls.push(['prepare', coins.map((c) => [c.asset, String(c.atoms)]), name]) },
   }
-  // As index.html's assetMeta answers: an asset with no name gets a ticker made from its id.
-  const meta = (h) => (h === A ? { ticker: 'USDX', precision: 8 } : h === B ? { ticker: 'GOLD', precision: 8 } : { ticker: String(h).slice(0, 8) + '…', name: 'Asset', precision: 0 })
+  // As index.html's assetMeta answers: an asset with no record gets a ticker made from its id and
+  // is marked unnamed; Q's real name, from its owner, happens to look like the start of its id.
+  const Q = 'abcdef12'.padEnd(64, '0')
+  const meta = (h) => (h === A ? { ticker: 'USDX', precision: 8 } : h === B ? { ticker: 'GOLD', precision: 8 } : h === Q ? { ticker: 'abcdef12…', name: 'Mine', precision: 8 }
+    : { ticker: String(h).slice(0, 8) + '…', name: 'Asset', precision: 0, unnamed: true })
   mountPageApi({ leaves: L, assetMeta: meta, fmtAtoms: (a, p) => (Number(a) / 10 ** p).toString(), confirm: async (d) => { shown.push(d); return approve }, channel: ch, site })
   const ask = async (msg) => { const n = posted.length; ch.onmessage({ data: msg }); for (let i = 0; i < 50 && posted.length === n; i++) await new Promise((r) => setTimeout(r, 1)); return posted[posted.length - 1] }
   ch.onmessage({ data: { type: 'hello', from: 's3' } })
@@ -304,6 +307,10 @@ test('a site over the channel: a transaction it built, signed behind this page�
   a = await req(86, 'signPset', { pset: PSET })
   assert.deepEqual(a.result, { pset: 'SIGNED' })
   assert.deepEqual(shown.pop().rows.at(-2), ['Note', 'Another coin in this transaction creates 5000000000 of the smallest units of an asset this wallet has no name for (841a695e…); none of yours are used for it.'])
+  // A name the wallet has, whatever it looks like, is the name.
+  scopeNow = { ...ALL, digest: 'D4', balance: { [Q]: '-100000000' }, fees: [{ asset: Q, value: '100000' }] }
+  a = await req(87, 'signPset', { pset: PSET })
+  assert.deepEqual(shown.pop().rows.slice(0, 2), [['You send', '1 abcdef12…'], ['Network fee', '0.001 abcdef12… for the whole transaction; what your coins pay of it is in You send']])
   scopeNow = ALL
   // The kit's refusals reach the site before any dialog, in its words; nothing is signed.
   const before = shown.length
