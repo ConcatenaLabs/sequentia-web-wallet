@@ -1,29 +1,37 @@
 #!/usr/bin/env node
-// A send that will never confirm leaves the wallet's sums, and a send that is still out is never
-// taken for one that will not (web wallet #884, #885), on a private regtest chain, with the page's
-// own code (index.html noteOwnTx, forgetOwnTx, reapplyOwnTxs, checkInMempool, whyWaiting and the
-// sync's checks after a scan; own-txs.js) in the page's own order: the Send card and Speed up note a
-// send before they apply it. The explorer over the node answers as the deployed one does
-// (tooling/esplora-shim.mjs: /tx/<id> is 404 for an id it does not know, /tx/<id>/status says
-// {"confirmed":false} for any id).
+// Only a block, or another transaction that spends one of its coins, ends a send of the wallet
+// (web wallet #884, #885). On a private regtest chain, with the page's own code (index.html
+// noteOwnTx, forgetOwnTx, reapplyOwnTxs, the send checks from `_mempoolMiss` to checkInMempool,
+// whyWaiting, and the sync's checks after a scan; own-txs.js) in the page's own order: the Send card
+// and Speed up note a send before they apply it. Two nodes: E, the explorer's node (behind
+// tooling/esplora-shim.mjs, which answers as the deployed explorer does, and a proxy that counts
+// posts, can answer 404 for chosen ids as an index rebuilding does, and can answer a post as another
+// node's policy would), and O, another node. Each case has a wallet of its own; a payee wallet shows
+// what was paid. At every step it prints the History line, whether the send is in the replay, its
+// verdict, and the wallet's tSEQ against a fresh scan of the phrase.
 //
-//  x. Beaten before any scan: the page sends; another device of the phrase spends the same coin
-//     first, at a higher fee, and a block takes that one. The page's send leaves the replay at the
-//     first scan and is never applied over the transaction that beat it.
-//  z. The same through Speed up: the stuck send gets a child that pays for it; the other device's
-//     spend replaces both. Parent and child leave together.
-//  y. The explorer's node loses its mempool while another node still holds the send. Two misses a
-//     minute apart: the send is posted again and taken; nothing is forgotten, it is mined once, and
-//     History never says it will not confirm.
-//  r. Refused when posted again: the explorer's node lost the send, and another device's spend of
-//     its coin was mined meanwhile, before the page scanned. The node refuses it (its input is
-//     spent): it leaves the replay, History says it was replaced, and the wallet is read again.
-// At every step it prints the History line, whether the send is in the replay, and the wallet's
-// tSEQ against what a fresh scan of the phrase shows.
+//  I. The coins a transaction spends, read from its bytes (txInputs), against the node's decode, for
+//     a transaction with an issuance on its first input and two more inputs after it.
+//  x. Beaten before any scan: another device's spend of the same coin is mined; the send leaves at
+//     the first scan, named, and is never applied over the transaction that beat it.
+//  z. The same through Speed up: the send and its child leave together.
+//  y. E loses its mempool while O holds the send: posted again, taken; never said over; mined once.
+//  r. E lost the send, and a block at E holds another device's spend of its coin: the explorer names
+//     that spender; the send is said replaced by it.
+//  Q. The same with the spender only in E's mempool: "being replaced by" it, nothing forgotten and
+//     nothing posted, until a block holds it.
+//  M. E loses a send and its PARENT (sent before a reload, so not in the replay); the post is
+//     answered "missing or spent": nothing ends, O mines both, the payee is paid once.
+//  S. The explorer's index lags behind a block: 404 for twelve sends, one of them in a block with
+//     every output spent: none is said replaced, and each costs a few posts, not one a minute.
+//  F. E restarts with a raised fee floor while O holds the send: refused for its fee there; nothing
+//     ends, nothing is freed, History never says to send again; O mines it, the balance is right.
+//  P. E's answers "mempool min fee not met" and "too-long-mempool-chain" (one node's policy, given
+//     by the proxy) while O holds the send: the same.
 //
 //   SEQUENTIA_BIN=/path/to/Sequentia/src node tooling/dropped-send-regtest.mjs [workdir]
-//   PAGE_REF=<commit> runs the same steps with that commit's index.html and own-txs.js.
-//   CASES=xzyr (the default) or any of them: the cases to run, in that order.
+//   PAGE_REF=<commit> runs the cases with that commit's index.html and own-txs.js.
+//   CASES=IxzyrQMSFP (the default) or any of them, in that order.
 //
 // Needs pkg/ (the lwk_wasm build). Stops its nodes and removes the work directory it made.
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -32,54 +40,64 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, execFileSync } from 'node:child_process'
 import { createServer } from 'node:net'
+import http from 'node:http'
 import vm from 'node:vm'
 import { startEsploraShim } from './esplora-shim.mjs'
 
 const BIN = process.env.SEQUENTIA_BIN
 if (!BIN) { console.log('skipped: set SEQUENTIA_BIN'); process.exit(0) }
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const MNEMONIC = 'exist carry drive collect lend cereal occur much tiger just involve mean'   // public, test only
 let failures = 0
 const ok = (cond, what) => { console.log((cond ? 'ok   ' : 'FAIL ') + what); if (!cond) failures++ }
+const note = (s) => console.log('     ' + s)
 const REF = process.env.PAGE_REF || null
-const CASES = process.env.CASES || 'xzyr'
+const CASES = process.env.CASES || 'IxzyrQMSFP'
 const source = (f) => REF ? execFileSync('git', ['-C', root, 'show', `${REF}:${f}`], { encoding: 'utf8' }) : readFileSync(join(root, f), 'utf8')
-console.log(`the page's code: ${REF || 'this tree'}`)
+console.log(`the page's code: ${REF || 'this tree'}; cases ${CASES}`)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 const dir = process.argv[2] ? (mkdirSync(process.argv[2], { recursive: true }), process.argv[2]) : mkdtempSync(join(tmpdir(), 'dropped-send-'))
 const free = () => new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
-const [p2p, rpcport, pp2p, prpc, p2p2, rpc2] = [await free(), await free(), await free(), await free(), await free(), await free()]
+const [ep2p, erpc, pp2p, prpc, op2p, orpc, proxyPort] = [await free(), await free(), await free(), await free(), await free(), await free(), await free()]
 mkdirSync(join(dir, 'parent'), { recursive: true })
 const parent = spawn(join(BIN, 'sequentiad'), [`-datadir=${join(dir, 'parent')}`, '-chain=regtest', `-port=${pp2p}`, `-rpcport=${prpc}`, '-listen=0', '-server',
   '-rpcuser=drive', '-rpcpassword=drive', '-disablewallet'], { stdio: 'ignore' })
 const pcli = (...a) => execFileSync(join(BIN, 'sequentia-cli'), [`-datadir=${join(dir, 'parent')}`, '-chain=regtest', `-rpcport=${prpc}`, '-rpcuser=drive', '-rpcpassword=drive', ...a], { encoding: 'utf8' }).trim()
 for (let i = 0; ; i++) { try { pcli('getblockcount'); break } catch { if (i > 240) throw new Error('the parent did not start'); await sleep(500) } }
 pcli('generatetodescriptor', '5', JSON.parse(pcli('getdescriptorinfo', 'raw(51)')).descriptor)
-// The explorer's node (`node`, the one the explorer reads and posts to) and another node (`other`).
 const conf = (port, rpc, listen) => ['chain=elementsregtest', '[elementsregtest]', 'server=1', `listen=${listen}`, ...(listen ? ['bind=127.0.0.1'] : []), `port=${port}`, `rpcport=${rpc}`,
   'rpcbind=127.0.0.1', 'rpcallowip=127.0.0.1', 'rpcuser=drive', 'rpcpassword=drive', 'initialfreecoins=2100000000000000', 'anyonecanspendaremine=1',
   'blindedaddresses=0', 'con_default_blinded_addresses=0', 'validatepegin=0', 'con_parent_chain_signblockscript=51', 'con_any_asset_fees=1',
   'par=1', 'txindex=1', 'fallbackfee=0.0001', 'maxtxfee=100', 'persistmempool=0',
   'con_bitcoin_anchor=1', 'validateanchor=1', 'mainchainrpchost=127.0.0.1', `mainchainrpcport=${prpc}`, 'mainchainrpcuser=drive', 'mainchainrpcpassword=drive',
   'parentgenesisblockhash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206', 'anchorpollinterval=1', 'anchorminconf=1', ''].join('\n')
-const dir2 = join(dir, 'other')
-mkdirSync(dir2, { recursive: true })
-writeFileSync(join(dir, 'elements.conf'), conf(p2p, rpcport, 0))
-writeFileSync(join(dir2, 'elements.conf'), conf(p2p2, rpc2, 1))
-let node = spawn(join(BIN, 'sequentiad'), [`-datadir=${dir}`], { stdio: 'ignore' })
-const other = spawn(join(BIN, 'sequentiad'), [`-datadir=${dir2}`], { stdio: 'ignore' })
-const cli = (...a) => execFileSync(join(BIN, 'sequentia-cli'), [`-datadir=${dir}`, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-const cli2 = (...a) => execFileSync(join(BIN, 'sequentia-cli'), [`-datadir=${dir2}`, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-const json = (...a) => JSON.parse(cli(...a))
+const dirO = join(dir, 'other')
+mkdirSync(dirO, { recursive: true })
+writeFileSync(join(dir, 'elements.conf'), conf(ep2p, erpc, 0))
+writeFileSync(join(dirO, 'elements.conf'), conf(op2p, orpc, 1))
+let enode = spawn(join(BIN, 'sequentiad'), [`-datadir=${dir}`], { stdio: 'ignore' })
+const onode = spawn(join(BIN, 'sequentiad'), [`-datadir=${dirO}`], { stdio: 'ignore' })
+const ecli = (...a) => execFileSync(join(BIN, 'sequentia-cli'), [`-datadir=${dir}`, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const ocli = (...a) => execFileSync(join(BIN, 'sequentia-cli'), [`-datadir=${dirO}`, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const ej = (...a) => JSON.parse(ecli(...a))
+const oj = (...a) => JSON.parse(ocli(...a))
 const up = async (c) => { for (let i = 0; ; i++) { try { c('getblockchaininfo'); return } catch { if (i > 240) throw new Error('a node did not start'); await sleep(500) } } }
 const until = async (cond, what, ms = 60_000) => { const end = Date.now() + ms; while (!(await cond())) { if (Date.now() > end) throw new Error('timed out: ' + what); await sleep(250) } }
-const connect = async () => { cli('addnode', `127.0.0.1:${p2p2}`, 'onetry'); await until(() => JSON.parse(cli('getpeerinfo')).length > 0, 'the nodes connect') }
-const synced = () => until(() => cli('getbestblockhash') === cli2('getbestblockhash'), 'the nodes agree on the tip')
-let shim = null
+const connect = async () => { ecli('addnode', `127.0.0.1:${op2p}`, 'onetry'); await until(() => ej('getpeerinfo').length > 0, 'E and O connect') }
+const disconnect = async () => { try { ecli('disconnectnode', `127.0.0.1:${op2p}`) } catch {} await until(() => ej('getpeerinfo').length === 0, 'E and O apart') }
+const synced = () => until(() => ecli('getbestblockhash') === ocli('getbestblockhash'), 'E and O agree on the tip')
+// E restarted with an empty mempool and no connection of its own (it must not hear a send again
+// from O before the misses), with settings of its own. Its wallet is not loaded again, so it never
+// puts a send back into its mempool itself.
+const restartE = async (extra = []) => {
+  ecli('stop'); await new Promise((r) => enode.once('exit', r))
+  enode = spawn(join(BIN, 'sequentiad'), [`-datadir=${dir}`, '-connect=0', ...extra], { stdio: 'ignore' }); await up(ecli)
+}
+let shim = null, proxy = null
 async function cleanup () {
+  try { if (proxy) await new Promise((r) => proxy.close(r)) } catch {}
   try { if (shim) await shim.close() } catch {}
-  for (const [c, p] of [[cli, () => node], [cli2, () => other], [pcli, () => parent]]) {
+  for (const [c, p] of [[ecli, () => enode], [ocli, () => onode], [pcli, () => parent]]) {
     try { c('stop') } catch { p().kill() }
     await new Promise((r) => p().exitCode !== null ? r() : p().once('exit', r))
   }
@@ -87,195 +105,349 @@ async function cleanup () {
 }
 
 try {
-  await up(cli); await up(cli2); await sleep(2000)
+  await up(ecli); await up(ocli); await sleep(1500)
   await connect()
-  cli('createwallet', 'bank')
-  // One address for every payment and block: the node's wallet is not loaded again after a restart,
-  // so it never puts the page's send back into the mempool itself (a wallet resubmits its own).
-  const SINK = cli('getnewaddress', '')
-  const mine = async (n = 1) => { cli('generatetoaddress', String(n), SINK); await synced() }
-  await mine(101); cli('rescanblockchain')
-  const policy = json('getsidechaininfo').pegged_asset
-  const genesis = cli('getblockhash', '0')
-  shim = await startEsploraShim({ rpc: { url: `http://127.0.0.1:${rpcport}/`, auth: 'drive:drive' }, port: await free() })
+  ecli('createwallet', 'bank')
+  const SINK = ecli('getnewaddress', '')
+  const mine = async (n = 1) => { ecli('generatetoaddress', String(n), SINK); await synced() }
+  await mine(101); ecli('rescanblockchain')
+  const policy = ej('getsidechaininfo').pegged_asset
+  const genesis = ecli('getblockhash', '0')
+  const shimPort = await free()
+  shim = await startEsploraShim({ rpc: { url: `http://127.0.0.1:${erpc}/`, auth: 'drive:drive' }, port: shimPort })
+  // The proxy the page and the kit read through.
+  const P = { lag: new Set(), answer: new Map(), posts: [] }
+  proxy = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks), path = req.url
+      const m = path.match(/^\/tx\/([0-9a-f]{64})$/)
+      if (req.method === 'GET' && m && P.lag.has(m[1])) { res.writeHead(404); return res.end('Transaction not found') }
+      if (req.method === 'POST' && path === '/tx') {
+        const hex = body.toString().trim()
+        P.posts.push({ hex })
+        if (P.answer.has(hex)) { const [st, text] = P.answer.get(hex); P.posts.at(-1).answer = st + ' ' + text; res.writeHead(st); return res.end(text) }
+      }
+      const up2 = http.request({ host: '127.0.0.1', port: shimPort, path, method: req.method, headers: { 'content-type': req.headers['content-type'] || 'text/plain' } }, (r) => {
+        const out = []; r.on('data', (c) => out.push(c)); r.on('end', () => { const b = Buffer.concat(out); if (req.method === 'POST' && path === '/tx') P.posts.at(-1).answer = r.statusCode + ' ' + b.toString().slice(0, 160); res.writeHead(r.statusCode, r.headers); res.end(b) })
+      })
+      up2.on('error', () => { res.writeHead(502); res.end('bad gateway') })
+      up2.end(body)
+    })
+  })
+  await new Promise((r) => proxy.listen(proxyPort, '127.0.0.1', r))
+  const URL_ = `http://127.0.0.1:${proxyPort}`
 
   const lwk = await import(pathToFileURL(join(root, 'pkg/lwk_wasm.js')).href)
   await lwk.default({ module_or_path: readFileSync(join(root, 'pkg/lwk_wasm_bg.wasm')) })
   const network = lwk.Network.regtestWithGenesis(new lwk.AssetId(policy), genesis)
   const asset = new lwk.AssetId(policy)
-  const device = () => { const signer = new lwk.Signer(new lwk.Mnemonic(MNEMONIC), network); return { signer, wollet: new lwk.Wollet(network, signer.wpkhSlip77Descriptor()), client: new lwk.EsploraClient(network, shim.url, false, 1, false) } }
-  const page = device(), dev2 = device()
-  const me = page.wollet.address(undefined).address().toUnconfidential().toString()
-  for (let i = 0; i < 4; i++) cli('-named', 'sendtoaddress', `address=${me}`, 'amount=5', 'fee_asset_label=bitcoin')
-  await mine(1)
-
-  // The page's own code, from the source chosen, in a context of its own with a clock the run moves.
   const html = source('index.html')
   const own = await import('data:text/javascript;base64,' + Buffer.from(source('own-txs.js')).toString('base64'))
   const has = (sig) => html.includes(sig)
   const fn = (sig) => { const i = html.indexOf(sig); if (i < 0) throw new Error('not in the page: ' + sig); return html.slice(i, html.indexOf('\n}\n', i) + 3) }
-  let now = Date.now()
-  const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, console, Transaction: lwk.Transaction, Wollet: lwk.Wollet, wollet: page.wollet,
-    reapplyUnseen: own.reapplyUnseen, heldInputs: own.heldInputs || (() => null), txInputs: own.txInputs || (() => null),
-    doubleCounted: own.doubleCounted || (() => []), repostAnswer: own.repostAnswer, ESPLORA: shim.url,
-    fetch: (u, o) => (String(u).startsWith('/congestion') ? Promise.reject(new Error('none')) : fetch(u, o)),
-    Date: class extends Date { static now () { return now } }, renderHistory () {}, renderBalance () {},
-    sync: async () => {}, feeInfo: null, _feeInfo: null, assetMeta: () => ({ ticker: 'tSEQ', precision: 8 }), waitReasons: () => ['waiting'] }
-  vm.createContext(sb)
   const ringDecl = html.slice(html.indexOf('const _ownTxRing'), html.indexOf('\n', html.indexOf('const _ownTxRing')) + 1)
-  // The send checks: this tree's (the verdicts, the chain, the re-post) or an earlier one's (the misses).
-  const checks = has('function sendVerdict(')
-    ? html.slice(html.indexOf('function sendVerdict('), html.indexOf('\n}\n', html.indexOf('async function checkInMempool(')) + 3)
-    : fn('function leftMempool(') + fn('async function checkInMempool(')
-  vm.runInContext('var _mempoolMiss = new Map(); var _sendVerdict = new Map(); var _rebuildNext = false; const MISS_GAP_MS = 60000;\n' + ringDecl +
-    fn('function ownTx(') + fn('function noteOwnTx(') + fn('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + checks + fn('async function whyWaiting(') +
-    '\nthis.P = { noteOwnTx, reapplyOwnTxs, checkInMempool, whyWaiting, ring: () => _ownTxRing, rebuildNext: () => _rebuildNext, setRebuildNext: (v) => { _rebuildNext = v } };', sb)
-  const P = sb.P
-  // The sync's Sequentia scan, as the page has it: the update, the replay, then (this tree) the wallet
-  // read again from empty when a coin is counted twice or a send was refused.
-  const scanSteps = has('const twice = doubleCounted(wollet);')
-  const fromEmpty = async () => { sb.wollet = new lwk.Wollet(network, page.signer.wpkhSlip77Descriptor()); const u = await page.client.fullScan(sb.wollet); if (u) sb.wollet.applyUpdate(u); P.reapplyOwnTxs() }
-  const scan = async () => {
-    const u = await page.client.fullScan(sb.wollet); if (u) sb.wollet.applyUpdate(u); P.reapplyOwnTxs()
-    if (scanSteps) {
-      if (sb.doubleCounted(sb.wollet).length) await fromEmpty()
-      if (P.rebuildNext()) { P.setRebuildNext(false); await fromEmpty() }
+  // The send checks, from `_mempoolMiss` to the end of checkInMempool, as the page has them.
+  const checks = html.slice(html.indexOf('const _mempoolMiss = new Map();'), html.indexOf('\n}\n', html.indexOf('async function checkInMempool(')) + 3)
+  const tseqOf = (w) => BigInt(w.balance().toJSON()[policy] ?? 0)
+  const wallet = (phrase) => { const signer = new lwk.Signer(new lwk.Mnemonic(phrase), network); return { signer, wollet: new lwk.Wollet(network, signer.wpkhSlip77Descriptor()), client: new lwk.EsploraClient(network, URL_, false, 4, false) } }
+  const fresh = async (phrase) => { const d = wallet(phrase); const u = await d.client.fullScan(d.wollet); if (u) d.wollet.applyUpdate(u); return tseqOf(d.wollet) }
+  const PAYEE = 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong'
+  const payeeAddr = wallet(PAYEE).wollet.address(0).address().toUnconfidential().toString()
+  const received = () => fresh(PAYEE)
+  let now = Date.now()
+  // One page: a context of its own (a reload is a new page), the page's functions, the sync's checks.
+  const twiceAfterUpdate = has('const twice = update ? doubleCounted(wollet)')
+  const page = (phrase) => {
+    const d = wallet(phrase)
+    const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, console: { log () {}, warn () {}, info () {} }, Transaction: lwk.Transaction, Wollet: lwk.Wollet, wollet: d.wollet,
+      reapplyUnseen: own.reapplyUnseen, heldInputs: own.heldInputs || (() => null), txInputs: own.txInputs || (() => null), btcTxInputs: own.btcTxInputs, doubleCounted: own.doubleCounted || (() => []),
+      repostAnswer: own.repostAnswer, spentElsewhere: own.spentElsewhere, ESPLORA: URL_,
+      fetch: (u, o) => (String(u).startsWith('/congestion') ? Promise.reject(new Error('none')) : fetch(u, o)),
+      Date: class extends Date { static now () { return now } }, renderHistory () {}, renderBalance () {},
+      sync: async () => {}, feeInfo: null, _feeInfo: null, assetMeta: () => ({ ticker: 'tSEQ', precision: 8 }), waitReasons: () => ['waiting'] }
+    vm.createContext(sb)
+    vm.runInContext('var _sendVerdict = new Map(); var _rebuildNext = false;\n' + ringDecl + fn('function ownTx(') + fn('function noteOwnTx(') + fn('function forgetOwnTx(') +
+      fn('function reapplyOwnTxs(') + checks + fn('async function whyWaiting(') +
+      '\nthis.P = { noteOwnTx, reapplyOwnTxs, checkInMempool, whyWaiting, sendVerdict: typeof sendVerdict === \'function\' ? sendVerdict : () => null, ring: () => _ownTxRing, rebuildNext: () => _rebuildNext, setRebuildNext: (v) => { _rebuildNext = v } };', sb)
+    const pg = { d, sb, P: sb.P, phrase, rebuilds: 0 }
+    pg.fromEmpty = async () => { pg.rebuilds++; const w = new lwk.Wollet(network, d.signer.wpkhSlip77Descriptor()); const u = await d.client.fullScan(w); if (u) w.applyUpdate(u); sb.wollet = w; pg.P.reapplyOwnTxs() }
+    // index.html _syncImpl: the update, the replay, then the read from empty when a coin is counted twice.
+    pg.scan = async () => {
+      const u = await d.client.fullScan(sb.wollet); if (u) sb.wollet.applyUpdate(u); pg.P.reapplyOwnTxs()
+      if (pg.P.rebuildNext()) { pg.P.setRebuildNext(false); await pg.fromEmpty() }
+      const twice = (!twiceAfterUpdate || u) ? sb.doubleCounted(sb.wollet) : []
+      if (twice.length) await pg.fromEmpty()
     }
+    pg.tseq = () => tseqOf(sb.wollet)
+    pg.noteThenApply = (pset) => { pg.P.noteOwnTx(pset); try { sb.wollet.applyTransaction(pset.extractTx()) } catch {} }
+    pg.build = (atoms, { rate = 2000, to = payeeAddr, coins = null } = {}) => {
+      let b = network.txBuilder()
+      if (coins) b = b.setWalletUtxos(coins.map((k) => new lwk.OutPoint(k)))
+      b = b.addExplicitRecipient(new lwk.Address(to), BigInt(atoms), asset).feeRate(rate)
+      return sb.wollet.finalize(d.signer.sign(b.finish(sb.wollet)))
+    }
+    pg.pay = async (atoms, opt) => { const fin = pg.build(atoms, opt); await d.client.broadcastTx(fin.extractTx()); pg.noteThenApply(fin); return fin.extractTx() }
+    pg.inRing = (id) => pg.P.ring().some((e) => new lwk.Transaction(e.hex).txid().toString() === id)
+    pg.state = async (what, id) => {
+      const line = (await pg.P.whyWaiting({ txid: id, fee: null }))[0]
+      const v = pg.P.sendVerdict(id)
+      const f = await fresh(phrase)
+      note(`${what}: tSEQ ${pg.tseq()} (fresh scan ${f}${pg.tseq() === f ? ', equal' : ', DIFFERENT'}), in the replay: ${pg.inRing(id)}, verdict: ${v ? JSON.stringify(v) : 'none'}, History: "${line}"`)
+      return { line, v, tseq: pg.tseq(), fresh: f, inRing: pg.inRing(id) }
+    }
+    pg.twoMisses = async (id) => { await pg.P.checkInMempool(id); now += 61_000; await pg.P.checkInMempool(id) }
+    pg.addr = (i) => d.wollet.address(i).address().toUnconfidential().toString()
+    return pg
   }
-  const tseqOf = (w) => { const b = w.balance().toJSON(); return BigInt(b[policy] ?? 0) }
-  const fresh = async () => { const d = device(); const u = await d.client.fullScan(d.wollet); if (u) d.wollet.applyUpdate(u); return tseqOf(d.wollet) }
-  // The page's order: the Send card and Speed up note a send first, then apply it in the queue.
-  const noteThenApply = (pset) => { P.noteOwnTx(pset); try { sb.wollet.applyTransaction(pset.extractTx()) } catch {} }
-  const pay = async (atoms, rate = 2000) => {
-    const b = network.txBuilder().addExplicitRecipient(new lwk.Address(SINK), BigInt(atoms), asset).feeRate(rate)
-    const fin = sb.wollet.finalize(page.signer.sign(b.finish(sb.wollet)))
-    await page.client.broadcastTx(fin.extractTx())
-    noteThenApply(fin)
-    return fin.extractTx()
-  }
-  const inputsOf = (tx) => json('decoderawtransaction', tx.toString()).vin.map((v) => `${v.txid}:${v.vout}`)
-  // Another device of the phrase, whose view is the one it scanned before the page's send, spends
-  // `coins` at a high fee.
-  const beat = async (coins, atoms, rate = 20000) => {
+  // Another device of the same phrase, whose view is the one it scanned last, spends `coins`.
+  const device = async (phrase) => { const d = wallet(phrase); const u = await d.client.fullScan(d.wollet); if (u) d.wollet.applyUpdate(u); return d }
+  const beat = async (d, coins, atoms, rate = 20000) => {
     const b = network.txBuilder().setWalletUtxos(coins.map((k) => new lwk.OutPoint(k))).addExplicitRecipient(new lwk.Address(SINK), BigInt(atoms), asset).feeRate(rate)
-    const tx = dev2.wollet.finalize(dev2.signer.sign(b.finish(dev2.wollet))).extractTx()
-    await dev2.client.broadcastTx(tx)
+    const tx = d.wollet.finalize(d.signer.sign(b.finish(d.wollet))).extractTx()
+    await d.client.broadcastTx(tx)
     return tx
   }
-  const state = async (what, txid) => {
-    const line = (await P.whyWaiting({ txid, fee: null }))[0]
-    const inRing = P.ring().some((e) => new lwk.Transaction(e.hex).txid().toString() === txid)
-    const t = tseqOf(sb.wollet), f = await fresh()
-    console.log(`     ${what}: tSEQ ${t} (a fresh scan: ${f}), in the replay: ${inRing}, History: "${line}"`)
-    return { line, inRing, tseq: t, fresh: f }
+  const resetE = async () => { await restartE(); await connect(); await synced() }
+  const inputsOf = (tx) => ej('decoderawtransaction', tx.toString()).vin.map((v) => `${v.txid}:${v.vout}`)
+  const over = /no longer has it|will not confirm|Dropped|Refused|Replaced|spendable again|send the payment again/i
+  const PH = {
+    x: 'legal winner thank year wave sausage worth useful legal winner thank yellow',
+    z: 'letter advice cage absurd amount doctor acoustic avoid letter advice cage above',
+    y: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+    r: 'exist carry drive collect lend cereal occur much tiger just involve mean',
+    Q: 'scheme spot photo card baby mountain device kick cradle pact join borrow',
+    M: 'cat swing flag economy stadium alone churn speed unique patch report train',
+    S: 'ozone drill grab fiber curtain grace pudding thank cruise elder eight picnic',
+    F: 'vessel ladder alter error federal sibling chat ability sun glass valve picture',
+    P: 'void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold',
   }
-  const twoMisses = async (txid) => { await P.checkInMempool(txid); now += 61_000; await P.checkInMempool(txid) }
-  const restartExplorerNode = async () => {
-    cli('stop'); await new Promise((r) => node.once('exit', r))
-    // (No connection of its own: it must not hear the send again from the other node before the misses.)
-    node = spawn(join(BIN, 'sequentiad'), [`-datadir=${dir}`, '-connect=0'], { stdio: 'ignore' }); await up(cli)
+
+  // ---------------------------------------------------------------------------------------------
+  if (CASES.includes('I')) {
+    console.log('\n-- I. the coins a transaction spends, with an issuance on its first input and two more after it')
+    // Three coins of the node's wallet, so that two inputs follow the one with the issuance.
+    {
+      const coins0 = ej('listunspent', '0')
+      const big = coins0.filter((u) => u.asset === policy).sort((p, q) => q.amount - p.amount)[0]
+      if (!big) throw new Error('the node\'s wallet shows no coin: ' + JSON.stringify(coins0.slice(0, 3)) + ' balance ' + ecli('getbalance'))
+      const outs = [0, 1, 2].map(() => ({ [ecli('getnewaddress', '')]: 1 }))
+      outs.push({ [ecli('getnewaddress', '')]: Number((big.amount - 3 - 0.001).toFixed(8)) }, { fee: 0.001 })
+      const split = ej('signrawtransactionwithwallet', ecli('createrawtransaction', JSON.stringify([{ txid: big.txid, vout: big.vout }]), JSON.stringify(outs))).hex
+      ecli('sendrawtransaction', split)
+    }
+    await mine(1)
+    const us = ej('listunspent').filter((u) => u.asset === policy).slice(0, 3)
+    if (us.length < 3) throw new Error('the node\'s wallet has not three coins: ' + JSON.stringify(ej('listunspent').map((u) => [u.asset.slice(0, 6), u.amount, u.confirmations])) + ' policy ' + policy.slice(0, 6))
+    const sum = us.reduce((a, u) => a + u.amount, 0)
+    let raw = ecli('createrawtransaction', JSON.stringify(us.map((u) => ({ txid: u.txid, vout: u.vout }))), JSON.stringify([{ [SINK]: Number((sum - 0.001).toFixed(8)) }, { fee: 0.001 }]))
+    note(`the coins: ${us.length}`)
+    const iss = JSON.parse(ecli('rawissueasset', raw, JSON.stringify([{ asset_amount: 1, asset_address: SINK, token_amount: 1, token_address: SINK, blind: false }])))
+    raw = iss[0].hex
+    const signed = ej('signrawtransactionwithwallet', raw).hex
+    const vin = ej('decoderawtransaction', signed).vin.map((v) => `${v.txid}:${v.vout}`)
+    const got = own.txInputs ? own.txInputs(signed) : null
+    note(`the node decodes ${vin.length} inputs (the first with an issuance): ${vin.map((k) => k.slice(0, 8) + '…' + k.split(':')[1]).join(', ')}`)
+    note(`txInputs reads: ${got ? got.map((k) => k.slice(0, 8) + '…' + k.split(':')[1]).join(', ') : got}`)
+    ok(JSON.stringify(got) === JSON.stringify(vin), '  txInputs equals the node\'s decode, inputs after the issuance included')
+    writeFileSync(join(dir, 'issuance-tx.hex'), signed)
   }
-  const syncDev2 = async () => { const u = await dev2.client.fullScan(dev2.wollet); if (u) dev2.wollet.applyUpdate(u) }
-  const dropped = /no longer has it|will not confirm|Dropped|Refused|Replaced/
 
-  await scan(); await syncDev2()
-  console.log(`  the page's wallet holds ${tseqOf(sb.wollet)} tSEQ`)
+  // Every case's wallet is funded now, after the node's own coins served case I: E's wallet is not loaded again after a restart.
+  const fund = (phrase, amounts) => { const w = wallet(phrase); amounts.forEach((a, i) => ecli('-named', 'sendtoaddress', `address=${w.wollet.address(i % 5).address().toUnconfidential().toString()}`, `amount=${a}`, 'fee_asset_label=bitcoin')) }
+  const FUNDS = { x: [5, 5], z: [5, 5], y: [5], r: [5], Q: [5], M: [20], S: Array(12).fill(2), F: [5, 5, 5, 30], P: [5, 5] }
+  for (const c of Object.keys(FUNDS)) if (CASES.includes(c)) fund(PH[c], FUNDS[c])
+  await mine(1)
 
-  // x. Beaten before any scan returned it.
+  // ---------------------------------------------------------------------------------------------
   if (CASES.includes('x')) {
-  console.log('\n-- x. a send beaten by another spend of its coin before any scan returned it')
-  const sx = await pay(100_000_000)
-  const idx = sx.txid().toString()
-  const bx = await beat([inputsOf(sx)[0]], 200_000_000)
-  ok(!json('getrawmempool').includes(idx) && json('getrawmempool').includes(bx.txid().toString()), '  the other device\'s spend replaced it in the mempool')
-  await mine(1)
-  await state('before a scan', idx)
-  await scan()
-  const x1 = await state('after one scan', idx)
-  await scan()
-  const x2 = await state('after the next scan', idx)
-  ok(!x1.inRing, '  out of the replay at the first scan: a block spent its coin by another transaction')
-  ok(x1.tseq === x1.fresh, `  after one scan the wallet counts what a fresh scan does (${x1.tseq} = ${x1.fresh})`)
-  ok(x2.tseq === x2.fresh, `  and after the next (${x2.tseq} = ${x2.fresh})`)
-  ok(dropped.test(x1.line) && !/network no longer has it/.test(x1.line), '  History says it will not confirm, and why')
-
+    console.log('\n-- x. a send beaten by another device\'s spend of its coin before any scan returned it')
+    const pg = page(PH.x); await pg.scan()
+    const dev = await device(PH.x)
+    const s = await pg.pay(100_000_000)
+    const id = s.txid().toString()
+    const b = await beat(dev, [inputsOf(s)[0]], 200_000_000)
+    ok(!ej('getrawmempool').includes(id) && ej('getrawmempool').includes(b.txid().toString()), '  the other device\'s spend replaced it')
+    await mine(1)
+    await pg.scan(); const x1 = await pg.state('after one scan', id)
+    await pg.scan(); const x2 = await pg.state('after the next scan', id)
+    ok(!x1.inRing && x1.v && x1.v.by === b.txid().toString(), '  out of the replay at the first scan, the spender named')
+    ok(x1.tseq === x1.fresh && x2.tseq === x2.fresh, '  the wallet counts what a fresh scan does after each scan')
+    ok(/^Replaced by /.test(x1.line), '  History: "Replaced by …"')
   }
 
-  // z. The same through Speed up: a child that pays for the stuck send, both replaced.
+  // ---------------------------------------------------------------------------------------------
   if (CASES.includes('z')) {
-  console.log('\n-- z. a sped-up send beaten by another spend of its coin')
-  await syncDev2()
-  const sz = await pay(100_000_000)
-  const idz = sz.txid().toString()
-  const child = sb.wollet.finalize(page.signer.sign(sb.wollet.cpfpOf(new lwk.Txid(idz)).feeRate(4000).finish(sb.wollet)))
-  await page.client.broadcastTx(child.extractTx())
-  noteThenApply(child)
-  const idc = child.extractTx().txid().toString()
-  ok(json('getrawmempool').includes(idc), '  its speed-up child is in the mempool')
-  const bz = await beat([inputsOf(sz)[0]], 150_000_000, 40000)
-  ok(!json('getrawmempool').includes(idz) && !json('getrawmempool').includes(idc) && json('getrawmempool').includes(bz.txid().toString()), '  the other device\'s spend replaced both')
-  await mine(1)
-  await scan()
-  const z1 = await state('after one scan', idz)
-  const inRingC = P.ring().some((e) => new lwk.Transaction(e.hex).txid().toString() === idc)
-  console.log(`     the child in the replay: ${inRingC}`)
-  await scan(); await mine(1); await scan()
-  const z2 = await state('after a block and two more scans', idz)
-  ok(!z1.inRing && !inRingC, '  the send and its child leave the replay at the first scan')
-  ok(z1.tseq === z1.fresh, `  after one scan the wallet counts what a fresh scan does (${z1.tseq} = ${z1.fresh})`)
-  ok(z2.tseq === z2.fresh, `  and after a block and two more (${z2.tseq} = ${z2.fresh})`)
-
+    console.log('\n-- z. a sped-up send beaten by another device\'s spend of its coin')
+    const pg = page(PH.z); await pg.scan()
+    const dev = await device(PH.z)
+    const s = await pg.pay(100_000_000)
+    const id = s.txid().toString()
+    const child = pg.sb.wollet.finalize(pg.d.signer.sign(pg.sb.wollet.cpfpOf(new lwk.Txid(id)).feeRate(4000).finish(pg.sb.wollet)))
+    await pg.d.client.broadcastTx(child.extractTx()); pg.noteThenApply(child)
+    const cid = child.extractTx().txid().toString()
+    const b = await beat(dev, [inputsOf(s)[0]], 150_000_000, 40000)
+    ok(!ej('getrawmempool').includes(id) && !ej('getrawmempool').includes(cid), '  the other device\'s spend replaced both')
+    await mine(1)
+    await pg.scan(); const z1 = await pg.state('after one scan', id)
+    const c1 = await pg.state('its child', cid)
+    await pg.scan(); await mine(1); await pg.scan(); const z2 = await pg.state('after a block and two more scans', id)
+    ok(!z1.inRing && !c1.inRing, '  the send and its child leave the replay at the first scan')
+    ok(z1.v && z1.v.by === b.txid().toString() && c1.v && c1.v.kind === 'parent', '  each in its own words: replaced by the spender; its child, by its parent')
+    ok(z1.tseq === z1.fresh && z2.tseq === z2.fresh, '  the wallet counts what a fresh scan does after each scan')
   }
 
-  // y. The explorer's node loses its mempool while the other node holds the send.
+  // ---------------------------------------------------------------------------------------------
   if (CASES.includes('y')) {
-  console.log('\n-- y. the explorer\'s node loses its mempool; another node still holds the send')
-  await scan()
-  const sy = await pay(150_000_000)
-  const idy = sy.txid().toString()
-  await until(() => JSON.parse(cli2('getrawmempool')).includes(idy), 'the other node has the send')
-  await restartExplorerNode()
-  ok(!json('getrawmempool').includes(idy) && JSON.parse(cli2('getrawmempool')).includes(idy), '  the explorer\'s node restarted empty; the other node still holds the send')
-  const y0 = await state('before a scan', idy)
-  await scan()
-  await state('after one scan', idy)
-  await twoMisses(idy)
-  const y1 = await state('after two misses a minute apart', idy)
-  await scan()
-  const y2 = await state('and the scan after', idy)
-  ok(y1.inRing && y2.inRing, '  never forgotten: still in the replay')
-  ok(json('getrawmempool').includes(idy), '  posted again: the explorer\'s node holds it again')
-  ok(![y0, y1, y2].some((s) => dropped.test(s.line)), '  History never says it will not confirm')
-  await connect()
-  cli2('generatetoaddress', '1', SINK); await synced()
-  const mined = json('getrawtransaction', idy, 'true')
-  ok(mined.confirmations === 1, `  the other node mined it, once (${mined.confirmations} confirmation)`)
-  await scan()
-  const y3 = await state('after the block', idy)
-  ok(y3.tseq === y3.fresh, `  the wallet counts what a fresh scan does (${y3.tseq} = ${y3.fresh})`)
-
+    console.log('\n-- y. E loses its mempool; O still holds the send')
+    await resetE()
+    const pg = page(PH.y); await pg.scan()
+    const paid0 = await received()
+    const s = await pg.pay(150_000_000)
+    const id = s.txid().toString()
+    await until(() => oj('getrawmempool').includes(id), 'O has the send')
+    await disconnect(); await restartE()
+    ok(!ej('getrawmempool').includes(id) && oj('getrawmempool').includes(id), '  E restarted empty; O holds the send')
+    await pg.scan(); const y0 = await pg.state('after one scan', id)
+    await pg.twoMisses(id); const y1 = await pg.state('after two misses a minute apart', id)
+    ok(y1.inRing && ej('getrawmempool').includes(id), '  posted again and taken: still in the replay, back at E')
+    await connect()
+    ocli('generatetoaddress', '1', SINK); await synced()
+    await pg.scan(); const y2 = await pg.state('after O\'s block', id)
+    ok(![y0, y1, y2].some((x) => x.v || over.test(x.line)), '  History never says it is over')
+    ok(ej('getrawtransaction', id, 'true').confirmations === 1 && (await received()) - paid0 === 150_000_000n, '  mined once; the payee paid once')
+    ok(y2.tseq === y2.fresh, '  the wallet counts what a fresh scan does')
   }
 
-  // r. Refused when posted again: its coin was spent by another device while the explorer's node
-  if (CASES.includes('r')) {
-  //    had lost it, and the page has not scanned since.
-  console.log('\n-- r. refused when posted again: its coin was spent elsewhere meanwhile')
-  await scan(); await syncDev2()
-  const sr = await pay(120_000_000)
-  const idr = sr.txid().toString()
-  await until(() => JSON.parse(cli2('getrawmempool')).includes(idr), 'the other node has the send')
-  cli('disconnectnode', `127.0.0.1:${p2p2}`)
-  await restartExplorerNode()
-  const br = await beat([inputsOf(sr)[0]], 130_000_000)
-  cli('generatetoaddress', '1', SINK)
-  ok(json('getrawtransaction', br.txid().toString(), 'true').confirmations === 1, '  the other device\'s spend of its coin is in a block')
-  await twoMisses(idr)
-  const r1 = await state('after two misses a minute apart', idr)
-  ok(!r1.inRing, '  posted again and refused (its input is spent): out of the replay')
-  ok(/^Replaced: another transaction spent its coins/.test(r1.line), '  History says it was replaced, from the node\'s refusal')
-  await scan()
-  const r2 = await state('the scan after', idr)
-  ok(r2.tseq === r2.fresh, `  the wallet counts what a fresh scan does (${r2.tseq} = ${r2.fresh})`)
+  // ---------------------------------------------------------------------------------------------
+  for (const c of ['r', 'Q']) {
+    if (!CASES.includes(c)) continue
+    const inBlock = c === 'r'
+    console.log(`\n-- ${c}. E lost the send; another device's spend of its coin is ${inBlock ? 'in a block' : 'in E\'s mempool only'}`)
+    await resetE()
+    const pg = page(PH[c]); await pg.scan()
+    const dev = await device(PH[c])
+    const s = await pg.pay(120_000_000)
+    const id = s.txid().toString()
+    await until(() => oj('getrawmempool').includes(id), 'O has the send')
+    await disconnect(); await restartE()
+    const b = await beat(dev, [inputsOf(s)[0]], 130_000_000)
+    const bid = b.txid().toString()
+    if (inBlock) ecli('generatetoaddress', '1', SINK)
+    const posts0 = P.posts.length
+    await pg.twoMisses(id)
+    const q1 = await pg.state('after two misses a minute apart', id)
+    ok(P.posts.length === posts0, '  not posted again: the explorer names another transaction spending its coin')
+    if (inBlock) {
+      ok(!q1.inRing && q1.v && q1.v.kind === 'beaten' && q1.v.by === bid, '  a block holds the spender: out of the replay, the spender named')
+      ok(q1.line.startsWith('Replaced by ' + bid.slice(0, 8)), '  History: "Replaced by <the spender>"')
+    } else {
+      ok(q1.inRing && !q1.v, '  the spender is not in a block: nothing forgotten, no verdict')
+      ok(q1.line.startsWith('Being replaced by ' + bid.slice(0, 8)), '  History: "Being replaced by <the spender>"')
+      ecli('generatetoaddress', '1', SINK)
+      now += 61_000; await pg.P.checkInMempool(id)
+      const q2 = await pg.state('after a block holds the spender', id)
+      ok(!q2.inRing && q2.v && q2.v.by === bid, '  now out of the replay, the spender named')
+    }
+    await pg.scan(); const q3 = await pg.state('the scan after', id)
+    ok(q3.tseq === q3.fresh, '  the wallet counts what a fresh scan does')
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  if (CASES.includes('M')) {
+    console.log('\n-- M. E loses a send and its parent; the parent is not in the replay (sent before a reload)')
+    await resetE()
+    const pg0 = page(PH.M); await pg0.scan()
+    const paid0 = await received()
+    const p = await pg0.pay(100_000_000)
+    const pid = p.txid().toString()
+    const pg = page(PH.M); await pg.scan()   // the reload: a new page, its replay empty
+    const c = await pg.pay(200_000_000)
+    const cid = c.txid().toString()
+    note(`the send spends ${inputsOf(c).map((k) => k.slice(0, 8) + '…' + k.split(':')[1]).join(', ')} (its parent is ${pid.slice(0, 8)}…)`)
+    await until(() => oj('getrawmempool').includes(pid) && oj('getrawmempool').includes(cid), 'O has both')
+    await disconnect(); await restartE()
+    ok(!ej('getrawmempool').includes(cid) && oj('getrawmempool').includes(cid) && oj('getrawmempool').includes(pid), '  E restarted empty; O holds the parent and the send')
+    await pg.scan(); const m0 = await pg.state('after one scan (the page counts the replay\'s view)', cid)
+    await pg.twoMisses(cid)
+    note('the post: ' + (P.posts.at(-1) || {}).answer)
+    const m1 = await pg.state('after two misses a minute apart', cid)
+    ok(m1.inRing && !m1.v, '  "missing or spent" (its parent is missing at E) ends nothing')
+    await pg.scan(); const m2 = await pg.state('the sync after', cid)
+    await connect()
+    ocli('generatetoaddress', '1', SINK); await synced()
+    const cp = ej('getrawtransaction', pid, 'true').confirmations || 0, cc = ej('getrawtransaction', cid, 'true').confirmations || 0
+    const paid = (await received()) - paid0
+    note(`O's block: the parent ${cp} confirmation, the send ${cc}; the payee received ${paid}`)
+    ok(![m0, m1, m2].some((x) => x.v || over.test(x.line)), '  History never says it is over')
+    ok(paid === 300_000_000n, '  the payee is paid once for each')
+    await pg.scan(); const m3 = await pg.state('after the block', cid)
+    ok(m3.tseq === m3.fresh, '  the wallet counts what a fresh scan does')
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  if (CASES.includes('S')) {
+    console.log('\n-- S. the explorer\'s index lags behind a block: 404 for twelve sends, one in a block with every output spent')
+    await resetE()
+    const pg = page(PH.S); await pg.scan()
+    const T = await pg.pay(100_000_000, { to: pg.addr(20) })
+    const tid = T.txid().toString()
+    const tOuts = ej('decoderawtransaction', T.toString()).vout.map((o, n) => ({ n, spk: o.scriptPubKey && o.scriptPubKey.hex })).filter((o) => o.spk).map((o) => `${tid}:${o.n}`)
+    const T2 = await pg.pay(150_000_000, { coins: tOuts })
+    const t2id = T2.txid().toString()
+    await mine(1)
+    const ids = [tid, t2id]
+    for (let i = 0; i < 10; i++) { const x = await pg.pay(10_000_000); ids.push(x.txid().toString()) }
+    for (const id of ids) P.lag.add(id)
+    const before = P.posts.length
+    for (let minute = 0; minute <= 10; minute++) { for (const id of ids) await pg.P.checkInMempool(id); now += 60_500 }
+    const storm = P.posts.slice(before)
+    note(`over 11 minutes: ${storm.length} posts for ${ids.length} sends`)
+    const said = ids.filter((id) => pg.P.sendVerdict(id))
+    note(`said over: ${said.length} of ${ids.length}; History for the one in a block: "${(await pg.P.whyWaiting({ txid: tid, fee: null }))[0]}"`)
+    ok(said.length === 0, '  none is said over')
+    ok(storm.length <= ids.length * 6, `  each send posted a few times over eleven minutes, not every minute (${storm.length} posts)`)
+    P.lag.clear()
+    await pg.scan(); const s1 = await pg.state('after the index is back and a scan', ids[5])
+    ok(s1.tseq === s1.fresh, '  the wallet counts what a fresh scan does')
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  const policyCase = async (c, what, setup) => {
+    console.log(`\n-- ${c}. ${what}`)
+    await resetE()
+    const pg = page(PH[c]); await pg.scan()
+    const paid0 = await received()
+    const s = await pg.pay(150_000_000)
+    const id = s.txid().toString()
+    await until(() => oj('getrawmempool').includes(id), 'O has the send')
+    await disconnect()
+    await setup(s)
+    ok(!ej('getrawmempool').includes(id) && oj('getrawmempool').includes(id), '  E does not hold the send; O does')
+    await pg.scan(); const f0 = await pg.state('after one scan', id)
+    await pg.twoMisses(id)
+    note('the post: ' + (P.posts.at(-1) || {}).answer)
+    const f1 = await pg.state('after two misses a minute apart', id)
+    ok(f1.inRing && !f1.v, '  one node\'s policy ends nothing: still in the replay, no verdict')
+    ok(!/send (it|the payment) again/i.test(f1.line) || /Do not send/i.test(f1.line), '  History never says to send it again')
+    await pg.scan(); const f2 = await pg.state('the sync after', id)
+    ok(f2.tseq === f1.tseq, '  its coins stay spent: nothing is freed')
+    P.answer.clear()
+    await connect()
+    ocli('generatetoaddress', '1', SINK); await synced()
+    ecli('generatetoaddress', '1', SINK); await synced()
+    const paid = (await received()) - paid0
+    ok(ej('getrawtransaction', id, 'true').confirmations >= 1 && paid === 150_000_000n, '  O mined it; the payee paid once')
+    ok(![f0, f1, f2].some((x) => x.v || over.test(x.line)), '  History never says it is over')
+    await pg.scan(); const f3 = await pg.state('after the blocks', id)
+    ok(f3.tseq === f3.fresh, '  the wallet counts what a fresh scan does')
+  }
+  if (CASES.includes('F')) await policyCase('F', 'E restarts with a raised fee floor while O holds the send', async () => { await restartE(['-minrelaytxfee=0.0002']) })
+  if (CASES.includes('P')) {
+    for (const words of ['mempool min fee not met, 1062 < 10620', 'too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]']) {
+      await policyCase('P', `E answers "${words.split(',')[0]}" (one node's policy) while O holds the send`, async (s) => { await restartE(); P.answer.set(s.toString(), [400, `sendrawtransaction RPC error: {"code":-26,"message":"${words}"}`]) })
+    }
   }
 } catch (e) { failures++; console.log('FAIL (aborted): ' + (e?.stack ?? e)) }
 finally { await cleanup() }

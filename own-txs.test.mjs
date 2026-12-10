@@ -3,6 +3,7 @@
 // does: every output of the transaction it is given goes back into the unspent set.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { reapplyUnseen, OWN_TX_MAX_AGE_MS } from './own-txs.js'
 import * as OWN from './own-txs.js'
 
@@ -107,14 +108,11 @@ const wallet = (held, utxos = []) => {
 const ins = (m) => (hex) => m[hex] || null
 
 test('the coins a transaction spends are read from its own bytes, an issuance and Sequentia\'s denomination byte included', () => {
-  const le = (n) => [0, 1, 2, 3].map((i) => ((n >>> (8 * i)) & 255).toString(16).padStart(2, '0')).join('')
-  const h1 = '11'.repeat(31) + '01', h2 = '22'.repeat(32)
-  const rev = (h) => h.match(/../g).reverse().join('')
-  // version, witness flag, two inputs: the first an issuance (explicit amount, no tokens, a denomination byte).
-  const hex = '02000000' + '01' + '02' +
-    h1 + le(0x80000003) + '00' + 'fdffffff' + '00'.repeat(32) + 'ab'.repeat(32) + '01' + '0000000000000064' + '00' + '08' +
-    h2 + le(7) + '00' + 'ffffffff' + '01' // (outputs follow; they are not read)
-  assert.deepEqual(OWN.txInputs(hex), [rev(h1) + ':3', rev(h2) + ':7'])
+  // A transaction a regtest node built and signed (tooling/dropped-send-regtest.mjs, case I): an
+  // issuance on its first input and two more inputs after it; the node decodes its inputs as below.
+  const hex = readFileSync(new URL('./test-fixtures/regtest-issuance-then-two-inputs.hex', import.meta.url), 'utf8').trim()
+  const prev = '45ac628caec697b06575cf9b0ca5f6a7619b2525575f0ce4048135dfde7516a6'
+  assert.deepEqual(OWN.txInputs(hex), [prev + ':0', prev + ':1', prev + ':2'])
   assert.equal(OWN.txInputs('zz'), null)
   assert.equal(OWN.txInputs('02000000'), null)
 })
@@ -128,24 +126,41 @@ test('a send noted before the wallet holds it, beaten before any scan returned i
   assert.deepEqual(applied, [])
   assert.deepEqual(w.applied, [], 'not applied')
   assert.deepEqual(ring, [])
-  assert.deepEqual(dropped, [{ txid: 'send', why: 'beaten', by: 'beater' }])
+  assert.deepEqual(dropped, [{ txid: 'send', why: 'beaten', by: 'beater', final: true }])
 })
 
-test('the page\'s own replacement is kept and applied; the send it replaces leaves; once the first is in a block, the replacement is beaten', () => {
-  const insOf = ins({ first: ['c:0'], again: ['c:0', 'c:2'] })
-  const ring = [{ hex: 'first', at: 10 }, { hex: 'again', at: 11 }]
-  let dropped = []
-  let w = wallet([wtx('first', ['c:0'], undefined)]) // the scan still shows the first, unconfirmed
-  reapplyUnseen(w, ring, kitTx, 20, undefined, { insOf, dropped })
-  assert.deepEqual(ring.map((e) => e.hex), ['again'])
-  assert.deepEqual(w.applied, ['again'], 'the replacement is applied over the first it replaces')
-  assert.deepEqual(dropped, [{ txid: 'first', why: 'replaced', by: 'again' }])
-  // The first was mined after all: the replacement can never be.
-  dropped = []
-  w = wallet([wtx('first', ['c:0'], 7)])
-  reapplyUnseen(w, ring, kitTx, 30, undefined, { insOf, dropped })
-  assert.deepEqual(ring, [])
-  assert.deepEqual(w.applied, [])
+test('every order of arrival of a send A, a send B that spends its change, and a new version R of A', () => {
+  const insOf = ins({ A: ['c:0'], B: ['A:1'], R: ['c:0', 'c:2'] })
+  const run = (held, ringOrder = ['A', 'B', 'R']) => {
+    const ring = ringOrder.map((h, i) => ({ hex: h, at: 10 + i }))
+    const dropped = []
+    const w = wallet(held)
+    reapplyUnseen(w, ring, kitTx, 50, undefined, { insOf, dropped })
+    return { left: ring.map((e) => e.hex), dropped: Object.fromEntries(dropped.map((d) => [d.txid, `${d.why}${d.final ? '!' : ''} by ${d.by}`])), applied: w.applied }
+  }
+  // Nothing in a block, all held (the page applied each): R counts, A waits out of the replay; B is held, so it stays.
+  let r = run([wtx('A', ['c:0']), wtx('B', ['A:1']), wtx('R', ['c:0', 'c:2'])])
+  assert.deepEqual(r.left, ['B', 'R']); assert.deepEqual(r.dropped, { A: 'replaced by R' })
+  // Nothing in a block, the wallet holds none of them (a scan took them away): R is applied; B, its
+  // parent out of the replay, leaves too, and neither is final.
+  r = run([])
+  assert.deepEqual(r.left, ['R']); assert.deepEqual(r.dropped, { A: 'replaced by R', B: 'parent by A' }); assert.deepEqual(r.applied, ['R'])
+  // A is in a block: R leaves by fact (2), named; B stays and waits.
+  r = run([wtx('A', ['c:0'], 7), wtx('B', ['A:1']), wtx('R', ['c:0', 'c:2'])])
+  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' })
+  r = run([wtx('A', ['c:0'], 7)])
+  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' }); assert.deepEqual(r.applied, ['B'])
+  // R is in a block: A leaves by fact (2), named; B leaves with A's change gone, in its own words.
+  r = run([wtx('R', ['c:0', 'c:2'], 7)])
+  assert.deepEqual(r.left, ['R']); assert.deepEqual(r.dropped, { A: 'beaten! by R', B: 'parent! by A' })
+  // The same in the other order of noting (R before B).
+  r = run([wtx('R', ['c:0', 'c:2'], 7)], ['A', 'R', 'B'])
+  assert.deepEqual(r.left, ['R']); assert.deepEqual(r.dropped, { A: 'beaten! by R', B: 'parent! by A' })
+  r = run([wtx('A', ['c:0'], 7)], ['A', 'R', 'B'])
+  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' })
+  // B in a block too (with A): nothing of it leaves.
+  r = run([wtx('A', ['c:0'], 7), wtx('B', ['A:1'], 7)])
+  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' })
 })
 
 test('a speed-up child of a beaten send leaves the replay with it, even when its row is never drawn', () => {
@@ -175,18 +190,31 @@ test('coins counted unspent that a transaction the wallet holds spends are found
   assert.deepEqual(OWN.doubleCounted(wallet([wtx('pay', ['d:0'], 6)], ['pay:0'])), [])
 })
 
-test('the node\'s answer to a send posted again', () => {
-  const k = (s, t) => OWN.repostAnswer(s, t).kind
-  assert.equal(k(200, 'a'.repeat(64)), 'live')
-  assert.equal(k(400, 'bad-txns-inputs-missingorspent'), 'beaten')
-  assert.equal(k(400, 'txn-mempool-conflict'), 'beaten')
-  assert.equal(k(400, 'insufficient fee, rejecting replacement 1a2b; new feerate 0.0001 <= old feerate 0.0002'), 'beaten')
-  assert.deepEqual(OWN.repostAnswer(400, 'min relay fee not met, 100 < 120'), { kind: 'refused', words: 'min relay fee not met, 100 < 120' })
-  assert.deepEqual(OWN.repostAnswer(400, 'sendrawtransaction RPC error: {"code":-26,"message":"mempool min fee not met, 1 < 2"}'), { kind: 'refused', words: 'mempool min fee not met, 1 < 2' })
-  assert.equal(k(400, 'sendrawtransaction RPC error: {"code":-27,"message":"Transaction already in block chain"}'), 'live')
-  assert.equal(k(400, 'txn-already-in-mempool'), 'live')
-  assert.equal(k(400, 'broadcast accepted but txid unavailable'), 'live')
-  for (const [s, t] of [[502, 'bad gateway'], [500, ''], [400, 'Command failed: sequentia-cli (killed)'], [400, 'invalid transaction hex'], [404, 'not found']]) assert.equal(k(s, t), 'none', `${s} ${t}`)
+test('no answer to a send posted again ends it: every answer a node of this family gives is taken or waiting, never a verdict', () => {
+  const k = (st, t) => OWN.repostAnswer(st, t)
+  for (const [st, t] of [[200, 'a'.repeat(64)], [400, 'txn-already-in-mempool'], [400, 'txn-already-known'], [400, 'Transaction already in block chain'],
+    [400, 'sendrawtransaction RPC error: {"code":-27,"message":"Transaction already in block chain"}'], [400, 'broadcast accepted but txid unavailable']]) assert.deepEqual(k(st, t), { kind: 'live' }, t)
+  const node = ['bad-txns-inputs-missingorspent', 'missing-inputs', 'txn-mempool-conflict', 'insufficient fee, rejecting replacement 1a; new feerate 1 <= old 2',
+    'min relay fee not met, 200 < 1000', 'mempool min fee not met, 200 < 1000', 'too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]', 'tx-size',
+    'non-BIP68-final', 'non-final', 'bad-txns-fee-not-in-fee-asset', 'Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)',
+    'TX decode failed. Make sure the tx has at least one input.', 'dust', 'bip125-replacement-disallowed', 'too many potential replacements']
+  for (const w of node) {
+    assert.deepEqual(k(400, w), { kind: 'waiting', words: w }, w)
+    assert.deepEqual(k(400, `sendrawtransaction RPC error: {"code":-26,"message":"${w}"}`), { kind: 'waiting', words: w }, 'json ' + w)
+  }
+  for (const [st, t] of [[502, 'Bad Gateway'], [503, ''], [500, 'bad-txns-x'], [400, 'Connection error: failed to connect'], [400, 'Invalid hex string'], [404, 'Not Found'], [0, ''], [400, 'Command failed: sequentia-cli (killed)']])
+    assert.deepEqual(k(st, t), { kind: 'waiting', words: null }, `${st} ${t}`)
+  assert.deepEqual(Object.keys(OWN).filter((x) => /refused|verdict/i.test(x)), [], 'no verdict is exported')
+})
+
+test('the explorer names another transaction spending a coin: being replaced until that one is in a block', async () => {
+  const answers = { '/tx/c/outspend/0': { spent: false }, '/tx/d/outspend/1': { spent: true, txid: 'me', status: { confirmed: false } },
+    '/tx/e/outspend/2': { spent: true, txid: 'other', status: { confirmed: false } }, '/tx/f/outspend/3': { spent: true, txid: 'other2', status: { confirmed: true, block_height: 9 } } }
+  const read = async (p) => answers[p] ?? null
+  assert.equal(await OWN.spentElsewhere(read, 'me', ['c:0', 'd:1']), null, 'unspent, or spent by this send itself: nothing')
+  assert.deepEqual(await OWN.spentElsewhere(read, 'me', ['c:0', 'e:2']), { by: 'other', final: false })
+  assert.deepEqual(await OWN.spentElsewhere(read, 'me', ['f:3']), { by: 'other2', final: true })
+  await assert.rejects(OWN.spentElsewhere(async () => { throw new Error('HTTP 502') }, 'me', ['c:0']), /502/, 'a failed read decides nothing: it throws')
 })
 
 test('dropBeaten(wollet, ring, toTx): removes in place what can never be mined, answers [{ txid, by }], never throws', () => {

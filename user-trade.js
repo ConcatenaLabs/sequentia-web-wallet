@@ -280,6 +280,8 @@ export const USER_WORDS = Object.freeze({
   sent: 'Sent',
   // A trade whose taking back waits for an answer that has not come: the wallet asks again by itself.
   sentAwaiting: 'Sent, waiting for an answer: nothing more is needed from you',
+  // A trade on the chain the explorer does not show (onchain-fill, restricted): what it waits for.
+  sentUnseen: 'Sent. The explorer does not show it yet: it is done once a block holds it, and returned only if another transaction spends its coins',
   settled: 'Settled',
   // Buying with BTC, until what is bought is held for the wallet (its round, then that round's block
   // certified): the wallet pays its BTC only then, and only an open page pays it. Closed before
@@ -459,6 +461,7 @@ export function tradeStateWord (r, now = Date.now()) {
     const through = (r.settleState || []).length > 0 && r.settleState.every((x) => x === 'released')
     return m >= SLOW_SETTLE_MIN && !through ? W.receivedSlow : W.received
   }
+  if ((r.source === 'onchain-fill' || r.source === 'restricted') && r.chainState === 'unknown') return W.sentUnseen
   const word = r.source === 'btc-gateway' && r.dir === 'sell' ? W.btcOnItsWay
     : r.source === 'btc-gateway' && r.dir === 'buy' ? (r.preimage && r.posted ? W.btcCollecting : W.btcPaying)
       : r.awaiting ? W.sentAwaiting : W.sent
@@ -2313,11 +2316,12 @@ export function createEngine (deps) {
         else return rec
       } else if (rec.source === 'onchain-fill') {
         // A FILL whose broadcast did not answer: it is the wallet's once the node knows it (posted
-        // again when the explorer does not: onchain.status), and nothing moved once the node refuses
-        // it. A FILL never built moved nothing. Absence alone, a 5xx or no answer decide nothing.
+        // again when the explorer does not: onchain.status), and nothing moved once a block holds
+        // another transaction spending its coins. A FILL never built moved nothing. Absence, any answer
+        // to a post, a 5xx or no answer decide nothing.
         const st = rec.txid ? await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex)).catch(() => 'unreadable') : 'unknown'
         if (st === 'final' || st === 'pending') { rec.state = 'sent'; rec.sentAt = now() }
-        else if (st === 'gone') { rec.state = 'failed'; rec.error = 'the node refused the fill' }
+        else if (st === 'gone') { rec.state = 'failed'; rec.error = 'a block holds another transaction spending its coins' }
         else if (!rec.txid) notFound('not broadcast')
         else return rec
       } else if (rec.source === 'btc-gateway' && rec.hash) {
@@ -2337,15 +2341,16 @@ export function createEngine (deps) {
     return rec
   }
 
-  // A covenant order taken on the chain: Settled once its FILL is final. A FILL the node refuses
-  // when it is posted again (another taker spent the order first) moved nothing: Returned. Absence
-  // at the explorer, a 5xx or no answer end nothing: the trade waits (onchain.status).
+  // A covenant order taken on the chain: Settled once its FILL is final. A FILL whose coins another
+  // transaction in a block spends (another taker took the order first) moved nothing: Returned.
+  // Absence at the explorer, any answer to a post, a 5xx or no answer end nothing: the trade waits
+  // (onchain.status) until a block holds it or another transaction spends its coins.
   async function advanceOnchain (rec) {
     const st = await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex)).catch(() => 'unreadable')
     rec.chainState = st
     delete rec.missingSince
     if (st === 'final') { rec.state = 'settled'; rec.settledAt = now() }
-    else if (st === 'gone') { rec.state = 'returned'; rec.error = 'the node refused the fill: the order was taken first' }
+    else if (st === 'gone') { rec.state = 'returned'; rec.error = 'a block holds another transaction spending its coins: the order was taken first' }
     return put(rec)
   }
 

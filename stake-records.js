@@ -57,6 +57,7 @@
 //   now()               optional clock
 
 import { explorerScriptHash } from './explorer-script-hash.js';
+import { txInputs, spentElsewhere } from './own-txs.js';
 
 export const PENDING_JOIN_KEY = 'swk.sequentia.pendingDelegation';
 
@@ -369,13 +370,17 @@ export async function resumeJoin(ctx){
     await ctx.broadcast(p.createHex);
     return 'rebroadcast';
   } catch (e) {
-    // What the node said decides. "Already in the mempool" or "in the chain": it is there, not gone
-    // (the explorer has not shown it yet). Its coins spent or missing: the payment's inputs went
-    // elsewhere, so neither transaction can ever be mined, and nothing was lost. Anything else (no
-    // answer, a 5xx, the explorer failing for itself) decides nothing: it is tried again next time.
+    // "Already in the mempool" or "in the chain": it is there (the explorer has not shown it yet). No
+    // other answer ends it, nor deletes its stored bytes: a node's refusal is no proof (a coin spent,
+    // a parent that node lacks and a transaction already in a block read alike). Only a block that
+    // holds another transaction spending one of the payment's coins does: then neither can ever be
+    // mined, and nothing was lost. Otherwise it is tried again next time.
     const m = String((e && e.message) || e);
     if (/already in (?:the )?(?:block ?chain|mempool|utxo set)|txn-already-(?:in-mempool|known)/i.test(m)) return 'waiting';
-    if (/inputs-missingorspent|missing-?inputs|txn-mempool-conflict|bip125-replacement-disallowed|rejecting replacement/i.test(m)){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
+    if (!authed && p.authHex){
+      const sp = await spentElsewhere((path) => json(ctx, path), p.authTxid, txInputs(p.authHex));
+      if (sp && sp.final){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
+    }
     throw e;
   }
 }

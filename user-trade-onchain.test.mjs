@@ -98,6 +98,11 @@ test('the router plans an on-chain fill as one native step, and the book lists e
   assert.equal(es.length, 1); assert.equal(es[0].source, 'onchain-fill'); assert.equal(es[0].maxReceive, 1000000n)
 })
 
+// A FILL's bytes with one input (the order's coin), for the fact read at the explorer.
+const fillOn = (coin) => '02000000' + '00' + '01' + coin.match(/../g).reverse().join('') + '00000000' + '00' + 'fdffffff' + '00'
+const SPENT_COIN = '5a'.repeat(32), REPLACING_COIN = '6b'.repeat(32)
+const FILL_SPENT = fillOn(SPENT_COIN), FILL_REPLACING = fillOn(REPLACING_COIN)
+
 test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'s rate, and where a FILL stands', async () => {
   const { makeUserOnchain, EST_FILL_VSIZE } = await import('./user-onchain.js')
   const answers = { a: { confirmed: true }, b: { confirmed: false } }
@@ -107,6 +112,8 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
     // As the explorer answers: /tx/<id>/status gives {"confirmed":false} for any id; /tx/<id> is 404 for one it does not know.
     esploraFetch: async (path, o) => {
       if (o && o.method === 'POST') { posted.push(o.body); const [status, text] = post[o.body]; if (status === 'throw') throw new TypeError('Failed to fetch'); return { ok: status < 300, status, text: async () => text } }
+      // The order's coin: spent in a block by another taker, or by one still in the mempool.
+      if (/\/outspend\//.test(path)) { const v = path.includes(SPENT_COIN) ? { spent: true, txid: 'f'.repeat(64), status: { confirmed: true } } : path.includes(REPLACING_COIN) ? { spent: true, txid: 'f'.repeat(64), status: { confirmed: false } } : { spent: false }; return { ok: true, status: 200, json: async () => v } }
       const [, , id, sub] = path.split('/')
       if (id === 'down') return { ok: false, status: 502, json: async () => null }
       if (sub === 'status') return { ok: true, status: 200, json: async () => answers[id] || { confirmed: false } }
@@ -114,7 +121,7 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
     },
   })
   const posted = []
-  const post = { live: [200, 'c'], taken: [400, 'bad-txns-inputs-missingorspent'], fee: [400, 'min relay fee not met, 1 < 2'], gw: [502, ''], lost: ['throw'] }
+  const post = { live: [200, 'c'], taken: [400, 'bad-txns-inputs-missingorspent'], fee: [400, 'min relay fee not met, 1 < 2'], gw: [502, ''], lost: ['throw'], [FILL_SPENT]: [400, 'bad-txns-inputs-missingorspent'], [FILL_REPLACING]: [400, 'txn-mempool-conflict'] }
   // 2,000 sat/kvB × 1,500 vB = 3,000 reference atoms, at half a reference unit per atom of X: 6,000.
   assert.equal(EST_FILL_VSIZE, 1500n)
   assert.deepEqual(oc.fee(X), { asset: X, atoms: 6000n })
@@ -123,12 +130,16 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
   assert.equal(await oc.status('down', 'live'), 'unreadable', 'a 5xx on the read decides nothing')
   assert.equal(posted.length, 0)
   // Unknown to the explorer, with its bytes: posted again, and the node's answer decides.
+  // Unknown to the explorer, with its bytes: posted again, which only revives it. No answer to the post
+  // ends it; only a block holding another transaction that spends one of its coins.
   assert.equal(await oc.status('c', 'live'), 'pending')
-  assert.equal(await oc.status('c', 'taken'), 'gone')
-  assert.equal(await oc.status('c', 'fee'), 'gone')
-  assert.equal(await oc.status('c', 'gw'), 'unreadable')
+  assert.equal(await oc.status('c', 'taken'), 'unknown', 'missing or spent is no fact')
+  assert.equal(await oc.status('c', 'fee'), 'unknown', 'one node\'s fee floor is no fact')
+  assert.equal(await oc.status('c', 'gw'), 'unknown')
   assert.equal(await oc.status('c', 'lost'), 'unreadable')
-  assert.deepEqual(posted, ['live', 'taken', 'fee', 'gw', 'lost'])
+  assert.equal(await oc.status('c', FILL_REPLACING), 'unknown', 'its coin spent by a transaction still in the mempool: not yet')
+  assert.equal(await oc.status('c', FILL_SPENT), 'gone', 'its coin spent by another transaction in a block')
+  assert.deepEqual(posted, ['live', 'taken', 'fee', 'gw', 'lost', FILL_REPLACING, FILL_SPENT])
   assert.equal(oc.balance(X), 7n)
 })
 

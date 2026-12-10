@@ -44,6 +44,31 @@ export function txInputs (hex) {
   } catch { return null }
 }
 
+// The same for a Bitcoin transaction (testnet4): no Elements flag byte, a segwit marker only when
+// it has witnesses, no issuance. Null when the bytes cannot be read.
+export function btcTxInputs (hex) {
+  try {
+    const b = String(hex)
+    let p = 8
+    const byte = () => { const v = parseInt(b.substr(p, 2), 16); if (Number.isNaN(v)) throw new Error('short'); p += 2; return v }
+    const skip = (n) => { if (p + 2 * n > b.length) throw new Error('short'); p += 2 * n }
+    const varint = () => { const f = byte(); if (f < 0xfd) return f; let n = 0; const len = f === 0xfd ? 2 : f === 0xfe ? 4 : 8; for (let i = 0; i < len; i++) n += byte() * 2 ** (8 * i); return n }
+    if (b.substr(8, 4) === '0001') p += 4 // the segwit marker and flag
+    const n = varint()
+    if (n < 1 || n > 10000) return null
+    const out = []
+    for (let i = 0; i < n; i++) {
+      const id = b.substr(p, 64); skip(32)
+      if (!/^[0-9a-f]{64}$/i.test(id)) return null
+      let vout = 0; for (let k = 0; k < 4; k++) vout += byte() * 2 ** (8 * k)
+      skip(varint()); skip(4)
+      if (vout === 0xffffffff) continue
+      out.push(id.match(/../g).reverse().join('').toLowerCase() + ':' + vout)
+    }
+    return out
+  } catch { return null }
+}
+
 // The wallet's own coins a transaction the wallet holds spends, as "txid:vout" (its inputs that are
 // this wallet's; the kit lists no other). Empty when it cannot say.
 export function walletInputs (t) {
@@ -56,19 +81,19 @@ export function heldInputs (wollet, txid) {
   try { const t = wollet.transactions().find((x) => x.txid().toString() === txid); return t ? walletInputs(t) : null } catch { return null }
 }
 
-// Which sends of the ring can never be mined, read against what the wallet holds, before anything
-// is applied again. -> { ids, held, gone: Map(txid -> { why, by }) }:
-// - 'replaced': of two sends of the ring that spend a coin in common, the later one (a speed-up that
-//   replaces, a send again) is kept; the earlier leaves (`by`: the later).
-// - 'beaten': a send the wallet does not hold, a coin of which a transaction the wallet holds spends,
-//   unless that spender is an earlier send of the ring it replaces and is not in a block (`by`: the
-//   spender). Applying it again would count that coin twice.
-// - 'parent': a send that spends an output of one that left (a speed-up child), and so on (`by`:
-//   that one).
+// Which sends of the ring leave it, read against what the wallet holds, before anything is applied
+// again. -> { ids, held, gone: Map(txid -> { why, by, final }) }. An entry already in a block stays.
+// - 'beaten' (final): a coin of it is spent by another transaction the wallet holds that is in a
+//   block, or that is not a send of the ring (another device's): fact (2). `by` names that spender.
+// - 'replaced' (not final): of two sends of the ring that spend a coin in common, the later one (a
+//   speed-up that replaces, a new version of the payment) is applied; the earlier leaves the replay
+//   so that both are not counted, and waits for a block to say which one counts.
+// - 'parent': a send the wallet does not hold that spends an output of one that left (a speed-up
+//   child), and so on; final when that one's leaving is. `by` names it.
 // The coins a send spends are its `ins`, read from its bytes (insOf) and kept on the entry.
 function judge (wollet, ring, toTx, insOf) {
   let held = null
-  const spentBy = new Map()
+  const spentBy = new Map() // coin -> the transactions the wallet holds that spend it
   const confirmed = new Set()
   try {
     const txs = wollet.transactions()
@@ -76,38 +101,39 @@ function judge (wollet, ring, toTx, insOf) {
     for (const t of txs) {
       const id = t.txid().toString()
       try { if (t.height() != null) confirmed.add(id) } catch {}
-      for (const k of walletInputs(t)) spentBy.set(k, id)
+      for (const k of walletInputs(t)) { if (!spentBy.has(k)) spentBy.set(k, new Set()); spentBy.get(k).add(id) }
     }
   } catch {}
   const ids = ring.map((e) => { try { return toTx(e.hex).txid().toString() } catch { return null } })
+  const ringIds = new Set(ids.filter(Boolean))
   // (Its bytes say which coins it spends; failing that, the wallet does, while it holds it.)
   ring.forEach((e, i) => { if (!e.ins || !e.ins.length) { const ins = insOf(e.hex) || (ids[i] && held && held.has(ids[i]) ? heldInputs(wollet, ids[i]) : null); if (ins && ins.length) e.ins = ins } })
   const gone = new Map()
   for (let i = 0; i < ring.length; i++) {
-    if (!ids[i]) continue
-    const mine = new Set(ring[i].ins || [])
-    const later = ring.findIndex((f, j) => j > i && ids[j] && ids[j] !== ids[i] && (f.ins || []).some((k) => mine.has(k)))
-    if (later >= 0) { gone.set(ids[i], { why: 'replaced', by: ids[later] }); continue }
-    if (held && held.has(ids[i])) continue
-    const earlier = new Set(ids.slice(0, i).filter(Boolean))
+    if (!ids[i] || confirmed.has(ids[i])) continue
+    let by = null
     for (const k of ring[i].ins || []) {
-      const by = spentBy.get(k)
-      if (by && by !== ids[i] && (confirmed.has(by) || !earlier.has(by))) { gone.set(ids[i], { why: 'beaten', by }); break }
+      for (const x of spentBy.get(k) || []) if (x !== ids[i] && (confirmed.has(x) || !ringIds.has(x))) { by = x; break }
+      if (by) break
     }
+    if (by) { gone.set(ids[i], { why: 'beaten', by, final: true }); continue }
+    const mine = new Set(ring[i].ins || [])
+    const later = ring.findIndex((f, j) => j > i && ids[j] && ids[j] !== ids[i] && !confirmed.has(ids[j]) && (f.ins || []).some((k) => mine.has(k)))
+    if (later >= 0) gone.set(ids[i], { why: 'replaced', by: ids[later], final: false })
   }
   for (let grew = true; grew;) {
     grew = false
     for (let i = 0; i < ring.length; i++) {
-      if (!ids[i] || gone.has(ids[i])) continue
+      if (!ids[i] || gone.has(ids[i]) || confirmed.has(ids[i]) || (held && held.has(ids[i]))) continue
       const k = (ring[i].ins || []).find((x) => gone.has(x.split(':')[0]))
-      if (k) { gone.set(ids[i], { why: 'parent', by: k.split(':')[0] }); grew = true }
+      if (k) { const p = k.split(':')[0]; gone.set(ids[i], { why: 'parent', by: p, final: gone.get(p).final }); grew = true }
     }
   }
   return { ids, held, gone }
 }
 
-// Removes in place the sends of the ring that can never be mined (judge above says which and why)
-// and answers them as [{ txid, by, why }]. An entry that cannot be read is left; it never throws.
+// Removes in place the sends of the ring that leave it (judge above says which and why) and answers
+// them as [{ txid, by, why, final }]. An entry that cannot be read is left; it never throws.
 export function dropBeaten (wollet, ring, toTx, { insOf = txInputs } = {}) {
   try {
     const { ids, gone } = judge(wollet, ring, toTx, insOf)
@@ -117,10 +143,10 @@ export function dropBeaten (wollet, ring, toTx, { insOf = txInputs } = {}) {
   } catch { return [] }
 }
 
-// ring: [{ hex, at, ins }]; pruned in place of entries older than maxAgeMs. Every send that can
-// never be mined leaves first (dropBeaten); only then is every send the wallet does not hold
-// applied again. toTx(hex) -> a kit Transaction. Answers the txids applied; `dropped` (when given)
-// collects { txid, by, why } for each send that left.
+// ring: [{ hex, at, ins }]; pruned in place of entries older than maxAgeMs. Every send that leaves
+// the replay goes first (dropBeaten); only then is every send the wallet does not hold applied
+// again. toTx(hex) -> a kit Transaction. Answers the txids applied; `dropped` (when given) collects
+// { txid, by, why, final } for each send that left.
 export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_TX_MAX_AGE_MS, { insOf = txInputs, dropped = [] } = {}) {
   const cutoff = now - maxAgeMs
   for (let i = ring.length - 1; i >= 0; i--) if (ring[i].at < cutoff) ring.splice(i, 1)
@@ -151,29 +177,40 @@ export function doubleCounted (wollet) {
   } catch { return [] }
 }
 
-// What the node's answer to a send posted again says. This network's explorer passes on the last
-// line of the node's error with HTTP 400, and answers a transaction the node already has ("already
-// in the mempool", "already in the chain") with 200 and its txid; an electrs explorer answers 400
-// "sendrawtransaction RPC error: {"code":…,"message":"…"}". Kinds:
-// - 'live': taken (posted again, or already there): the send is out, nothing is decided.
-// - 'beaten': the node refuses it because its coins are spent or missing, or because a
-//   transaction it holds spends them and this one cannot replace it.
-// - 'refused': the node refuses it for another reason of its own (`words` says which).
-// - 'none': no answer, a 5xx, or a 400 that is not the node's own refusal (the explorer's own
-//   failure, a timeout of its call to the node): nothing is decided.
-const NODE_REFUSAL = /^(?:bad-|txn-|bip125-|non-mandatory-|mandatory-|min relay fee|mempool min fee|insufficient fee|rejecting replacement|too many potential replacements|replacement-adds-unconfirmed|missing-inputs|missingorspent|dust|tx-size|scriptpubkey|multi-op-return|non-final|non-BIP68-final|too-long-mempool-chain|absurdly-high-fee|max-fee-exceeded|Fee exceeds maximum|TX decode failed|asset-|fee-)/i
-const BEATEN = /inputs-missingorspent|missing-inputs|missingorspent|txn-mempool-conflict|bip125-replacement-disallowed|rejecting replacement|insufficient fee, rejecting|too many potential replacements|replacement-adds-unconfirmed/i
+// What the answer to a send posted again says. It only ever revives: taken, or already there, the
+// send is out ('live'); anything else ('waiting') ends nothing and frees nothing. A node's refusal is
+// no proof that a send will not confirm: "bad-txns-inputs-missingorspent" is one string for a coin
+// spent, a parent that node does not know, and a send already in a block; a fee floor, a full
+// mempool or a chain limit is one node's policy, not the network's. Only a block, or another
+// transaction spending one of its coins, ends a send.
+// This network's explorer passes on the last line of the node's error with HTTP 400, and answers a
+// transaction the node already has with 200 and its txid; an electrs explorer answers 400
+// "sendrawtransaction RPC error: {"code":…,"message":"…"}". -> { kind: 'live' } or
+// { kind: 'waiting', words }: `words` the node's own words when the answer carries them, else null.
+const NODE_WORDS = /^(?:bad-|txn-|bip125-|non-mandatory-|mandatory-|min relay fee|mempool min fee|insufficient fee|rejecting replacement|too many potential replacements|replacement-adds-unconfirmed|missing-inputs|missingorspent|dust|tx-size|scriptpubkey|multi-op-return|non-final|non-BIP68-final|too-long-mempool-chain|absurdly-high-fee|max-fee-exceeded|Fee exceeds maximum|TX decode failed|asset-|fee-)/i
 const THERE = /already in (?:the )?(?:block ?chain|mempool|utxo set)|txn-already-(?:in-mempool|known)|^broadcast accepted/i
 export function repostAnswer (status, text) {
   const t = String(text || '').trim()
   if (status >= 200 && status < 300) return { kind: 'live' }
-  if (!(status >= 400 && status < 500)) return { kind: 'none' }
   const json = t.match(/RPC error:?\s*(\{[\s\S]*\})\s*$/)
   let words = t.split('\n').filter(Boolean).pop() || ''
   if (json) { try { words = String(JSON.parse(json[1]).message || '') } catch {} }
   words = words.replace(/^sendrawtransaction RPC error:?\s*(?:-?\d+:\s*)?/i, '').trim()
-  if (THERE.test(words)) return { kind: 'live' }
-  if (!NODE_REFUSAL.test(words)) return { kind: 'none' }
-  if (BEATEN.test(words)) return { kind: 'beaten', words }
-  return { kind: 'refused', words }
+  if (status >= 400 && status < 500 && THERE.test(words)) return { kind: 'live' }
+  return { kind: 'waiting', words: status >= 400 && status < 500 && NODE_WORDS.test(words) ? words.slice(0, 200) : null }
+}
+
+// Fact (2) as the explorer gives it: another transaction that spends one of the coins `ins`
+// ("txid:vout") of the transaction `txid`. read(path) -> the explorer's parsed JSON for `path` (null
+// when there is none; a request that fails throws). The explorer answers /tx/<id>/outspend/<n> with
+// {"spent":false} for an output of any id at all, so only `spent: true` naming another txid counts.
+// -> { by, final } (final once that spender is in a block; before, it is only being replaced), or
+// null when no coin of it is spent by another transaction.
+export async function spentElsewhere (read, txid, ins) {
+  for (const k of ins || []) {
+    const [id, n] = String(k).split(':')
+    const sp = await read(`/tx/${id}/outspend/${n}`)
+    if (sp && sp.spent === true && sp.txid && String(sp.txid) !== String(txid)) return { by: String(sp.txid), final: !!(sp.status && sp.status.confirmed === true) }
+  }
+  return null
 }

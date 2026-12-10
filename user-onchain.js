@@ -10,7 +10,7 @@
 //        feerate -> the reference fee rate in sat/kvB, rateScale -> the rates' scale }
 import { makeCovenantHooks } from './covenant-fill-host.js'
 import { settleFill } from './covenant-order.js'
-import { repostAnswer } from './own-txs.js'
+import { repostAnswer, txInputs, spentElsewhere } from './own-txs.js'
 
 // What one FILL weighs, for its fee: the same estimate the developer composer's take uses.
 export const EST_FILL_VSIZE = 1500n
@@ -81,17 +81,21 @@ export function makeUserOnchain (ctx) {
   // Where a FILL stands: 'final' once it is in a block (a block of this chain is final as soon as it
   // is certified; only a Bitcoin reorganisation undoes it), 'pending' in the mempool. When the
   // explorer does not know it (404 on /tx/<id>; its /status answers for any id) and its bytes are
-  // given, it is posted again: taken, it is 'pending'; refused by the node for a reason of its own
-  // (another taker spent the order first), it is 'gone', a fact. Without its bytes it is 'unknown'.
-  // A 5xx, no answer, or a post that decides nothing is 'unreadable': nothing is concluded.
+  // given, it is posted again, which only revives it: taken, it is 'pending'. It is 'gone' only on a
+  // fact: a block holds another transaction spending one of its coins (another taker took the order
+  // first). Otherwise it is 'unknown', and a 5xx or no answer is 'unreadable': nothing is concluded.
   async function status (txid, hex) {
     let res
     try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unreadable' }
     if (res && res.status === 404) {
       if (!hex) return 'unknown'
-      let a
-      try { const p = await ctx.esploraFetch('/tx', { method: 'POST', body: hex }); a = repostAnswer(p.status, await p.text().catch(() => '')) } catch { return 'unreadable' }
-      return a.kind === 'live' ? 'pending' : a.kind === 'none' ? 'unreadable' : 'gone'
+      try {
+        const p = await ctx.esploraFetch('/tx', { method: 'POST', body: hex })
+        if (repostAnswer(p.status, await p.text().catch(() => '')).kind === 'live') return 'pending'
+        const read = async (path) => { const r = await ctx.esploraFetch(path); if (r.status === 404) return null; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() }
+        const sp = await spentElsewhere(read, txid, txInputs(hex))
+        return sp && sp.final ? 'gone' : 'unknown'
+      } catch { return 'unreadable' }
     }
     if (!res || !res.ok) return 'unreadable'
     const t = await res.json().catch(() => null)
