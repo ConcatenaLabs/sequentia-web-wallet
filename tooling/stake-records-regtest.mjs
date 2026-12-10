@@ -238,7 +238,8 @@ function shim(node) {
       return [200, { id: h.hash, height: h.height, previousblockhash: h.previousblockhash, timestamp: h.time, mediantime: h.mediantime }]
     }
     if ((m = p.match(/^\/tx\/([0-9a-f]{64})$/))) return c.txs.has(m[1]) ? [200, esploraTx(c, m[1])] : [404, 'Transaction not found']
-    if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/status$/))) return c.txs.has(m[1]) ? [200, c.txs.get(m[1]).status] : [404, 'Transaction not found']
+    // As the explorer answers: {"confirmed":false} for an id it does not know (only /tx/<id> and /hex say 404).
+    if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/status$/))) return c.txs.has(m[1]) ? [200, c.txs.get(m[1]).status] : [200, { confirmed: false }]
     if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/hex$/))) return c.txs.has(m[1]) ? [200, c.txs.get(m[1]).t.hex] : [404, 'Transaction not found']
     if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/raw$/))) return c.txs.has(m[1]) ? [200, Buffer.from(c.txs.get(m[1]).t.hex, 'hex')] : [404, 'Transaction not found']
     if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/outspend\/(\d+)$/))) {

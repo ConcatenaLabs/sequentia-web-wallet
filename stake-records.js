@@ -267,9 +267,10 @@ export async function findDelegation(ctx){
         const j = await json(ctx, `/tx/${c.txid}/outspend/${c.vout}`);
         if (j && j.spent) continue;                 // superseded, or already reclaimed
       }
-      const st = await json(ctx, `/tx/${c.txid}/status`);
-      if (!st) continue;                            // not on chain nor in the mempool
-      c.confirmed = !!st.confirmed;
+      // Whether the network has it, from the transaction (the explorer's /status answers for any id).
+      const t = await json(ctx, `/tx/${c.txid}`);
+      if (!t) continue;                             // not on chain nor in the mempool
+      c.confirmed = !!(t.status && t.status.confirmed);
       return c;
     } catch { /* transient: try the next candidate */ }
   }
@@ -362,10 +363,11 @@ export async function commitJoin(ctx, p){
 export async function resumeJoin(ctx){
   const p = readStore(ctx, PENDING_JOIN_KEY, null);
   if (!p) return 'none';
-  const created = await json(ctx, `/tx/${p.createTxid}/status`);
-  if (created && created.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
+  // Whether the network has each, from the transaction itself (its /status answers for any id).
+  const created = await json(ctx, `/tx/${p.createTxid}`);
+  if (created && created.status && created.status.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
   if (created) return 'waiting';                   // in the mempool
-  const authed = await json(ctx, `/tx/${p.authTxid}/status`);
+  const authed = await json(ctx, `/tx/${p.authTxid}`);
   try {
     if (!authed) await ctx.broadcast(p.authHex);
     await ctx.broadcast(p.createHex);

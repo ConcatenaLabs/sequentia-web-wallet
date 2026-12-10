@@ -32,8 +32,16 @@ function memStore() {
 }
 
 // An explorer answering from a table of path -> body (404 when absent).
+// As the explorer answers: /tx/<id>/status gives {"confirmed":false} for an id it does not know, and
+// /tx/<id> gives 404; a transaction given here as /tx/<id> carries its status, read for /status too.
 function explorer(table) {
   return async (path) => {
+    const st = /^\/tx\/([0-9a-f]+|[a-z0-9]+)\/status$/.exec(path);
+    if (st && !(path in table)) {
+      const t = table[`/tx/${st[1]}`];
+      const v = (t && t.status) || { confirmed: false };
+      return { ok: true, status: 200, json: async () => v, text: async () => JSON.stringify(v) };
+    }
     if (!(path in table)) return { ok: false, status: 404, json: async () => null, text: async () => '' };
     const v = table[path];
     return { ok: true, status: 200, json: async () => v, text: async () => (typeof v === 'string' ? v : JSON.stringify(v)) };
@@ -104,11 +112,11 @@ test('a join in flight: rebroadcast, retired once confirmed, abandoned when it c
   const sent = [];
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async (h) => { sent.push(h); return 'x'; } })), 'rebroadcast');
   assert.deepStrictEqual(sent, ['auth', '{}']);
-  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c/status': { confirmed: false } }) })), 'waiting');
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: false } } }) })), 'waiting');
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })), 'abandoned');
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
   store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ createTxid: 'c', time: 0 }));
-  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c/status': { confirmed: true } }) })), 'confirmed');
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: true } } }) })), 'confirmed');
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
 });
 
@@ -124,7 +132,7 @@ test('the record created from the staking key coin is found through that key his
     ],
     '/tx/create/hex': createHex,
     '/tx/create/outspend/0': { spent: false },
-    '/tx/create/status': { confirmed: true, block_height: 8 },
+    '/tx/create': { txid: 'create', status: { confirmed: true, block_height: 8 } },
   }) });
   const d = await SR.findDelegation(c);
   assert.deepStrictEqual({ txid: d.txid, vout: d.vout, signer: d.signer, atoms: d.atoms, confirmed: d.confirmed },
@@ -140,7 +148,7 @@ test('a spent record is not taken for the live one; the probe finds the moved re
     '/tx/create/hex': JSON.stringify({ records: [{ controller: ME, signer: P, vout: 0, value: '99480' }] }),
     '/tx/create/outspend/0': { spent: true, txid: 'move' },
     [`/scripthash/${qsh}/utxo`]: [{ txid: 'move', vout: 0, value: 98880, status: { confirmed: true, block_height: 9 } }],
-    '/tx/move/status': { confirmed: true },
+    '/tx/move': { txid: 'move', status: { confirmed: true } },
   };
   assert.strictEqual(await SR.findDelegation(ctx({ esplora: explorer(table) })), null);
   const d = await SR.findDelegation(ctx({ esplora: explorer(table), hints: () => [[Q], []] }));
@@ -278,3 +286,8 @@ test('a time-locked stake (as Ambra bonds) is found, matures by median time, and
   assert.strictEqual(ub.recipe.stakes[0].script, stakeSpk);
 });
 
+test('a record in the wallet\'s own history that the explorer does not know is not taken for a step waiting', async () => {
+  const lost = JSON.stringify({ records: [{ controller: ME, signer: P, vout: 0, value: '99480' }] });
+  const c = ctx({ walletTxs: () => [{ txid: 'lost', hex: lost, height: null }], esplora: explorer({}) });
+  assert.strictEqual(await SR.findDelegation(c), null, 'unknown to the explorer: no delegation, not one waiting');
+});

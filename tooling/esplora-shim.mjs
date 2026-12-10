@@ -196,10 +196,12 @@ export function startEsploraShim({ rpc, port, pools = null }) {
         res.writeHead(200, { 'content-type': 'application/octet-stream' });
         return res.end(Buffer.from(hex, 'hex'));
       }
-      if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/hex$/))) return send(200, await call('getrawtransaction', [m[1], 0]));
+      if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/hex$/))) return (await live(m[1])) ? send(200, await call('getrawtransaction', [m[1], 0])) : send(404, 'Transaction not found');
       // A transaction neither in a block nor in the mempool is unknown, as esplora answers it.
-      if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/status$/))) return (await live(m[1])) ? json(status(m[1])) : send(404, 'Transaction not found');
-      if ((m = p.match(/^\/tx\/([0-9a-f]{64})$/))) return json({ ...(txJson.get(m[1]) || jsonOf(await call('getrawtransaction', [m[1], true]))), status: status(m[1]) });
+      // As the explorer answers: {"confirmed":false} for an id it does not know (only /tx/<id> and /hex say 404).
+      if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/status$/))) return (await live(m[1])) ? json(status(m[1])) : json({ confirmed: false });
+      // As the explorer answers: 404 for a transaction that is neither in a block nor in the mempool.
+      if ((m = p.match(/^\/tx\/([0-9a-f]{64})$/))) return (await live(m[1])) ? json({ ...(txJson.get(m[1]) || jsonOf(await call('getrawtransaction', [m[1], true]))), status: status(m[1]) }) : send(404, 'Transaction not found');
       if ((m = p.match(/^\/tx\/([0-9a-f]{64})\/outspend\/(\d+)$/))) {
         const sp = spentBy.get(`${m[1]}:${m[2]}`);
         if (sp && await live(sp.txid)) return json({ spent: true, txid: sp.txid, vin: sp.vin, status: status(sp.txid) });

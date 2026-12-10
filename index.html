@@ -1944,7 +1944,7 @@ import { composerState, setComposerRail, canonicalPair } from './swap.js';
 import { mountPageApi } from './wallet-api.js';
 import { mountContracts } from './contracts.js';
 import { watchTips } from './tip-watch.js';
-import { reapplyUnseen } from './own-txs.js';
+import { reapplyUnseen, heldInputs } from './own-txs.js';
 import { watchInvoicePaid } from './ln-invoice-watch.js';
 
 const ESPLORA = location.origin + '/api';
@@ -4376,7 +4376,7 @@ async function idbPut(key,val){ try{ const db=await idbOpen(); await new Promise
 // this way and its failure path then took out the trade store. Keep every own tx from the last
 // hour and re-apply after each applyUpdate those the scan did not return: corrective when it
 // missed them, and never a transaction the wollet already holds (own-txs.js).
-const _ownTxRing = [];   // [{hex, at}]
+const _ownTxRing = [];   // [{hex, at, ins?}]
 // The transaction a finalized PSET carries. Wollet.finalize answers a Pset, and applyTransaction
 // takes a Transaction: handed the Pset, it threw (swallowed by its catch) and noteOwnTx dropped the
 // Pset's base64 as not hex, so no send recorded its own spends and the next one, built before a
@@ -4388,7 +4388,10 @@ function noteOwnTx(finalized){
     const tx = ownTx(finalized);
     const hex = tx && tx.toString ? String(tx.toString()) : null;
     if (!hex || !/^[0-9a-f]+$/i.test(hex)) return;
-    _ownTxRing.push({ hex, at: Date.now() });
+    // The wallet's coins it spends, while the wallet holds it: a scan that shows one of them spent by
+    // another transaction drops it from the replay at once (own-txs.js).
+    let ins = null; try { ins = heldInputs(wollet, tx.txid().toString()); } catch {}
+    _ownTxRing.push(ins ? { hex, at: Date.now(), ins } : { hex, at: Date.now() });
     while (_ownTxRing.length > 32) _ownTxRing.shift();
   } catch {}
 }
@@ -5333,7 +5336,8 @@ const _closeSeenAt = new Map();
 async function lnCloseSeen(kind, txid){
   if(kind!=='BTC'){ try{ return wollet.transactions().some(t=>t.txid().toString()===txid); }catch{ return false; } }
   if(!_closeSeenAt.has(txid)){
-    const r = await fetch(`${T4_API}/tx/${txid}/status`).catch(()=>null);
+    // Seen when that explorer has the transaction: its /status answers {"confirmed":false} for any id.
+    const r = await fetch(`${T4_API}/tx/${txid}`).catch(()=>null);
     if(!(r && r.ok)) return false;
     _closeSeenAt.set(txid, Date.now());
   }
@@ -5725,7 +5729,7 @@ function initUserComposer(){
     onchain: makeUserOnchain({
       wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction, scriptToAddress, buildCovenantFillTx },
       wollet: ()=> wollet, network: ()=> network, mnemonic: ()=> bip39Phrase(),
-      esploraFetch: (path, opts)=> fetch(ESPLORA + path, opts), noteOwnTx,
+      esploraFetch: (path, opts)=> fetch(ESPLORA + path, opts), noteOwnTx, withWollet,
       // Transparent by default: the order's asset comes to the usual address.
       receiveAddress: ()=> { const a = wollet.address(addrIndex == null ? undefined : addrIndex).address(); return (a.toUnconfidential ? a.toUnconfidential() : a).toString(); },
       // What the chain holds of it now, a payment received there included, less what a board took.
@@ -6491,7 +6495,8 @@ async function lnRebroadcastFunding(){
   if(!f || !f.hex) return;
   try{
     const api = f.chain==='btc' ? T4_API : ESPLORA;
-    const r = await fetch(api+'/tx/'+f.txid+'/status');
+    // The network has it when the explorer has the transaction (its /status answers for any id).
+    const r = await fetch(api+'/tx/'+f.txid);
     if(r.ok){ lnClearFunding(f.txid); return; }
     if(f.chain==='btc'){
       const b = await fetch(`${T4_API}/tx`, { method:'POST', body: f.hex });
@@ -11669,7 +11674,9 @@ async function checkInMempool(txid){
   const m=_mempoolMiss.get(txid) || { misses:0, first:0, last:0, checked:0 };
   if(Date.now() - (m.checked||0) < MISS_GAP_MS) return;
   m.checked=Date.now(); _mempoolMiss.set(txid, m);
-  let r; try{ r=await fetch(ESPLORA+'/tx/'+txid+'/status'); }catch{ return; }   // no answer is not an answer
+  // Whether the network still has it is read from the transaction itself: the explorer answers
+  // /tx/<id>/status with {"confirmed":false} for an id nobody knows, and 404 only for /tx/<id>.
+  let r; try{ r=await fetch(ESPLORA+'/tx/'+txid); }catch{ return; }   // no answer is not an answer
   if(r.status===404){
     const was=leftMempool(txid);
     if(!m.misses) m.first=Date.now();
@@ -11677,7 +11684,7 @@ async function checkInMempool(txid){
     if(!was && leftMempool(txid)){ forgetOwnTx(txid); try{ renderHistory(); renderBalance(); }catch{} }
   } else if(r.ok){
     _mempoolMiss.delete(txid);
-    try{ const st=await r.json(); if(st && st.confirmed) sync().catch(()=>{}); }catch{}   // confirmed meanwhile: read it in
+    try{ const t=await r.json(); if(t && t.status && t.status.confirmed) sync().catch(()=>{}); }catch{}   // confirmed meanwhile: read it in
   }
 }
 // Why an unconfirmed transaction is still waiting (wait-reason.js), from what the explorer says
@@ -12203,9 +12210,10 @@ async function refreshStakes(){
   const tip = await tipHeight();
   for(const s of st){
     try{
-      const r=await fetch(`/api/tx/${s.txid}/status`);
+      // Whether the network has the bond, read from the transaction (its /status answers for any id).
+      const r=await fetch(`/api/tx/${s.txid}`);
       if(r.status===404){ if(Date.now()-(s.time||0) > GRACE) continue; s.confirmed=false; keep.push(s); continue; }
-      if(r.ok){ const j=await r.json(); s.confirmed=!!j.confirmed; }
+      if(r.ok){ const j=await r.json(); s.confirmed=!!(j && j.status && j.status.confirmed); }
       if(s.confirmed && tip>0 && stakeRecords.unbondingSupported(lwk)){
         try{
           const state = await stakeRecords.stakeState(ctx, s, tip);

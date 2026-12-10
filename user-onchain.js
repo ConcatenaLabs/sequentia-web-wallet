@@ -50,7 +50,7 @@ export function makeUserOnchain (ctx) {
     const f = shown && shown.asset === pay ? { asset: pay, atoms: big(shown.atoms) } : fee(pay)
     const hooks = makeCovenantHooks({
       wasm: ctx.wasm, wollet: ctx.wollet(), network: ctx.network(), mnemonic: ctx.mnemonic(),
-      esploraFetch: ctx.esploraFetch, noteOwnTx: ctx.noteOwnTx, receiveAddress: ctx.receiveAddress,
+      esploraFetch: ctx.esploraFetch, noteOwnTx: ctx.noteOwnTx, receiveAddress: ctx.receiveAddress, withWollet: ctx.withWollet, withWollet: ctx.withWollet,
       fee: { asset: f.asset, atoms: f.atoms },
     })
     // The FILL's txid is recorded before it is broadcast, so a broadcast that does not answer is
@@ -82,11 +82,12 @@ export function makeUserOnchain (ctx) {
   // node has not heard of it.
   async function status (txid) {
     let res
-    try { res = await ctx.esploraFetch(`/tx/${txid}/status`) } catch { return 'unknown' }
+    // From the transaction itself: the explorer's /status answers {"confirmed":false} for any id.
+    try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unknown' }
     if (!res || !res.ok) return 'unknown'
-    const s = await res.json().catch(() => null)
-    if (!s) return 'unknown'
-    return s.confirmed ? 'final' : 'pending'
+    const t = await res.json().catch(() => null)
+    if (!t || !t.status) return 'unknown'
+    return t.status.confirmed ? 'final' : 'pending'
   }
 
   return { balance: (asset) => ctx.balance(asset), fee, take, status }

@@ -15,19 +15,40 @@
 // and every send that picks it is refused as already spent, until the hour is over.
 export const OWN_TX_MAX_AGE_MS = 60 * 60_000
 
-// ring: [{ hex, at }]; pruned in place of entries older than maxAgeMs.
-// toTx(hex) -> a kit Transaction. Answers the txids applied.
+// The wallet's own coins a transaction the wallet holds spends, as "txid:vout" (its inputs that are
+// this wallet's; the kit lists no other). Empty when it cannot say.
+export function walletInputs (t) {
+  try {
+    return t.inputs().map((i) => i.get()).filter(Boolean).map((o) => { const p = o.outpoint(); return p.txid().toString() + ':' + p.vout() })
+  } catch { return [] }
+}
+// The wallet's coins the transaction `txid` spends, read from the wallet when it holds it.
+export function heldInputs (wollet, txid) {
+  try { const t = wollet.transactions().find((x) => x.txid().toString() === txid); return t ? walletInputs(t) : null } catch { return null }
+}
+
+// ring: [{ hex, at, ins? }]; pruned in place of entries older than maxAgeMs. `ins`: the wallet's coins
+// the send spends, kept from when the wallet held it (heldInputs). An entry whose coin a scan shows
+// spent by ANOTHER transaction is dropped at once: that send can never be mined, and applying it again
+// would count a coin twice. toTx(hex) -> a kit Transaction. Answers the txids applied.
 export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_TX_MAX_AGE_MS) {
   const cutoff = now - maxAgeMs
   for (let i = ring.length - 1; i >= 0; i--) if (ring[i].at < cutoff) ring.splice(i, 1)
   let held = null
-  try { held = new Set(wollet.transactions().map((t) => t.txid().toString())) } catch {}
+  const spentBy = new Map()
+  try {
+    const txs = wollet.transactions()
+    held = new Set(txs.map((t) => t.txid().toString()))
+    for (const t of txs) { const id = t.txid().toString(); for (const k of walletInputs(t)) spentBy.set(k, id) }
+  } catch {}
   const applied = []
-  for (const e of ring) {
+  for (let i = 0; i < ring.length; i++) {
+    const e = ring[i]
     try {
       const tx = toTx(e.hex)
       const id = tx.txid().toString()
-      if (held && held.has(id)) continue
+      if (held && held.has(id)) { if (!e.ins) { const ins = heldInputs(wollet, id); if (ins) e.ins = ins } continue }
+      if ((e.ins || []).some((k) => spentBy.has(k) && spentBy.get(k) !== id)) { ring.splice(i--, 1); continue }
       wollet.applyTransaction(tx)
       applied.push(id)
     } catch {}

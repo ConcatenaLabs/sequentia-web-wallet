@@ -4,6 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { reapplyUnseen, OWN_TX_MAX_AGE_MS } from './own-txs.js'
+import * as OWN from './own-txs.js'
 
 const tx = (id, spends = [], outs = 1) => ({ id, spends, outs, txid: () => ({ toString: () => id }) })
 
@@ -71,4 +72,24 @@ test('one transaction that cannot be read does not stop the others', () => {
   const w = fakeWollet([])
   const toTx = (hex) => { if (hex === 'bad') throw new Error('HexToBytes'); return b }
   assert.deepEqual(reapplyUnseen(w, [{ hex: 'bad', at: 5 }, { hex: 'b', at: 5 }], toTx, 10), ['b'])
+})
+
+test('the replay drops a send at once when a scan shows a coin of it spent by another transaction', () => {
+  const op = (k) => ({ txid: () => ({ toString: () => k.split(':')[0] }), vout: () => Number(k.split(':')[1]) })
+  const wtx = (id, ins) => ({ txid: () => ({ toString: () => id }), inputs: () => ins.map((k) => ({ get: () => ({ outpoint: () => op(k) }) })) })
+  const applied = []
+  const mk = (held) => ({ transactions: () => held, applyTransaction: (t) => applied.push(t.txid().toString()) })
+  const tx = (id) => ({ txid: () => ({ toString: () => id }) })
+  assert.deepEqual(OWN.walletInputs(wtx('send', ['c:0', 'c:1'])), ['c:0', 'c:1'])
+  // Sent and held: its coins are recorded from the wallet.
+  const ring = [{ hex: 'send', at: 10 }, { hex: 'other', at: 10, ins: ['d:0'] }]
+  reapplyUnseen(mk([wtx('send', ['c:0'])]), ring, tx, 20)
+  assert.deepEqual(ring[0].ins, ['c:0'])
+  // A scan that no longer returns it, and shows c:0 spent by another transaction: dropped, not applied.
+  reapplyUnseen(mk([wtx('beater', ['c:0'])]), ring, tx, 30)
+  assert.deepEqual(ring.map((e) => e.hex), ['other'], 'the beaten send left the replay')
+  assert.deepEqual(applied, ['other', 'other'], 'never the beaten send: only the send nothing else spent, applied again by each scan')
+  // One whose coins nothing else spends is applied again, as before.
+  reapplyUnseen(mk([]), ring, tx, 40)
+  assert.deepEqual(applied, ['other', 'other', 'other'])
 })

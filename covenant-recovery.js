@@ -66,9 +66,9 @@ export async function locateFunding (rec, io, now = Date.now()) {
   }
   if (now - Number(rec.created || 0) < FUNDING_GRACE_MS) return { wait: 'young' }
   if (rec.fundTxid) {
-    const st = await io.get(`/tx/${rec.fundTxid}/status`)
-    if (st) {
-      const tx = await io.get(`/tx/${rec.fundTxid}`)
+    // The explorer has the funding when it has the transaction (its /status answers for any id).
+    const tx = await io.get(`/tx/${rec.fundTxid}`)
+    if (tx) {
       const v = voutPaying(tx, spk)
       return v >= 0 ? { found: { txid: rec.fundTxid, vout: v } } : { wait: 'its funding pays another script' }
     }

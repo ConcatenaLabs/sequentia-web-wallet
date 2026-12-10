@@ -7206,7 +7206,7 @@ function fillHooksFor(matched){
   const feeAsset = assetB;   // the fill's fee is paid in what the taker pays with, never a fallback asset
   return makeCovenantHooks({
     wasm: C.wasm, wollet: C.wollet, network: C.network, mnemonic: C.mnemonic,
-    esploraFetch: C.esploraFetch, noteOwnTx: C.noteOwnTx,
+    esploraFetch: C.esploraFetch, noteOwnTx: C.noteOwnTx, withWollet: C.withWollet,
     receiveAddress: covReceiveAddr,   // transparent by default (#6); blinded only if the user opted in
     fee: { asset: feeAsset, atoms: covFeeAtoms(feeAsset) },
     onStatus: (m) => { try { C.toast && C.toast(m); } catch {} },
@@ -7278,7 +7278,7 @@ function refundHooksFor(fee){
   fee = fee || refundFee(null, 0n);
   return makeCovenantHooks({
     wasm: C.wasm, wollet: C.wollet, network: C.network, mnemonic: C.mnemonic,
-    esploraFetch: C.esploraFetch, noteOwnTx: C.noteOwnTx,
+    esploraFetch: C.esploraFetch, noteOwnTx: C.noteOwnTx, withWollet: C.withWollet,
     receiveAddress: covReceiveAddr,   // transparent by default (#6); blinded only if the user opted in
     tickerOf: (h) => C.assetMeta(h).ticker,
     fee: { asset: fee.asset, atoms: fee.atoms },

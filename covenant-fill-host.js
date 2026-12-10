@@ -259,7 +259,10 @@ export function makeCovenantHooks(ctx){
       // the next build re-selects the funding coins this fill just spent and the node rejects
       // it with bad-txns-inputs-missingorspent. (ctx.wasm.Transaction was missing from this
       // context until 2026-08-11, so this apply had silently never run.)
-      try { if (ctx.wasm && ctx.wasm.Transaction){ const t = new ctx.wasm.Transaction(rawHex); ctx.wollet.applyTransaction(t); if (ctx.noteOwnTx) ctx.noteOwnTx(t); } } catch {}
+      // In the wallet's queue (ctx.withWollet), as every other change to it: applied between a scan's
+      // read and its apply, it would make that scan's update refuse to apply.
+      const apply = () => { try { if (ctx.wasm && ctx.wasm.Transaction){ const t = new ctx.wasm.Transaction(rawHex); ctx.wollet.applyTransaction(t); if (ctx.noteOwnTx) ctx.noteOwnTx(t); } } catch {} };
+      if (ctx.withWollet) await ctx.withWollet(async () => apply()); else apply();
       return txt;
     },
   };

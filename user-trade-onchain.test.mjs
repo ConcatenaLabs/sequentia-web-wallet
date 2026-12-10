@@ -101,7 +101,12 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
   const oc = makeUserOnchain({
     feeRateFor: (a) => { if (a !== X) throw new Error('no fee rate'); return 50000000n }, feerate: 2000, rateScale: 100000000,
     balance: () => 7n,
-    esploraFetch: async (path) => { const id = path.split('/')[2]; return answers[id] ? { ok: true, json: async () => answers[id] } : { ok: false } },
+    // As the explorer answers: /tx/<id>/status gives {"confirmed":false} for any id; /tx/<id> is 404 for one it does not know.
+    esploraFetch: async (path) => {
+      const [, , id, sub] = path.split('/')
+      if (sub === 'status') return { ok: true, status: 200, json: async () => answers[id] || { confirmed: false } }
+      return answers[id] ? { ok: true, status: 200, json: async () => ({ txid: id, status: answers[id] }) } : { ok: false, status: 404 }
+    },
   })
   // 2,000 sat/kvB × 1,500 vB = 3,000 reference atoms, at half a reference unit per atom of X: 6,000.
   assert.equal(EST_FILL_VSIZE, 1500n)
