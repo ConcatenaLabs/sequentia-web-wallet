@@ -681,6 +681,7 @@ try {
     const one = (sig) => { const i = html.indexOf(sig); return i < 0 ? '' : html.slice(i, html.indexOf('\n', i) + 1) }
     const opt = (sig) => (html.includes(sig) ? fn(sig) : '')
     const src = 'const _existsAt = new Map(); const MISS_GAP_MS = 60000;\n' + one('function existsDue(') + one('const STAKES_ENDED =') + opt('function endStake(') +
+      one('const POST_BACKOFF_MIN =') + one('const _stakePost =') +
       opt('async function rederiveEndedStakes(') + fn('async function refreshStakes(') + '\nthis.refresh = refreshStakes;'
     const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, console: { warn () {}, log () {} }, Date: class extends Date { static now () { return now } },
       localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v) } }, STAKES: 'stakes', STAKE_CSV: 1, STAKE_PERIOD_LABEL: 'x',
