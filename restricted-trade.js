@@ -24,6 +24,7 @@
 
 import { sha256 } from './btc.js'
 import { bytesToHex, hexToBytes } from './seqob.js'
+import { txInputs } from './own-txs.js'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 export const rev = (h) => (String(h || '').toLowerCase().match(/../g) || []).reverse().join('')
@@ -605,7 +606,8 @@ export async function takeGated (host, entry, { receive, feeAsset, onTxid }) {
 // called "nothing moved" while it is mined; an answer naming another transaction is not taken for
 // this trade's. -> the trade's txid.
 async function broadcast (policy, body, txid, onTxid) {
-  if (onTxid) { try { onTxid(txid) } catch {} }
+  // (With the coins it spends: a block that spends one of them in another transaction ends it.)
+  if (onTxid) { try { onTxid(txid, txInputs(body.tx) || []) } catch {} }
   const r = await policy.cosign(body)
   const named = r && r.txid ? String(r.txid).toLowerCase() : ''
   if (!named) throw new Error(`the policy server named no transaction; the trade ${txid} is followed`)

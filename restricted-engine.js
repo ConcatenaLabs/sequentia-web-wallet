@@ -160,20 +160,20 @@ export async function restrictedConfirm (R, choice, rec, put) {
   // `only`: the coins of the asset paid that the trade pays from, and no other (a composed
   // purchase's second step pays from what its move put on the chain).
   const r = await R.take(choice.entry, { receive: choice.receive, feeAsset: choice.feeAsset, ...(choice.only ? { only: choice.only } : {}),
-    onTxid: (txid) => { rec.txid = txid; put(rec) } })
+    onTxid: (txid, ins) => { rec.txid = txid; if (ins && ins.length) rec.ins = ins; put(rec) } })
   rec.txid = r.txid; rec.state = 'sent'; rec.sentAt = Date.now()
   return put(rec)
 }
 
-// Follows a restricted trade: Settled once a block holds it; Returned when the chain never shows
-// it for `uncertainMs`.
-export async function restrictedAdvance (R, rec, put, { now = Date.now, uncertainMs }) {
-  const st = rec.txid ? await Promise.resolve(R.status(rec.txid)).catch(() => 'unknown') : 'unknown'
+// Follows a restricted trade: Settled once a block holds it; Returned once a block holds another
+// transaction that spends one of its coins (R.status 'gone'), a fact. Its policy server broadcasts
+// it, so the wallet holds no bytes to post again; absence at the explorer, a 5xx or no answer end
+// nothing, and the trade waits.
+export async function restrictedAdvance (R, rec, put, { now = Date.now } = {}) {
+  const st = rec.txid ? await Promise.resolve(R.status(rec.txid, rec.ins)).catch(() => 'unreadable') : 'unknown'
   rec.chainState = st
+  delete rec.missingSince
   if (st === 'confirmed') { rec.state = 'settled'; rec.settledAt = now() }
-  else if (st === 'unknown') {
-    if (rec.missingSince == null) rec.missingSince = now()
-    if (now() - rec.missingSince >= uncertainMs) { rec.state = 'returned'; rec.error = 'the trade never reached the chain' }
-  } else rec.missingSince = null
+  else if (st === 'gone') { rec.state = 'returned'; rec.error = 'another transaction spent its coins' }
   return put(rec)
 }

@@ -42,6 +42,11 @@ function explorer(table) {
       const v = (t && t.status) || { confirmed: false };
       return { ok: true, status: 200, json: async () => v, text: async () => JSON.stringify(v) };
     }
+    // And /outspend says {"spent":false} for an output of any id at all.
+    if (/^\/tx\/[0-9a-z]+\/outspend\/\d+$/.test(path) && !(path in table)) {
+      const v = { spent: false };
+      return { ok: true, status: 200, json: async () => v, text: async () => JSON.stringify(v) };
+    }
     if (!(path in table)) return { ok: false, status: 404, json: async () => null, text: async () => '' };
     const v = table[path];
     return { ok: true, status: 200, json: async () => v, text: async () => (typeof v === 'string' ? v : JSON.stringify(v)) };
@@ -113,6 +118,15 @@ test('a join in flight: rebroadcast, retired once confirmed, abandoned when it c
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async (h) => { sent.push(h); return 'x'; } })), 'rebroadcast');
   assert.deepStrictEqual(sent, ['auth', '{}']);
   assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: false } } }) })), 'waiting');
+  // Already in the mempool or the chain: there, never abandoned, however old. No answer, a 5xx, or the
+  // explorer failing for itself: nothing decided, tried again next time.
+  for (const words of ['txn-already-in-mempool', 'Transaction already in block chain'])
+    assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error(words); } })), 'waiting', words);
+  for (const words of ['HTTP 502', 'Failed to fetch', 'Command failed: sequentia-cli (killed)'])
+    await assert.rejects(SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error(words); } })), undefined, words);
+  assert.ok(store.getItem(SR.PENDING_JOIN_KEY), 'still in flight');
+  await assert.rejects(SR.resumeJoin(ctx({ store, esplora: async () => ({ ok: false, status: 503 }) })), /HTTP 503/, 'a 5xx on the read posts nothing');
+  // Its coins spent elsewhere: the node's refusal is the fact that ends it.
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })), 'abandoned');
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
   store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ createTxid: 'c', time: 0 }));

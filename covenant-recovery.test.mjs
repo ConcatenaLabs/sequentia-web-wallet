@@ -31,6 +31,8 @@ function explorer (extra = {}, fail = []) {
     if (path in extra) return extra[path]
     // As the explorer answers: /status says {"confirmed":false} for an id it does not know.
     if (/^\/tx\/[0-9a-f]{64}\/status$/.test(path)) return { confirmed: false }
+    // And /outspend says {"spent":false} for an output of any id at all.
+    if (/^\/tx\/[0-9a-f]{64}\/outspend\/\d+$/.test(path)) return { spent: false }
     const m = path.match(/^\/scripthash\/([0-9a-f]{64})\/(utxo|txs)$/)
     if (m) return m[2] === 'utxo' ? (REC.utxo[m[1]] || []) : []
     return null

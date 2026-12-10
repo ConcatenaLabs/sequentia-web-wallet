@@ -10,6 +10,7 @@
 //        feerate -> the reference fee rate in sat/kvB, rateScale -> the rates' scale }
 import { makeCovenantHooks } from './covenant-fill-host.js'
 import { settleFill } from './covenant-order.js'
+import { repostAnswer } from './own-txs.js'
 
 // What one FILL weighs, for its fee: the same estimate the developer composer's take uses.
 export const EST_FILL_VSIZE = 1500n
@@ -50,7 +51,7 @@ export function makeUserOnchain (ctx) {
     const f = shown && shown.asset === pay ? { asset: pay, atoms: big(shown.atoms) } : fee(pay)
     const hooks = makeCovenantHooks({
       wasm: ctx.wasm, wollet: ctx.wollet(), network: ctx.network(), mnemonic: ctx.mnemonic(),
-      esploraFetch: ctx.esploraFetch, noteOwnTx: ctx.noteOwnTx, receiveAddress: ctx.receiveAddress, withWollet: ctx.withWollet, withWollet: ctx.withWollet,
+      esploraFetch: ctx.esploraFetch, noteOwnTx: ctx.noteOwnTx, receiveAddress: ctx.receiveAddress, withWollet: ctx.withWollet,
       fee: { asset: f.asset, atoms: f.atoms },
     })
     // The FILL's txid is recorded before it is broadcast, so a broadcast that does not answer is
@@ -59,7 +60,7 @@ export function makeUserOnchain (ctx) {
     let txid = null
     hooks.buildCovenantFillTx = async (recipe) => {
       const built = await build(recipe)
-      if (built && built.txid) { txid = String(built.txid); if (onTxid) { try { onTxid(txid) } catch {} } }
+      if (built && built.txid) { txid = String(built.txid); if (onTxid) { try { onTxid(txid, built.rawHex ? String(built.rawHex) : null) } catch {} } }
       return built
     }
     // A FILL the node refuses moved nothing: the trade is a refusal, not a step that did not
@@ -77,16 +78,24 @@ export function makeUserOnchain (ctx) {
     return { txid: r.txid }
   }
 
-  // Where a FILL stands: final once it is in a block (a block of this chain is final as soon as it
-  // is certified; only a Bitcoin reorganisation undoes it), pending in the mempool, unknown when the
-  // node has not heard of it.
-  async function status (txid) {
+  // Where a FILL stands: 'final' once it is in a block (a block of this chain is final as soon as it
+  // is certified; only a Bitcoin reorganisation undoes it), 'pending' in the mempool. When the
+  // explorer does not know it (404 on /tx/<id>; its /status answers for any id) and its bytes are
+  // given, it is posted again: taken, it is 'pending'; refused by the node for a reason of its own
+  // (another taker spent the order first), it is 'gone', a fact. Without its bytes it is 'unknown'.
+  // A 5xx, no answer, or a post that decides nothing is 'unreadable': nothing is concluded.
+  async function status (txid, hex) {
     let res
-    // From the transaction itself: the explorer's /status answers {"confirmed":false} for any id.
-    try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unknown' }
-    if (!res || !res.ok) return 'unknown'
+    try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unreadable' }
+    if (res && res.status === 404) {
+      if (!hex) return 'unknown'
+      let a
+      try { const p = await ctx.esploraFetch('/tx', { method: 'POST', body: hex }); a = repostAnswer(p.status, await p.text().catch(() => '')) } catch { return 'unreadable' }
+      return a.kind === 'live' ? 'pending' : a.kind === 'none' ? 'unreadable' : 'gone'
+    }
+    if (!res || !res.ok) return 'unreadable'
     const t = await res.json().catch(() => null)
-    if (!t || !t.status) return 'unknown'
+    if (!t || !t.status) return 'unreadable'
     return t.status.confirmed ? 'final' : 'pending'
   }
 

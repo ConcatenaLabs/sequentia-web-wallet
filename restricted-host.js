@@ -138,11 +138,24 @@ export function makeRestrictedHost (ctx) {
     // The coins a trade held, given back when it ends without spending them.
     release (coins) { for (const c of coins || []) held.delete(key(c)) },
     releaseAll () { held.clear(); only = null },
-    // A transaction's state on the chain: 'confirmed' once in a block, 'pending' while the
-    // explorer holds it unconfirmed, 'unknown' otherwise.
-    async status (txid) {
-      // From the transaction itself: the explorer's /status answers {"confirmed":false} for any id.
-      try { const t = await ctx.esplora(`/tx/${txid}`); return !(t && t.status) ? 'unknown' : t.status.confirmed ? 'confirmed' : 'pending' } catch { return 'unknown' }
+    // A transaction's state on the chain, from the transaction itself (the explorer's /status
+    // answers {"confirmed":false} for any id): 'confirmed' once in a block, 'pending' while the
+    // explorer holds it unconfirmed; when the explorer does not know it (404), 'gone' once a block
+    // holds another transaction spending one of `ins` (its coins, as "txid:vout"), else 'unknown'.
+    // A 5xx or no answer is 'unreadable': nothing is concluded.
+    async status (txid, ins) {
+      let t
+      try { t = await ctx.esplora(`/tx/${txid}`) } catch (e) {
+        if (!/HTTP 404\b/.test(String(e && e.message))) return 'unreadable'
+        for (const k of ins || []) {
+          const [id, v] = String(k).split(':')
+          let sp
+          try { sp = await ctx.esplora(`/tx/${id}/outspend/${v}`) } catch { return 'unreadable' }
+          if (sp && sp.spent === true && sp.txid && sp.txid !== txid && sp.status && sp.status.confirmed === true) return 'gone'
+        }
+        return 'unknown'
+      }
+      return !(t && t.status) ? 'unreadable' : t.status.confirmed ? 'confirmed' : 'pending'
     },
     readTx,
   }

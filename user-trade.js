@@ -1930,7 +1930,7 @@ export function createEngine (deps) {
         rec.order = choice.entry.id
         rec.fee = { asset: choice.fee.asset, atoms: String(choice.fee.atoms) }
         put(rec)
-        const r = await deps.onchain.take(choice.matched, { fee: choice.fee, onTxid: (txid) => { rec.txid = txid; put(rec) } })
+        const r = await deps.onchain.take(choice.matched, { fee: choice.fee, onTxid: (txid, hex) => { rec.txid = txid; if (hex) rec.fillHex = hex; put(rec) } })
         rec.txid = r.txid; rec.state = 'sent'; rec.sentAt = now()
         return put(rec)
       }
@@ -2302,15 +2302,24 @@ export function createEngine (deps) {
         // A trade whose broadcast did not answer: it was made once the chain knows it. One whose page
         // closed while what it pays from was moving to the chain is followed while that move runs
         // (#697), up to RESTRICTED_MOVE_MOST_MS: it is never ended as not made meanwhile.
-        const st = rec.txid ? await Promise.resolve(deps.restricted.status(rec.txid)).catch(() => 'unknown') : 'unknown'
+        const st = rec.txid ? await Promise.resolve(deps.restricted.status(rec.txid, rec.ins)).catch(() => 'unreadable') : 'unknown'
         const moving = !rec.txid && rec.movingSince && now() - rec.movingSince < RESTRICTED_MOVE_MOST_MS && deps.restricted.moving &&
           await Promise.resolve(deps.restricted.moving()).catch(() => true)
-        if (st !== 'unknown') { rec.state = 'sent'; rec.sentAt = now() } else if (moving) return rec
-        else { delete rec.movingSince; notFound('not made') }
+        // Made once the chain knows it; not made once a block spends one of its coins in another
+        // transaction, or when it never had a txid. Absence alone, a 5xx or no answer decide nothing.
+        if (st === 'confirmed' || st === 'pending') { rec.state = 'sent'; rec.sentAt = now() } else if (moving) return rec
+        else if (st === 'gone') { delete rec.movingSince; rec.state = 'failed'; rec.error = 'not made' }
+        else if (!rec.txid) { delete rec.movingSince; notFound('not made') }
+        else return rec
       } else if (rec.source === 'onchain-fill') {
-        // A FILL whose broadcast did not answer: it is the wallet's once the node knows it.
-        const st = rec.txid ? await Promise.resolve(deps.onchain.status(rec.txid)).catch(() => 'unknown') : 'unknown'
-        if (st !== 'unknown') { rec.state = 'sent'; rec.sentAt = now() } else notFound('not broadcast')
+        // A FILL whose broadcast did not answer: it is the wallet's once the node knows it (posted
+        // again when the explorer does not: onchain.status), and nothing moved once the node refuses
+        // it. A FILL never built moved nothing. Absence alone, a 5xx or no answer decide nothing.
+        const st = rec.txid ? await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex)).catch(() => 'unreadable') : 'unknown'
+        if (st === 'final' || st === 'pending') { rec.state = 'sent'; rec.sentAt = now() }
+        else if (st === 'gone') { rec.state = 'failed'; rec.error = 'the node refused the fill' }
+        else if (!rec.txid) notFound('not broadcast')
+        else return rec
       } else if (rec.source === 'btc-gateway' && rec.hash) {
         // Selling: a payment under the hash is the wallet's lock. Buying: a receive under it.
         const mine = rec.dir === 'sell' ? ((await run('lightning_payments')) || {})[rec.hash] : ((await run('lightning_receives')) || {})[rec.hash]
@@ -2324,21 +2333,19 @@ export function createEngine (deps) {
     if (rec.source === 'btc-gateway') return btcT.advance(rec)
     if (rec.source === 'leaf-resting') return advanceResting(rec)
     if (rec.source === 'onchain-fill') return advanceOnchain(rec)
-    if (rec.source === 'restricted') return restrictedAdvance(deps.restricted, rec, put, { now, uncertainMs: UNCERTAIN_MS })
+    if (rec.source === 'restricted') return restrictedAdvance(deps.restricted, rec, put, { now })
     return rec
   }
 
-  // A covenant order taken on the chain: Settled once its FILL is final. A FILL the chain never
-  // takes (another taker spent the order first, and the node dropped it) moved nothing: Returned
-  // once it has not been seen for UNCERTAIN_MS.
+  // A covenant order taken on the chain: Settled once its FILL is final. A FILL the node refuses
+  // when it is posted again (another taker spent the order first) moved nothing: Returned. Absence
+  // at the explorer, a 5xx or no answer end nothing: the trade waits (onchain.status).
   async function advanceOnchain (rec) {
-    const st = await Promise.resolve(deps.onchain.status(rec.txid)).catch(() => 'unknown')
+    const st = await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex)).catch(() => 'unreadable')
     rec.chainState = st
+    delete rec.missingSince
     if (st === 'final') { rec.state = 'settled'; rec.settledAt = now() }
-    else if (st === 'unknown') {
-      if (rec.missingSince == null) rec.missingSince = now()
-      if (now() - rec.missingSince >= UNCERTAIN_MS) { rec.state = 'returned'; rec.error = 'the fill never reached the chain' }
-    } else rec.missingSince = null
+    else if (st === 'gone') { rec.state = 'returned'; rec.error = 'the node refused the fill: the order was taken first' }
     return put(rec)
   }
 

@@ -61,17 +61,20 @@ test('a fee in another asset is shown in that asset, the price alone in what is 
   assert.deepEqual(q.ticket.fees, [{ asset: Z, atoms: '7' }])
 })
 
-test('nothing on the chain and no leaves: no funds; a FILL the chain never takes is Returned after the wait', async () => {
+test('nothing on the chain and no leaves: no funds; a FILL the node refuses when posted again is Returned; absence alone never', async () => {
   assert.equal((await standIn({ onchainX: 0n }).engine.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })).why, 'no-funds')
   const s = standIn()
   const q = await s.engine.quote({ payAsset: X, receiveAsset: Y, amount: '400050' })
   await s.engine.confirm(q.choice, q.ticket)
-  s.status = 'unknown'
-  let r = await s.engine.advance(s.engine.records()[0])
-  assert.equal(r.state, 'sent', 'looked for a while')
-  s.t += UNCERTAIN_MS
+  let r
+  for (const st of ['unknown', 'unreadable']) {
+    s.status = st
+    for (let i = 0; i < 3; i++) { s.t += UNCERTAIN_MS; r = await s.engine.advance(s.engine.records()[0]) }
+    assert.equal(r.state, 'sent', `${st}: no verdict from absence, a 5xx or no answer`)
+  }
+  s.status = 'gone'
   r = await s.engine.advance(s.engine.records()[0])
-  assert.equal(r.state, 'returned')
+  assert.equal(r.state, 'returned', 'the node refused it, posted again')
 })
 
 test('an order whose covenant sells another asset than it is listed for is not taken', async () => {
@@ -102,17 +105,30 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
     feeRateFor: (a) => { if (a !== X) throw new Error('no fee rate'); return 50000000n }, feerate: 2000, rateScale: 100000000,
     balance: () => 7n,
     // As the explorer answers: /tx/<id>/status gives {"confirmed":false} for any id; /tx/<id> is 404 for one it does not know.
-    esploraFetch: async (path) => {
+    esploraFetch: async (path, o) => {
+      if (o && o.method === 'POST') { posted.push(o.body); const [status, text] = post[o.body]; if (status === 'throw') throw new TypeError('Failed to fetch'); return { ok: status < 300, status, text: async () => text } }
       const [, , id, sub] = path.split('/')
+      if (id === 'down') return { ok: false, status: 502, json: async () => null }
       if (sub === 'status') return { ok: true, status: 200, json: async () => answers[id] || { confirmed: false } }
       return answers[id] ? { ok: true, status: 200, json: async () => ({ txid: id, status: answers[id] }) } : { ok: false, status: 404 }
     },
   })
+  const posted = []
+  const post = { live: [200, 'c'], taken: [400, 'bad-txns-inputs-missingorspent'], fee: [400, 'min relay fee not met, 1 < 2'], gw: [502, ''], lost: ['throw'] }
   // 2,000 sat/kvB × 1,500 vB = 3,000 reference atoms, at half a reference unit per atom of X: 6,000.
   assert.equal(EST_FILL_VSIZE, 1500n)
   assert.deepEqual(oc.fee(X), { asset: X, atoms: 6000n })
   assert.throws(() => oc.fee(Y), /no fee rate/, 'an asset the node takes no fee in cannot pay a FILL')
   assert.equal(await oc.status('a'), 'final'); assert.equal(await oc.status('b'), 'pending'); assert.equal(await oc.status('c'), 'unknown')
+  assert.equal(await oc.status('down', 'live'), 'unreadable', 'a 5xx on the read decides nothing')
+  assert.equal(posted.length, 0)
+  // Unknown to the explorer, with its bytes: posted again, and the node's answer decides.
+  assert.equal(await oc.status('c', 'live'), 'pending')
+  assert.equal(await oc.status('c', 'taken'), 'gone')
+  assert.equal(await oc.status('c', 'fee'), 'gone')
+  assert.equal(await oc.status('c', 'gw'), 'unreadable')
+  assert.equal(await oc.status('c', 'lost'), 'unreadable')
+  assert.deepEqual(posted, ['live', 'taken', 'fee', 'gw', 'lost'])
   assert.equal(oc.balance(X), 7n)
 })
 

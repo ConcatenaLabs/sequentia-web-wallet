@@ -74,10 +74,6 @@ export const RECORD_ATOMS = 100000n;   // 0.001 tSEQ
 // the size at the wallet's rate, so it moves with that rate instead of drifting.
 export const VBYTES = Object.freeze({ create: 260, move: 300, leave: 250, unbond: 270, claim: 250 });
 
-// How long a transaction this wallet broadcast may be unknown to the explorer
-// before the wallet stops waiting for it (it was never relayed, or was evicted).
-export const GRACE_MS = 10 * 60 * 1000;
-
 const now = (ctx) => (ctx.now ? ctx.now() : Date.now());
 
 export function feeFor(ctx, kind){
@@ -373,9 +369,13 @@ export async function resumeJoin(ctx){
     await ctx.broadcast(p.createHex);
     return 'rebroadcast';
   } catch (e) {
-    // Past the grace window and still refused: the payment's inputs went
-    // elsewhere, so neither transaction can ever be mined. Nothing was lost.
-    if (!authed && now(ctx) - (p.time || 0) > GRACE_MS){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
+    // What the node said decides. "Already in the mempool" or "in the chain": it is there, not gone
+    // (the explorer has not shown it yet). Its coins spent or missing: the payment's inputs went
+    // elsewhere, so neither transaction can ever be mined, and nothing was lost. Anything else (no
+    // answer, a 5xx, the explorer failing for itself) decides nothing: it is tried again next time.
+    const m = String((e && e.message) || e);
+    if (/already in (?:the )?(?:block ?chain|mempool|utxo set)|txn-already-(?:in-mempool|known)/i.test(m)) return 'waiting';
+    if (/inputs-missingorspent|missing-?inputs|txn-mempool-conflict|bip125-replacement-disallowed|rejecting replacement/i.test(m)){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
     throw e;
   }
 }

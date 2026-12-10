@@ -467,9 +467,9 @@ test('a restricted trade whose page closed while its move ran is followed while 
   assert.equal(eng2.records().find((x) => x.id === 'r1').state, 'failed')
 })
 
-// #729 (PV14 Q1): the trade on the chain is called returned (the explorer did not see it for
-// UNCERTAIN_MS: a late broadcast, an eviction after an anchor reorg) and then lands. The composed
-// trade ends bought, with that try's record, never "holding the X" that try spent.
+// #729 (PV14 Q1): the trade on the chain is called returned (a block held another transaction
+// spending one of its coins) and then lands (a Bitcoin reorganisation took that block away). The
+// composed trade ends bought, with that try's record, never "holding the X" that try spent.
 test('a trade on the chain called returned that then lands settles the purchase as bought (#729)', async () => {
   const s = standIn(); const h = restrictedHost()
   const eng = engine(s, h)
@@ -480,7 +480,10 @@ test('a trade on the chain called returned that then lands settles the purchase 
   assert.equal(h.takes.length, 1)
   const t1 = second(eng)[0].txid
   await eng.resume(); s.t += UNCERTAIN_MS + 1000; await eng.resume(); await eng.resume()
-  assert.equal(second(eng)[0].state, 'returned', 'the explorer never showed it: called returned')
+  assert.equal(second(eng)[0].state, 'sent', 'unknown to the explorer for long: absence alone ends nothing')
+  h.status[t1] = 'gone'
+  await eng.resume(); await eng.resume()
+  assert.equal(second(eng)[0].state, 'returned', 'a block spent one of its coins in another transaction: called returned')
   // In the mempool at last: the trade waits for it, and takes nothing again.
   h.status[t1] = 'mempool'
   s.t += COMPOSED_RETRY_MS; await eng.resume(); await eng.resume()
@@ -506,11 +509,28 @@ test('a coin spent by something other than the trade\'s own tries still ends hol
   await settleFirst(eng, s)
   await moveAndTake(eng, s, h)
   const t1 = second(eng)[0].txid
-  await eng.resume(); s.t += UNCERTAIN_MS + 1000; await eng.resume(); await eng.resume()
+  h.status[t1] = 'gone'
+  await eng.resume(); await eng.resume()
   assert.equal(second(eng)[0].state, 'returned')
   // That try never lands (the explorer still does not know it); the coin is spent by something else.
   h.spent.add(s.offboards[0].txid); delete h.status[t1]
   s.t += COMPOSED_RETRY_MS; await eng.resume(); await eng.resume()
   const r = composed(eng)
   assert.equal(r.state, 'settled'); assert.equal(r.ended, 'via'); assert.equal(r.endWhy, 'spent')
+})
+
+test('a restricted trade the explorer does not show, or cannot read, is never called returned', async () => {
+  for (const st of ['unknown', 'unreadable']) {
+    const s = standIn(); const h = restrictedHost()
+    const eng = engine(s, h)
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: RA, amount: '50000' })
+    await eng.confirm(q.choice, q.ticket)
+    await settleFirst(eng, s)
+    await moveAndTake(eng, s, h)
+    const t1 = second(eng)[0].txid
+    h.status[t1] = st
+    for (let i = 0; i < 4; i++) { s.t += UNCERTAIN_MS + 1000; await eng.resume() }
+    assert.equal(second(eng)[0].state, 'sent', st)
+    assert.equal(h.takes.length, 1, 'and nothing is taken again')
+  }
 })
