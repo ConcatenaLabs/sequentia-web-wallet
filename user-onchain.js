@@ -33,6 +33,19 @@ export function broadcastAnswer (e, txid) {
   return { error: e }
 }
 
+// What a FILL's first post answered, for the trade: its txid when the node holds it, or refused it
+// (no answer to a post ends a trade: it waits as sent and is posted again); the error when nothing is
+// known of it (no txid yet, or the explorer failed for itself).
+export function fillPostAnswer (e, txid) {
+  const v = broadcastAnswer(e, txid)
+  if (v.txid) return v.txid
+  if (v.error && v.error.kind === 'refused' && txid) return txid
+  throw v.error
+}
+
+// Minutes between two posts of a transaction the explorer does not show (as the page's own sends).
+const REPOST_BACKOFF_MIN = [1, 2, 4, 8, 10]
+
 export function makeUserOnchain (ctx) {
   // One FILL's network fee, in the asset paid for the order: the covenant-fill host pays the fee
   // in that asset, and the order's own asset never. An asset the node takes no fee in cannot pay
@@ -71,12 +84,7 @@ export function makeUserOnchain (ctx) {
     // pays with those coins elsewhere. Only a FILL never built moved nothing for certain.
     const broadcast = hooks.broadcast
     hooks.broadcast = async (rawHex) => {
-      try { return await broadcast(rawHex) } catch (e) {
-        const v = broadcastAnswer(e, txid)
-        if (v.txid) return v.txid
-        if (v.error && v.error.kind === 'refused' && txid) return txid
-        throw v.error
-      }
+      try { return await broadcast(rawHex) } catch (e) { return fillPostAnswer(e, txid) }
     }
     const r = await settleFill(matched, hooks)
     return { txid: r.txid }
@@ -88,12 +96,20 @@ export function makeUserOnchain (ctx) {
   // given, it is posted again, which only revives it: taken, it is 'pending'. It is 'gone' only on a
   // fact: a block holds another transaction spending one of its coins (another taker took the order
   // first). Otherwise it is 'unknown', and a 5xx or no answer is 'unreadable': nothing is concluded.
-  // `out` (when given) is told the spender that made it 'gone': { by, height }.
+  // `out` (when given) is told the spender that made it 'gone': { by, height }. It is posted on the
+  // page's back-off for its own sends (1, 2, 4, 8, then every 10 minutes), which starts over only once
+  // the explorer shows it; between posts a 404 is 'unknown'.
+  const posted = new Map()
+  const clock = () => (ctx.now ? ctx.now() : Date.now())
   async function status (txid, hex, out) {
     let res
     try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unreadable' }
+    if (res && res.ok) posted.delete(txid)
     if (res && res.status === 404) {
       if (!hex) return 'unknown'
+      const b = posted.get(txid) || { next: 0, n: 0 }
+      if (clock() < b.next) return 'unknown'
+      b.next = clock() + REPOST_BACKOFF_MIN[Math.min(b.n, REPOST_BACKOFF_MIN.length - 1)] * 60_000; b.n++; posted.set(txid, b)
       try {
         const p = await ctx.esploraFetch('/tx', { method: 'POST', body: hex })
         if (repostAnswer(p.status, await p.text().catch(() => '')).kind === 'live') return 'pending'

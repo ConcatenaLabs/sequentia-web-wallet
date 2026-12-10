@@ -107,7 +107,8 @@ const FILL_SPENT = fillOn(SPENT_COIN), FILL_REPLACING = fillOn(REPLACING_COIN)
 test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'s rate, and where a FILL stands', async () => {
   const { makeUserOnchain, EST_FILL_VSIZE } = await import('./user-onchain.js')
   const answers = { a: { confirmed: true }, b: { confirmed: false } }
-  const oc = makeUserOnchain({
+  let t = 0
+  const oc = makeUserOnchain({ now: () => t,
     feeRateFor: (a) => { if (a !== X) throw new Error('no fee rate'); return 50000000n }, feerate: 2000, rateScale: 100000000,
     balance: () => 7n,
     // As the explorer answers: /tx/<id>/status gives {"confirmed":false} for any id; /tx/<id> is 404 for one it does not know.
@@ -136,14 +137,26 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
   // Unknown to the explorer, with its bytes: posted again, and the node's answer decides.
   // Unknown to the explorer, with its bytes: posted again, which only revives it. No answer to the post
   // ends it; only a block holding another transaction that spends one of its coins.
-  assert.equal(await oc.status('c', 'live'), 'pending')
-  assert.equal(await oc.status('c', 'taken'), 'unknown', 'missing or spent is no fact')
-  assert.equal(await oc.status('c', 'fee'), 'unknown', 'one node\'s fee floor is no fact')
-  assert.equal(await oc.status('c', 'gw'), 'unknown')
-  assert.equal(await oc.status('c', 'lost'), 'unreadable')
-  assert.equal(await oc.status('c', FILL_REPLACING), 'unknown', 'its coin spent by a transaction still in the mempool: not yet')
-  assert.equal(await oc.status('c', FILL_SPENT), 'gone', 'its coin spent by another transaction in a block')
+  // (Each post here is a back-off step later: ten minutes apart.)
+  const again = (h) => { t += 10 * 60_000; return oc.status('c', h) }
+  assert.equal(await again('live'), 'pending')
+  assert.equal(await again('taken'), 'unknown', 'missing or spent is no fact')
+  assert.equal(await again('fee'), 'unknown', 'one node\'s fee floor is no fact')
+  assert.equal(await again('gw'), 'unknown')
+  assert.equal(await again('lost'), 'unreadable')
+  assert.equal(await again(FILL_REPLACING), 'unknown', 'its coin spent by a transaction still in the mempool: not yet')
+  assert.equal(await again(FILL_SPENT), 'gone', 'its coin spent by another transaction in a block')
   assert.deepEqual(posted, ['live', 'taken', 'fee', 'gw', 'lost', FILL_REPLACING, FILL_SPENT])
+  // The re-post's back-off: a FILL read every minute for an hour is posted at minutes 0, 1, 3, 7, 15,
+  // 25, 35, 45, 55 of it; between posts, a 404 is 'unknown' and nothing is posted.
+  posted.length = 0
+  const at = []
+  for (let m = 0; m < 60; m++) { t = 1e9 + m * 60_000; const c = posted.length; await oc.status('d', 'taken'); if (posted.length > c) at.push(m) }
+  assert.deepEqual(at, [0, 1, 3, 7, 15, 25, 35, 45, 55])
+  // The explorer showing it starts the back-off over.
+  answers.d = { confirmed: false }; await oc.status('d', 'taken'); delete answers.d
+  const c = posted.length; await oc.status('d', 'taken')
+  assert.equal(posted.length, c + 1, 'shown, then lost again: posted at once')
   assert.equal(oc.balance(X), 7n)
 })
 
@@ -164,6 +177,15 @@ test('a FILL the node refuses is a refusal (nothing moved), one it already holds
   const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400050' })
   await assert.rejects(eng.confirm(q.choice, q.ticket), /refused/)
   assert.equal(eng.records()[0].state, 'failed')
+})
+
+test('a FILL whose first post the node refuses waits as sent: the take answers its txid; with no txid, or an explorer failing for itself, the error', async () => {
+  const { fillPostAnswer } = await import('./user-onchain.js')
+  for (const m of ['bad-txns-inputs-missingorspent', 'missing-inputs', 'min relay fee not met, 1 < 2'])
+    assert.equal(fillPostAnswer(new Error('broadcast failed: sendrawtransaction RPC error: {"code":-25,"message":"' + m + '"}'), 'ab'), 'ab', m)
+  assert.equal(fillPostAnswer(new Error('broadcast failed: txn-already-in-mempool'), 'ab'), 'ab')
+  assert.throws(() => fillPostAnswer(new Error('broadcast failed: sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}'), null), /refused/)
+  assert.throws(() => fillPostAnswer(new Error('fetch failed'), 'ab'), /fetch failed/)
 })
 
 test('an esplora that fails for itself is not the node refusing the FILL', async () => {
