@@ -264,3 +264,27 @@ test('History speaks of the explorer only from the second miss: its index lags a
   assert.match((await why(3, true, 'min relay fee not met, 1 < 2'))[0], /it answered: min relay fee not met, 1 < 2\. The wallet sends it again, and it is still on its way/)
   assert.match((await why(0, false))[0], /^The explorer does not show this payment yet\. It ends when a block holds it/)
 })
+
+test('the read from empty keeps the wallet as it was until its scan is complete, and keeps it when the scan fails', async () => {
+  const src = fn('async function rebuildFromEmpty(') + '\nthis.rebuild = rebuildFromEmpty; this.now = () => wollet;'
+  let release, failScan = false
+  const idb = []
+  const sb = run('var wollet = { old: true }, _cacheRestored = true, _cachePersisted = true;\n' + src, {
+    Wollet: class { constructor () { this.fresh = true } applyUpdate () {} }, network: {}, signer: { wpkhSlip77Descriptor: () => 'd', stakerPublicKey: () => 'k' },
+    stakingWollet: () => ({ fresh: true, applyUpdate () {} }),
+    client: { fullScan: () => new Promise((resolve, reject) => { release = () => (failScan ? reject(new Error('the explorer restarts')) : resolve({ u: 1 })) }) },
+    idbPut: async (k) => { idb.push(k) }, wolletKey: () => 'w', reapplyOwnTxs () {},
+  })
+  let p = sb.rebuild()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(sb.now().old, true, 'while the scan runs, every figure and send uses the wallet as it was')
+  assert.deepEqual(idb, [], 'and its cache is kept')
+  release(); await p
+  assert.equal(sb.now().fresh, true, 'swapped in once complete'); assert.equal(idb.length, 2, 'the cache dropped after')
+  // A scan that fails leaves the wallet as it was, its cache kept.
+  failScan = true
+  const before = sb.now(); idb.length = 0
+  p = sb.rebuild(); await new Promise((r) => setTimeout(r, 10)); release()
+  await assert.rejects(p, /restarts/)
+  assert.equal(sb.now(), before); assert.deepEqual(idb, [])
+})
