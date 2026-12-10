@@ -1350,30 +1350,32 @@
         <p class="sub" style="margin:0 0 12px">Staking locks tSEQ in a time-locked script to support the Sequentia network. Your stake weight equals the amount staked, so there's no benefit to a longer lock; the wallet uses the network's minimum lock.</p>
         <div class="field"><label class="lbl">Amount</label><input id="stAmount" class="mono" placeholder="0.0"></div>
         <div class="field"><label class="lbl">Pay the fee in</label><select id="stFeeAsset" style="width:100%"></select></div>
-        <button class="primary" id="btnStake" style="margin-top:14px">Review stake</button>
+        <button class="primary" id="btnStake" style="margin-top:14px" disabled>Review stake</button>
         <div class="status err" id="stakeErr"></div>
         <div class="kv" style="margin-top:12px"><span class="k">Minimum stake</span><span class="v" id="stMin">40,000 tSEQ</span></div>
-        <div class="kv"><span class="k">Lock</span><span class="v" id="stPeriod">about 30 days (43,200 blocks, the network minimum)</span></div>
-        <div class="kv"><span class="k">Then unbonding</span><span class="v">2,016 Bitcoin blocks (about two weeks)</span></div>
+        <div class="kv"><span class="k">Lock</span><span class="v" id="stPeriod">about 15 days (the network minimum)</span></div>
+        <div class="kv"><span class="k">Then taking it back</span><span class="v">about two weeks (2,016 Bitcoin blocks)</span></div>
         <div class="kv dev-only"><span class="k">Your staker key</span><span class="v" id="stPubkey">—</span></div>
       </div>
       <div class="card">
         <label class="lbl">Your stakes</label>
-        <p class="sub" id="stakeNote" style="margin:0 0 6px">Bonded from this wallet. Once a stake's lock has passed it can be unbonded: it stops counting as stake at once, and 2,016 Bitcoin blocks (about two weeks) later it can be claimed back into this wallet.</p>
+        <p class="sub" id="stakeNote" style="margin:0 0 6px">Staked from this wallet. Once a stake’s lock has passed, Take back stops it counting as stake at once, and about two weeks later (2,016 Bitcoin blocks) Return to wallet puts it back in your balance.</p>
         <div class="list" id="stakeList"><div class="muted">No stakes yet.</div></div>
       </div>
       <div class="card">
         <label class="lbl">Staking pool</label>
-        <p class="sub" style="margin:0 0 12px">A pool produces blocks on your behalf, so a stake too small to win blocks often, or a wallet you would rather keep closed, still earns. Your coins never move and the pool can never spend them: it is lent only the right to sign with your weight. You can take that back at any moment, without asking anyone.</p>
+        <p class="sub" style="margin:0 0 12px" id="poolCardNote">A pool makes blocks with your stake, so a stake too small to make blocks often, or a wallet you would rather keep closed, still earns. Your stake never moves and the pool can never spend it: it may only make blocks with your stake. Leaving the pool returns what the membership holds, less a network fee, and needs no one’s permission.</p>
         <div id="delegAlerts"></div>
         <div class="kv"><span class="k">Status</span><span class="v" id="delegStatus">Not delegating</span></div>
+        <div id="delegNext"></div>
         <div class="kv" id="delegPoolRow" style="display:none"><span class="k">Pool</span><span class="v mono" id="delegPool">—</span></div>
         <label class="lbl" style="margin-top:14px">Choose a pool</label>
         <p class="sub" style="margin:0 0 6px">"Pays out" is what each pool has committed, in public, to pay. A pool that has committed to nothing keeps every fee its blocks earn.</p>
         <div class="list" id="poolList"><div class="muted">Loading pools…</div></div>
-        <div class="field" style="margin-top:10px"><label class="lbl">Or paste a pool signer key</label><input id="delegSigner" class="mono" placeholder="66 hex characters"></div>
+        <div class="field" style="margin-top:10px"><label class="lbl">Or paste a pool’s key</label><input id="delegSigner" class="mono"></div>
+        <div class="sub" id="stakeRatesLine" style="display:none;margin-top:8px"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-          <button class="primary" id="btnDelegate">Delegate</button>
+          <button class="primary" id="btnDelegate">Join this pool</button>
           <button id="btnUndelegate" style="display:none">Leave this pool</button>
         </div>
         <div class="status err" id="delegErr"></div>
@@ -1914,6 +1916,8 @@ import { creditLines } from './lncredit.js';
 import { signMessage, verifyAddress } from './signmessage.js';
 import { accountDescriptors } from './descriptor.js';
 import * as stakeRecords from './stake-records.js';
+import * as idleStake from './idle-stake.js';
+import { STAKE_WORDS, poolName, formatDate, poolPayout } from './stake-words.js';
 import { mountLeaves, devModeOn, frozenSentence, servedPairs } from './leaves.js';
 import { REPORT_WORDS, REPORT_URL, createErrorLog, buildReport, refusal, sendReport, sentWords } from './problem-report.js';
 import { DEFAULT_WORDS, settleWords, arrivingRows, boardMinutes, roundMinutes, causeWhen, statedSeconds, BOARD_QUIET_MS, sendableNow, sendableAfterFreeing, feeFromRefusal, addressRoute, codeRoute, codeMost, arrivalMinutes, offboardOutcome, offboardEnds, offboardNewsText, heldAssetList, vestingShort, homeSummary, homeOnWay, homeHours, receiveCodeRetry, treeSendMax, amountFits, moveOutMinutes, arrivingSyncDue } from './default-arca.js';
@@ -2017,20 +2021,38 @@ function queued(label, fn){
 }
 const STAKES = 'swk.sequentia.stakes';   // [{pubkey,csv,period,atoms,txid,time}]
 const OAMP_XFERS = 'swk.sequentia.oampTransfers';   // [{asset,ticker,precision,recipient_aid,atoms,txid,time,confirmed,blockHash,anchorDepth}] (WW-6)
-// The network's minimum stake lock: a height-based CSV of 43,200 blocks. Consensus judges a
-// height-based lock as that many 30-second slots (15 days, pos.cpp PosStakeLockSeconds), so no
-// shorter one stakes; the chain makes a block a minute, so it lasts about 30 days. Bonding
-// longer earns nothing (stake weight is the amount, not the lock), so the wallet always uses it.
-const STAKE_CSV = 43200;
-const STAKE_PERIOD_LABEL = 'about 30 days (43,200 blocks, the network minimum)';
+// The network's minimum stake lock, in time: 2,532 units of 512 seconds (stake-records.js
+// TIME_CSV), as Ambra bonds. Consensus judges a lock as seconds against the unbonding period of
+// 43,200 slots of 30 seconds, 15 days (pos.cpp PosStakeLockSeconds, PosRequiredUnbondingSeconds),
+// so one unit less never stakes. A height lock of 43,200 blocks is judged the same 15 days but
+// lasts about 30 at a block a minute; stakes bonded with it are still found, shown with their
+// own lock, and taken back. Bonding longer earns nothing (stake weight is the amount, not the
+// lock), so the wallet always uses the minimum.
+const STAKE_CSV = stakeRecords.TIME_CSV;
+const STAKE_PERIOD_LABEL = 'about 15 days (the network minimum)';
+const HEIGHT_PERIOD_LABEL = 'about 30 days (43,200 blocks)';
+// A stake's lock, in words, from its own CSV.
+function stakePeriod(csv){
+  if(Number(csv)===STAKE_CSV) return STAKE_PERIOD_LABEL;
+  if(Number(csv)===stakeRecords.HEIGHT_CSV) return HEIGHT_PERIOD_LABEL;
+  if(stakeRecords.isTimeCsv(csv)) return `about ${Math.round(stakeRecords.csvSeconds(csv)/86400)} days (a time lock)`;
+  return `${Number(csv).toLocaleString('en-US')}-block lock`;
+}
 // The height from which the testnet signs stake record spends the
 // second-generation way (the node's consensus.pos_records_v2_height for the
 // testnet in src/chainparams.cpp). SWK carries the same value for this network;
 // passing it keeps the wallet's choice visible where it is made.
 const POS_RECORDS_V2_HEIGHT = 163000;
+// The height from which this network's nodes drop a record that waits past the expiry signed into
+// its statement: the node's consensus.pos_stake_auth_height for the testnet in src/chainparams.cpp
+// (the extension's STATEMENT_RULE_HEIGHTS.testnet carries the same value). Until it is known, the
+// wallet promises no time by which a waiting record is dropped, and keeps a record that may have
+// been sent waiting past its expiry. Set in the same release as the node's height.
+const STAKE_AUTH_HEIGHT = null;
 // A private regtest chain instead of the testnet, for the drives in tooling/ only: a drive sets
-// window.SEQ_DEV_CHAIN = { policyAsset, genesis, recordsV2Height } before the page loads, and the
-// wallet's network, its policy asset and the height stake records change signing at follow it.
+// window.SEQ_DEV_CHAIN = { policyAsset, genesis, recordsV2Height, unbondDepth, stakeAuthHeight } before the page loads,
+// and the wallet's network, its policy asset, the height stake records change signing at and the
+// Bitcoin depth an unbonded stake waits before its claim follow it.
 // The deployed page never sets it (docs/ARCHITECTURE.md, "Configuration globals").
 const DEV_CHAIN = (typeof window!=='undefined' && window.SEQ_DEV_CHAIN && window.SEQ_DEV_CHAIN.genesis) ? window.SEQ_DEV_CHAIN : null;
 // Bitcoin blocks an unbonding output waits, past the anchor of the block that
@@ -2401,11 +2423,16 @@ async function fetchFeeInfo(){
   try{ const r = await fetch('/congestion'); if(r.ok) _congestion = await r.json(); }catch{}
   try{ populateFeeAssets(); }catch{}
 }
+// This session's first successful read of the network's fee rates. Until it, no staking step is
+// built (stake-records.js requireRates): the rates kept from an
+// earlier visit (swk.feeRatesCache) can be stale either way. The Stake tab says so, and offers to
+// read them again when a read fails.
+let FEE_RATES_READ = false, FEE_RATES_FAILED = false;
 async function fetchFeeRates(){
   try{
     // /feerates = getfeeexchangerates: the node's effective acceptance set {("bitcoin"|hex): rate},
     // i.e. static + non-stale dynamic. tSEQ (policy) is keyed "bitcoin" and is the reference unit.
-    const d = await fetch('/feerates').then(r=>r.json());
+    const d = await fetch('/feerates').then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); });
     const ref = d.bitcoin;                            // policy/tSEQ reference rate (a number) — or ABSENT
     const map={};
     // tSEQ (policy) is NOT privileged. It enters feeRates from the feed's reference value, keyed
@@ -2429,7 +2456,16 @@ async function fetchFeeRates(){
     // stale (only the assets priced at first paint — often just tSEQ). Refresh both pickers now.
     try{ populateFeeAssets(); }catch{}
     try{ populateIssueFeeAssets(); }catch{}
-  }catch(e){ console.warn('[feerates] fetch failed:', e?.message??e); }   // keep last-good rates on a transient failure (mirrors loadPrices)
+    const first = !FEE_RATES_READ;
+    FEE_RATES_READ = true; FEE_RATES_FAILED = false;
+    try{ renderStakingGate(); }catch{}
+    if(first) try{ stakingRatesArrived(); }catch{}
+    return true;
+  }catch(e){
+    console.warn('[feerates] fetch failed:', e?.message??e);
+    if(!FEE_RATES_READ){ FEE_RATES_FAILED = true; try{ renderStakingGate(); }catch{} }
+    return false;
+  }   // keep last-good rates on a transient failure (mirrors loadPrices)
 }
 // The published rate (atoms-of-asset per reference unit) the tx must build its fee with.
 // There is NO 1:1 fallback: a fabricated rate produces a wrong fee, so an unpriced asset is
@@ -4301,7 +4337,7 @@ function holdOnlyTab(){
 async function boot(){
   if(!(await holdOnlyTab())){
     show('boot', false);
-    const c=el('div','card'); c.style.cssText='max-width:560px;margin:40px auto';
+    const c=el('div','card'); c.style.cssText='max-width:560px;margin:40px auto;width:calc(100% - 32px);box-sizing:border-box';
     c.appendChild(el('label','lbl','The wallet is open in another tab'));
     c.appendChild(el('div','sub','Use that tab, or close it and reload this one.'));
     document.body.appendChild(c);
@@ -4325,11 +4361,21 @@ async function boot(){
   if(saved) await openWallet(saved, seedKind()); else views('welcome');
 }
 
+// The wallet, built with its signer's own staking key, so the coins at the staking address are its
+// own (counted by balance(), spent by an ordinary send), and checked against that signer: a wrong
+// key would have it count coins its signer cannot spend. A kit without checkStakingKey has none.
+function stakingWollet(){
+  const w = new Wollet(network, signer.wpkhSlip77Descriptor(), signer.stakerPublicKey());
+  if(typeof w.checkStakingKey === 'function') w.checkStakingKey(signer);
+  return w;
+}
 function buildWollet(phrase, kind){
   const p = phrase.trim().replace(/\s+/g,' ');
   // An Electrum signer's descriptor is already at its m/0' account.
   signer = kind === ELECTRUM_SEGWIT ? Signer.fromElectrumSeed(p, '', network) : new Signer(new Mnemonic(p), network);
-  wollet = new Wollet(network, signer.wpkhSlip77Descriptor());
+  wollet = stakingWollet();
+  // Another wallet opened on this page starts with nothing read or said about pools.
+  try{ STAKING = { state: 'unknown' }; DELEG = null; STAKE_NOTICES.key = null; STAKE_NOTICES.list = []; }catch{}
   btcInit(phrase, kind);   // same keychain drives the Bitcoin testnet4 side
 }
 
@@ -4378,6 +4424,13 @@ async function idbPut(key,val){ try{ const db=await idbOpen(); await new Promise
 // hour and re-apply after each applyUpdate those the scan did not return: corrective when it
 // missed them, and never a transaction the wollet already holds (own-txs.js).
 const _ownTxRing = [];   // [{hex, at}]
+// Every coin the wallet's balance counts, the staking address's included (the wallet is built with
+// the staking key): for a figure beside balance(), and for what the kit itself signs. A flow that
+// signs a coin itself from its derivation (sites, restricted assets, coinjoin, covenant fills) reads
+// wollet.utxos() instead, which lists only the descriptor's coins.
+function spendableCoins(){
+  return typeof wollet.spendableUtxos === 'function' ? wollet.spendableUtxos() : wollet.utxos();
+}
 // The transaction a finalized PSET carries. Wollet.finalize answers a Pset, and applyTransaction
 // takes a Transaction: handed the Pset, it threw (swallowed by its catch) and noteOwnTx dropped the
 // Pset's base64 as not hex, so no send recorded its own spends and the next one, built before a
@@ -4458,7 +4511,7 @@ async function refreshScanCacheBase(){
     // client is the only thing it would contend for, so queueing it bought nothing and held every
     // queued operation (a send's Confirm & sign included) behind a whole extra scan.
     const c2 = new EsploraClient(network, ESPLORA, false, 4, false);
-    const w2 = new Wollet(network, signer.wpkhSlip77Descriptor());
+    const w2 = stakingWollet();
     const u2 = await c2.fullScan(w2);
     end();
     if (!u2) return;
@@ -8164,13 +8217,15 @@ let _scannedOnce = false;   // false until the first live scan completes; gates 
 async function rebuildAfterReorg(e){
   console.warn('[sync] the chain went back below this wallet, rebuilding from empty:', e?.message??e);
   await rebuildFromEmpty();
+  // The pool notes are read again now: each reading derives a note's ending from the chain (readStaking).
+  setTimeout(() => { readStaking().catch(()=>{}); }, 0);
 }
 // The wallet read again from empty, then the page's own sends on top. It is read into a wallet of its
 // own and put in place only once that read is complete, and only then is the scan cache dropped:
 // until then every figure and every send uses the wallet as it was, and a read that fails leaves it
 // as it was. Runs inside the sync's queued turn.
 async function rebuildFromEmpty(){
-  const w = new Wollet(network, signer.wpkhSlip77Descriptor());
+  const w = stakingWollet();
   const u = await client.fullScan(w);
   if(u) w.applyUpdate(u);
   try { reapplyOwnTxs(w); } catch {}
@@ -8251,7 +8306,48 @@ let _onchainSeen = null;   // the on-chain balance the last sync read, to board 
 // Spendable balance (atoms) of an asset for the Send tab: BTC parent-chain or a Sequentia asset.
 function availableFor(hex){ if(hex==='BTC') return ((typeof btcBalance!=='undefined' && btcBalance) ? btcBalance : 0n) + (btcArkPays() ? btcArk.figures().spendable : 0n);
   if(isOampAsset(hex)) return (oampBalances[oampId(hex)]?.atoms) || 0n;
-  const b=balObj(); return BigInt(b[hex]||0n) - (chainUnconfirmed().get(hex) || 0n); }
+  let n=0n; for(const u of sendCoins(hex)) n+=BigInt(u.unblinded().value()); return n; }
+// The wallet's coins of an asset on the chain that a payment can spend now: those in a block, and
+// the wallet's own change that is not in a block yet. A payment from someone else that is not in a
+// block yet is left out, in every mode: its sender can still replace it, which would undo a payment
+// built on it. The Send row's figure is their sum (availableFor), and Max of tSEQ drains exactly
+// these coins (buildSendPset), so the figure, what Max fills and the review are one number.
+function sendCoins(hex){
+  const own=ownUnconfirmed();
+  const out=[];
+  for(const u of spendableCoins()){
+    if(u.unblinded().asset().toString()!==hex) continue;
+    if(u.height()==null && !own(u.outpoint().txid().toString())) continue;
+    out.push(u);
+  }
+  return out;
+}
+// Whether a transaction not in a block yet is the wallet's own, so that nobody else can replace it:
+// every input is a coin of the wallet, and each of those coins is in a block or comes from such a
+// transaction of the wallet's, all the way down to a block. A swap, or any transaction with someone
+// else's input, is not: the other side can still replace it. -> (txid) => boolean
+function ownUnconfirmed(){
+  const txs=new Map();
+  try{ for(const t of wollet.transactions()) txs.set(t.txid().toString(), t); }catch{}
+  const known=new Map();
+  const own=(id, depth)=>{
+    if(known.has(id)) return known.get(id);
+    known.set(id, false);
+    const t=txs.get(id);
+    let ok=!!t && depth<100;
+    try{
+      const ins=ok ? t.inputs() : [];
+      ok = ok && ins.length>0;
+      for(const i of ins){
+        const o=i.get();
+        if(!o || (o.height()==null && !own(o.outpoint().txid().toString(), depth+1))){ ok=false; break; }
+      }
+    }catch{ ok=false; }
+    known.set(id, ok);
+    return ok;
+  };
+  return (id)=>own(id, 0);
+}
 // Default mode: a payment someone else made to the wallet's address on the chain that is not in a
 // block yet. It is not the wallet's until it is (its sender can still replace it), so it is in no
 // figure that can be spent: the balance says it is arriving, in about a minute (a block), and
@@ -8260,12 +8356,11 @@ function availableFor(hex){ if(hex==='BTC') return ((typeof btcBalance!=='undefi
 function chainDeposits(){
   const out=[];
   if(!wollet || devMode()) return out;
-  const own=new Set();
-  try{ for(const t of wollet.transactions()){ if(Object.values(t.balance().toJSON()).some(v=>BigInt(v)<0n)) own.add(t.txid().toString()); } }catch{}
-  try{ for(const u of wollet.utxos()){
+  const own=ownUnconfirmed();
+  try{ for(const u of spendableCoins()){
     if(u.height()!=null) continue;
     const op=u.outpoint(), id=op.txid().toString();
-    if(own.has(id)) continue;
+    if(own(id)) continue;
     const st=u.unblinded();
     out.push({ asset:st.asset().toString(), atoms:BigInt(st.value()), leaf_id:'chain:'+id+':'+op.vout(), txid:id });
   } }catch{}
@@ -8367,8 +8462,9 @@ const _splitOpen = new Set();
 // counts in the token's figure and in the headline, in both modes; a stake claimed back is in
 // the wallet again and counted there. Read from what the Stake tab last found on the chain.
 function stakedAtoms(){
-  let n=0n, states=null, deleg=null;
-  try{ states=STAKE_STATES; deleg=DELEG; }catch{ /* read before the stake module's state exists */ }
+  let n=0n, states=null, S=null;
+  // A reading that could not be made changes no figure: the last one that was made counts.
+  try{ states=STAKE_STATES; S=keptReading() || STAKING; }catch{ /* read before the stake module's state exists */ }
   let st; try{ st=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ st=[]; }
   for(const s of st){
     const state = states && states.get(s.txid);
@@ -8376,7 +8472,13 @@ function stakedAtoms(){
     if(['claimed','claiming','left','unknown'].includes(state.state)) continue;
     n += BigInt((state.unbonding && state.unbonding.value) || (state.stake && state.stake.value) || s.atoms || 0);
   }
-  if(deleg && deleg.atoms!=null) n += BigInt(deleg.atoms);
+  // The membership, except while it is being left: the leave's returned coin is in the balance then.
+  if(S && S.record && S.state!=='leaving' && S.record.atoms!=null) n += BigInt(S.record.atoms);
+  // A record of this key waiting for the network holds its coin until it is mined or dropped.
+  if(S && S.waiting && S.waiting.atoms!=null && !S.waiting.unseen) n += BigInt(S.waiting.atoms);
+  // Coins at the staking address (an unfinished join's, a payout, anyone's payment) are the wallet's
+  // own coins: the wallet is built with the staking key, so its balance counts them, and nothing is
+  // added here.
   return n;
 }
 // What of an asset vests later (a vesting allocation, leaves.js vesting): part of its figure and the
@@ -9657,6 +9759,12 @@ async function sendVsize(hex){
       return btcVbytes(built.inputs, built.changeIndex!=null ? [...dests, null] : dests);
     }
     if(rows.some(r=>isOampAsset(r.asset))) return null;
+    // Max of tSEQ (a drain): the fee line shows the drain's own fee, the one the review shows,
+    // given as the size that fee pays for at the rate chosen.
+    if(hex===POLICY_HEX && sendFee && sendFee.perKvb>0 && rows.some(r=>r.drain && r.asset===POLICY_HEX)){
+      const fee=drainFee(buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }));
+      if(fee>0n) return (Number(fee) - 0.5) * 1000 / sendFee.perKvb;
+    }
     const p=buildSendPset(rows, { hex, unitsPerVb: 0 });
     return p.extractTx().bytes().length + 27 * Math.max(1, p.inputs().length);   // + a P2WPKH witness per input
   }catch{ return null; }
@@ -9809,7 +9917,18 @@ async function fillMax(r){
       else {
       // Another operator's code: the Ark pays it with a fee Max can't size yet.
       if(!inTree && max<=0n && tree>0n) throw new Error(DEFAULT_WORDS.maxArkElsewhere);
-      if(!inTree && sendFee && sendFee.hex===hex && !isOampAsset(hex)){
+      if(!inTree && sendFee && sendFee.hex===hex && hex===POLICY_HEX && $('recipients').children.length===1 && !isConfidentialAddress(r.querySelector('.raddr').value)){
+        // Max of tSEQ, its fee in tSEQ, the only row, to an address in the clear: the kit's drain
+        // of the coins the row counts (sendCoins), all of them in and no change out. The amount
+        // shown is what the drain pays this address, the row's figure less the fee; the review
+        // shows the same.
+        const addr=r.querySelector('.raddr').value.trim();
+        if(!addr) throw new Error('enter the address first, so the fee can be sized');
+        const rows=[{ addr, asset:hex, amtS:'1', ref:null, drain:true }];
+        max = drainedAtoms(buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }), addr);
+        r._drainFor = { addr, amtS: fmtAtoms(max, m.precision).replace(/,/g,'') };
+      }
+      else if(!inTree && sendFee && sendFee.hex===hex && !isOampAsset(hex)){
         // Size the transaction with every coin of the asset in it, then take its fee off.
         const addr=r.querySelector('.raddr').value.trim();
         if(!addr) throw new Error('enter the address first, so the fee can be sized');
@@ -9911,6 +10030,42 @@ function addRecipientRow(){
   assetChooser(rsel);
   updateFeeForSendType();
 }
+// The fee a built payment pays in tSEQ: its fee output.
+function drainFee(pset){
+  let n=0n;
+  for(const o of pset.outputs()){ try{ if(o.scriptPubkey().toString()==='' && o.asset().toString()===POLICY_HEX) n+=BigInt(o.amount()); }catch{} }
+  return n;
+}
+// Said in a review whose Max amount was read again (the wallet's coins or the fee changed since Max).
+const MAX_CHANGED = 'The amount changed since you pressed Max, because the wallet\u2019s coins or the fee changed. It is still all of it, less the fee.';
+// What a drained payment pays its address: the tSEQ of the outputs to that address's script.
+function drainedAtoms(pset, addr){
+  const spk = new Address(addr).scriptPubkey().toString();
+  let n = 0n;
+  for(const o of pset.outputs()){
+    try{ if(o.scriptPubkey().toString()===spk && o.asset() && o.asset().toString()===POLICY_HEX) n += BigInt(o.amount()); }catch{}
+  }
+  if(n<=0n) throw new Error('nothing left to send after the fee');
+  return n;
+}
+// A drain row whose payment is no longer its field's figure: the field and the drain mark take what
+// it pays now (`reviewRows`, read from the built payment). -> whether any field changed.
+function refillDrains(rows, reviewRows){
+  let changed=false;
+  rows.forEach((r, i)=>{
+    if(!r.drain) return;
+    const now=fmtAtoms(reviewRows[i].atoms, sendPrecision(r.asset)).replace(/,/g,'');
+    if(now===r.amtS) return;
+    for(const el of $('recipients').children){
+      const d=el._drainFor;
+      if(!d || d.addr!==r.addr || d.amtS!==r.amtS) continue;
+      const amt=el.querySelector('.ramt'); amt.value=now; d.amtS=now; r.amtS=now; changed=true;
+    }
+  });
+  // The fee line under the row follows the payment it now describes.
+  if(changed){ try{ sendFeeResize(); }catch{} }
+  return changed;
+}
 function collectRows(){
   const out=[];
   for(const r of $('recipients').children){
@@ -9922,7 +10077,9 @@ function collectRows(){
     // Preserve the ⇄ reference-input details so the review can show "typed X REF -> sending Y TICKER".
     const ref = (amtInput && amtInput._refMode && (amtInput.value||'').trim())
       ? { typed:(amtInput.value||'').trim(), ccy:(amtInput._refCcy||REF) } : null;
-    out.push({addr, amtS, asset, ref});
+    // Still the Max it was (same address and amount, tSEQ, the only row): sent as the kit's drain.
+    const d=r._drainFor, drain = !!d && asset===POLICY_HEX && d.addr===addr && d.amtS===amtS && $('recipients').children.length===1;
+    out.push(drain ? {addr, amtS, asset, ref, drain} : {addr, amtS, asset, ref});
   }
   return out;
 }
@@ -9998,7 +10155,7 @@ async function confidentialReview(r, reset){
 function otherConfidentialCoins(hex){
   const out=[];
   try{
-    for(const u of wollet.utxos()){
+    for(const u of spendableCoins()){
       const sec=u.unblinded();
       if(!sec.isExplicit || sec.isExplicit()) continue;
       const a=sec.asset().toString();
@@ -10022,7 +10179,7 @@ function buildConfidentialPset(addr, h, a, own, others){
       // Every coin of the asset paid, and those confidential coins of the others, so that they are
       // spent in full to the wallet's own address.
       const mine=[];
-      for(const u of wollet.utxos()){ try{ if(u.unblinded().asset().toString()===h) mine.push(u.outpoint()); }catch{} }
+      for(const u of spendableCoins()){ try{ if(u.unblinded().asset().toString()===h) mine.push(u.outpoint()); }catch{} }
       b = b.setWalletUtxos([...mine, ...others.map(o=>o.outpoint)]);
     }
   }
@@ -10037,6 +10194,10 @@ function buildSendPset(rows, fee){
     const sats=parseAtoms(r.amtS, sendPrecision(r.asset));
     if(sats<=0n) throw new Error('amount must be greater than zero');
     const assetId = r.asset===POLICY_HEX ? POLICY : new AssetId(r.asset);
+    // Max of tSEQ, its fee in tSEQ (fillMax): the coins the row counts go in, and no other (the kit
+    // spends exactly the coins it is handed), and all of it, less the fee, goes to this address,
+    // with no change (no confidential change, no change too small to relay).
+    if(r.drain && r.asset===POLICY_HEX){ b = b.setWalletUtxos(sendCoins(POLICY_HEX).map(u=>u.outpoint())).drainLbtcWallet().drainLbtcTo(a); continue; }
     // Sequentia default addresses are non-confidential (tb1…): lwk only accepts
     // those via addExplicitRecipient. Confidential (tsqb1…) go through the blinded path.
     if(a.isBlinded()) b = r.asset===POLICY_HEX ? b.addLbtcRecipient(a, sats) : b.addRecipient(a, sats, assetId);
@@ -10119,7 +10280,9 @@ async function takeHomeDialog(){
 
 function modalRows(rows){
   const m=el('div','modal'); const c=el('div','card');
-  c.appendChild(el('label','lbl', rows.title));
+  const t=c.appendChild(el('label','lbl', rows.title));
+  // A title that names an amount or a pool keeps its own case: "tSEQ" and "Pool 03b01673", never capitals.
+  if(rows.plain){ t.style.textTransform='none'; t.style.letterSpacing='normal'; t.style.fontSize='14px'; }
   for(const [k,v] of rows.kv){ const d=el('div','kv'); d.appendChild(el('span','k',k)); d.appendChild(el('span','v',v)); c.appendChild(d); }
   const act=el('div','row'); act.style.marginTop='16px';
   const ok=el('button','primary','Confirm & sign'); const no=el('button','ghost','Cancel');
@@ -10289,7 +10452,10 @@ async function reviewBroadcast(pset, title, onDone, feeAssetHex, review, beforeS
       if(onDone) onDone(txid); await sync();
     }catch(e){
       if(e && e.settled){ st.className='status ok'; st.textContent=e.message; return; }   // nothing signed: the rescue is no longer needed
-      st.className='status err'; st.textContent='Failed: '+prettyErr(e); ok.disabled=false;
+      // The way out refused because the network holds an earlier pool step that spends these coins
+      // (the rule's R6): R5's sentence.
+      const held = isWayOut(review) && stakeRecords.answerClass(e).kind==='conflict';
+      st.className='status err'; st.textContent = held ? STAKE_WORDS.earlierHeld : 'Failed: '+prettyErr(e); ok.disabled=false;
     }
   };
 }
@@ -11126,13 +11292,18 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       const pset = buildSendPset(rows, { hex: faHex, unitsPerVb: sendFee ? sendFee.unitsPerVb : 0 });
       endBuild();
       // Structured review rows (recipient, resolved atoms, asset, ⇄ ref details) — never blind-sign.
-      const reviewRows = rows.map(r=>({ addr:r.addr, atoms:parseAtoms(r.amtS, sendPrecision(r.asset)), hex:r.asset, ref:r.ref }));
+      // A drained row shows what the drain pays, read from the transaction itself.
+      const reviewRows = rows.map(r=>({ addr:r.addr, atoms: r.drain ? drainedAtoms(pset, r.addr) : parseAtoms(r.amtS, sendPrecision(r.asset)), hex:r.asset, ref:r.ref }));
+      // Max read again: when what the drain pays is no longer the field's figure (a payment came
+      // into a block, a coin was spent, the fee moved), the field takes it and the review says so,
+      // so the field, the review and the payment are one number when it is confirmed.
+      const maxAgain = refillDrains(rows, reviewRows) ? [['', MAX_CHANGED]] : [];
       // Default mode says plainly what a payment to a confidential address does not hide (#585).
       const seen = !devMode() && rows.some(r=>isConfidentialAddress(r.addr)) ? [['', DEFAULT_WORDS.confidentialSeen]] : [];
       // Default mode: one asset reads as the contract's review (reviewBroadcast `plain`).
       const one = new Set(reviewRows.map(r=>r.hex)).size===1 ? reviewRows : null;
       const plain = one ? { amt: fmtAmount(one.reduce((n,r)=>n+r.atoms, 0n), assetMeta(one[0].hex).precision||0), ticker: assetMeta(one[0].hex).ticker } : null;
-      await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, faHex, {rows:reviewRows, feeAssetHex:faHex, extra:[...byAddressNote(false), ...seen], plain});
+      await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, faHex, {rows:reviewRows, feeAssetHex:faHex, extra:[...maxAgain, ...byAddressNote(false), ...seen], plain});
     }
   }catch(e){ $('sendErr').textContent=plainErr(e); }
   finally{ btn.disabled=false; btn.textContent=label; } };
@@ -11221,7 +11392,10 @@ $('btnBurn').onclick=()=>busyButton($('btnBurn'), async()=>{ $('raErr').textCont
   }catch(e){ $('raErr').textContent=plainErr(e); } });
 
 $('btnReveal').onclick=()=>{ $('seedReveal').textContent=localStorage.getItem(KEY)||''; show('seedReveal'); $('btnReveal').classList.add('hide'); };
-$('btnLock').onclick=()=>{ if(confirm('Remove this wallet from the browser? Make sure you have your recovery phrase.')){ localStorage.removeItem(KEY); localStorage.removeItem(SEED_KIND_KEY); location.reload(); } };
+$('btnLock').onclick=()=>{ if(confirm('Remove this wallet from the browser? Make sure you have your recovery phrase.')){
+  // What the staking steps noted for this wallet's key goes with it (stake-records.js forgetStakeNotes).
+  try{ stakeRecords.forgetStakeNotes(localStorage, signer.stakerPublicKey()); }catch{}
+  localStorage.removeItem(KEY); localStorage.removeItem(SEED_KIND_KEY); location.reload(); } };
 
 // ---------- history ----------
 // One History for everything: each source (Bitcoin, Sequentia, Lightning, restricted transfers)
@@ -11564,6 +11738,7 @@ function renderHistory(){
   // under a row with the order's totals, opened with a click. swapGroups names them.
   const groups=swapGroups(ordered), boxes=new Map();
   const devRows = devMode();
+  let stakeSteps = new Map(); try{ stakeSteps = stakeTxIds(); }catch{}
   for(const r of ordered){
     const txid=r.txid, k=kinds[txid];
     // Default mode shows one row a payment: a speed-up is part of the payment it sped up.
@@ -11595,7 +11770,16 @@ function renderHistory(){
     // Rescues act on the live wollet, so they are offered only once this session has synced.
     let tipNow = 0; try{ tipNow = wollet.tip().height(); }catch{}
     const fresh = _sentAtTip.has(txid) && tipNow <= _sentAtTip.get(txid);
-    if(!devRows && !r.height && spedUp.has(txid)) mid.appendChild(statusHelp('sub', SPEED_WORDS.spedUp));
+    // A pool step's transaction says where the step stands (stakeRowWords) and offers nothing,
+    // except Speed up for a waiting leave in developer mode (default mode speeds it up by itself).
+    if(!r.height && stakeSteps.has(txid)){
+      mid.appendChild(statusHelp('sub unconf', stakeRowWords(txid, stakeSteps.get(txid))));
+      if(devRows && live && !spedUp.has(txid) && stakeSteps.get(txid)==='leave'){
+        const x=el('button','ghost','Speed up'); x.style.cssText='padding:4px 10px;font-size:12px;margin-top:6px'; x.onclick=()=>cpfpDialog(txid);
+        mid.appendChild(x);
+      }
+    }
+    else if(!devRows && !r.height && spedUp.has(txid)) mid.appendChild(statusHelp('sub', SPEED_WORDS.spedUp));
     // Default mode: a payment received on the chain is in the balance, and can be sent and traded,
     // from the moment it is in a block; until then its row says it is arriving, and when.
     else if(!devRows){ if(_depositTx.has(txid)) mid.appendChild(statusHelp('sub unconf', DEFAULT_WORDS.rowArriving+' · '+DEFAULT_WORDS.arrivingSoon)); }
@@ -11707,6 +11891,7 @@ function spendingWords(by, height, own){
 // about it and about the next block. An explorer that does not show it says nothing about whether a
 // block will take it in (its index can lag, or its node can have lost it while others hold it).
 async function whyWaiting(r){
+  if(stakeNoteTxids().includes(r.txid)) return [stakeRowWords(r.txid)];
   let tx=null;
   try{ const q=await fetch(ESPLORA+'/tx/'+r.txid); if(q.status===404) return ['The explorer does not show it right now.']; if(q.ok) tx=await q.json(); }catch{}
   const vsize = tx && tx.weight ? Math.ceil(tx.weight/4) : 0;
@@ -11864,6 +12049,14 @@ function addOneRecipient(b, addrStr, assetHex, amtStr){
   if(a.isBlinded()) return assetHex===POLICY_HEX ? b.addLbtcRecipient(a, sats) : b.addRecipient(a, sats, assetId);
   return b.addExplicitRecipient(a, sats, assetId);
 }
+// A pool step's transaction is never replaced from here (stakeTxIds): the record would leave the
+// network and none be made. Nor is a child built on a record or a join's payment, which could spend
+// the coin the record spends; a waiting leave may be hurried by a child of the coin it returns
+// (`child`), which takes nothing out.
+function refuseStakeTx(txid, child = false){
+  const kind = stakeTxIds().get(txid);
+  if(kind && !(child && kind==='leave')) throw new Error(kind==='leave' ? STAKE_WORDS.leaveNoReplace : stakeRowWords(txid, kind));
+}
 // What the rescue dialogs know about a stuck transaction: its size, the fee it pays and in which
 // asset, read from the wallet's own copy. The size comes from SWK's CPFP estimate, which is
 // target × (parent + 1100) / 1100, solved for the parent.
@@ -11955,7 +12148,7 @@ function replaceDialog(txid){ return rbfDialog(txid, true); }
 // takes new recipient, amount and asset. Either way the new transaction must pay more than the one
 // it replaces, and the dialog says what both pay.
 function rbfDialog(txid, replace){
-  let stuck; try{ stuck = stuckTx(txid); }catch(e){ toast(prettyErr(e)); return; }
+  let stuck; try{ refuseStakeTx(txid); stuck = stuckTx(txid); }catch(e){ toast(prettyErr(e)); return; }
   const m = el('div','modal'), c = el('div','card');
   c.appendChild(el('label','lbl', replace ? 'Replace transaction (RBF)' : 'Replace with a higher fee (RBF)'));
   c.appendChild(el('div','sub', replace
@@ -12011,6 +12204,7 @@ function rbfDialog(txid, replace){
 async function doRbf(txid, fee, target){
   try{
     await afterRecordedSpends();
+    refuseStakeTx(txid);
     await stillUnconfirmed(txid);
     if(target){
       if(!target.addr) throw new Error('enter a recipient address');
@@ -12030,7 +12224,7 @@ async function doRbf(txid, fee, target){
 // the asset the parent paid in, so a parent stuck on an asset no producer prices is replaced, not
 // accelerated.
 function cpfpDialog(txid){
-  let stuck; try{ stuck = stuckTx(txid); }catch(e){ toast(prettyErr(e)); return; }
+  let stuck; try{ refuseStakeTx(txid, true); stuck = stuckTx(txid); }catch(e){ toast(prettyErr(e)); return; }
   // The child's size, from a draft of the child itself in the asset that will pay: SWK's estimate
   // assumes a confidential child and made an explicit one overpay several times over, and a fee in
   // another asset than the spent output's adds an input and a change output.
@@ -12085,6 +12279,7 @@ function cpfpDialog(txid){
 async function doCpfp(parentTxid, fee){
   try{
     await afterRecordedSpends();
+    refuseStakeTx(parentTxid, true);
     await stillUnconfirmed(parentTxid);
     const b = applyFeeUnits(wollet.cpfpOf(new Txid(parentTxid)), fee.hex, fee.units);
     await reviewBroadcast(b.finish(wollet), 'Speed up (child pays for parent)', null, fee.hex,
@@ -12106,8 +12301,8 @@ async function autoSpeedSeq(rows){
   try{
     let tip = 0; try{ tip = wollet.tip().height(); }catch{}
     if(!(tip > 0)) return;
-    const kinds = txKinds(), book = seqSpedBook();
-    const waiting = rows.filter(r=>!r.height && (r.type==='outgoing'||r.type==='incoming'||r.type==='self') && !(kinds[r.txid] && kinds[r.txid].kind==='speedup')).map(r=>r.txid);
+    const kinds = txKinds(), book = seqSpedBook(), steps = stakeTxIds();
+    const waiting = rows.filter(r=>!r.height && (r.type==='outgoing'||r.type==='incoming'||r.type==='self') && !(kinds[r.txid] && kinds[r.txid].kind==='speedup') && (!steps.has(r.txid) || steps.get(r.txid)==='leave')).map(r=>r.txid);
     for(const id of dueNow(book, waiting, tip)){
       const e = book[id];
       try{
@@ -12142,31 +12337,30 @@ const BLOCK_SECONDS = 60;
 function stakeLine(s, st){
   // The lock from the stake's own CSV, not the words stored with it when it was bonded. A stake
   // another wallet of this phrase made (Ambra bonds with a time lock) is shown the same way.
-  const lock = Number(s.csv)===STAKE_CSV ? STAKE_PERIOD_LABEL
-    : stakeRecords.isTimeCsv(s.csv) ? `about ${Math.round(stakeRecords.csvSeconds(s.csv)/86400)} days (a time lock, the network minimum)`
-    : `${Number(s.csv).toLocaleString()}-block lock`;
-  const base = `${lock} · bonded ${new Date(s.time).toLocaleDateString()}`;
+  const lock = stakePeriod(s.csv);
+  const base = `${lock} · bonded ${formatDate(s.time)}`
+    + (s.withdraw && st && st.state==='bonded' ? ' · '+idleStake.IDLE_WORDS.reminderSet : '')
+    + (s.withdraw && st && st.state==='unbondable' ? ' · '+idleStake.IDLE_WORDS.reminderDue : '');
   if(!st) return base;
   switch(st.state){
     case 'bonded': {
       if(st.maturesAtTime!==undefined){
         if(st.maturesAtTime==null) return base;
         const left = Math.max(0, st.maturesAtTime - (st.tipTime||0));
-        return `${base} · can be unbonded from ${new Date(st.maturesAtTime*1000).toLocaleDateString()} (about ${Math.ceil(left/86400)} days)`;
+        return `${base} · ${STAKE_WORDS.lockedUntilDate(formatDate(st.maturesAtTime*1000), Math.ceil(left/86400))}`;
       }
       const left = Math.max(0, st.maturesAt - (st.tip||0) - 1);
-      return `${base} · can be unbonded from block ${st.maturesAt.toLocaleString()} (${left.toLocaleString()} blocks, about ${Math.ceil(left*BLOCK_SECONDS/86400)} days)`;
+      return `${base} · ${STAKE_WORDS.lockedUntilBlock(st.maturesAt.toLocaleString(), left.toLocaleString(), Math.ceil(left*BLOCK_SECONDS/86400))}`;
     }
-    case 'unbondable': return `${base} · its lock has passed: unbonding takes it out of staking, and ${UNBOND_ANCHOR_DEPTH.toLocaleString()} Bitcoin blocks later it can be claimed`;
+    case 'unbondable': return s.withdraw ? base : `${base} · ${STAKE_WORDS.unlocked}`;   // a due reminder says it already
     case 'unbonding': {
-      if(st.claimableAt==null) return 'Unbonding · waiting for the unbond to confirm';
+      if(st.claimableAt==null) return STAKE_WORDS.takingBackSent;
       const left = st.spendAnchor!=null ? Math.max(0, st.claimableAt-st.spendAnchor) : null;
-      return `Unbonding · claimable once the chain is anchored at Bitcoin block ${st.claimableAt.toLocaleString()}`
-        + (left!=null ? ` (${left.toLocaleString()} blocks to go, about ${Math.ceil(left/144)} days)` : '');
+      return STAKE_WORDS.takingBack(st.claimableAt.toLocaleString(), left!=null ? left.toLocaleString() : null, left!=null ? Math.ceil(left/144) : null);
     }
-    case 'claimable': return 'Unbonded · ready to claim back into this wallet';
-    case 'claiming': return 'Claim sent, waiting to confirm';
-    case 'left': return base+' · spent by another transaction; no longer staked';
+    case 'claimable': return STAKE_WORDS.ready;
+    case 'claiming': return STAKE_WORDS.returning;
+    case 'left': return base+' · '+STAKE_WORDS.spentElsewhere;
     default: return base;
   }
 }
@@ -12178,14 +12372,14 @@ function renderStake(){
   let st; try{ st=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ st=[]; }
   const canUnbond = stakeRecords.unbondingSupported(lwk);
   // A page deployed against an older pkg/ cannot unbond; say so rather than promise it.
-  if(!canUnbond) $('stakeNote').textContent='Bonded from this wallet. Unbonding needs a newer wallet build; reload, or update this wallet.';
+  if(!canUnbond) $('stakeNote').textContent='Staked from this wallet. Taking a stake back needs a newer wallet build; reload, or update this wallet.';
   if(!st.length){ list.appendChild(el('div','muted','No stakes yet.')); return; }
   for(const s of st.slice().reverse()){
     const state = STAKE_STATES.get(s.txid);
     const item=el('div','item');
     const pending = s.confirmed===false;
     const label = !state ? (pending?'pending':'staked')
-      : ({unbonding:'unbonding', claimable:'unbonded', claiming:'claiming', left:'spent', pending:'pending'}[state.state] || 'staked');
+      : (STAKE_WORDS.badge[state.state] || 'staked');
     const badge = el('span','badge b-iss', label);
     if(label!=='staked') badge.style.opacity='.55';
     item.appendChild(badge);
@@ -12193,11 +12387,19 @@ function renderStake(){
     { const _d=el('div'); _d.appendChild(txLink('/explorer/tx/'+s.txid, s.txid.slice(0,18)+'…')); mid.appendChild(_d); }
     mid.appendChild(el('div','sub', stakeLine(s, state)));
     if(canUnbond && state && (state.state==='unbondable' || state.state==='claimable')){
-      const b = el('button', null, state.state==='unbondable' ? 'Unbond' : 'Claim');
-      b.style.marginTop='6px';
+      const reminded = s.withdraw && state.state==='unbondable';
+      const b = el('button', null, state.state==='unbondable' ? (reminded ? idleStake.IDLE_WORDS.takeBackNowButton : STAKE_WORDS.takeBack) : STAKE_WORDS.returnToWallet);
+      b.style.marginTop='6px'; b.dataset.step = state.state; b.disabled = !FEE_RATES_READ;
       b.onclick = () => (state.state==='unbondable' ? reviewUnbond(s, state) : reviewClaim(s, state))
         .catch(e => { $('stakeErr').textContent = prettyErr(e); });
       mid.appendChild(b);
+    }
+    // A reminder to take it back can be dropped: Keep staked.
+    if(s.withdraw && state && (state.state==='bonded' || state.state==='unbondable')){
+      const k = el('button', 'ghost', idleStake.IDLE_WORDS.keepStaked);
+      k.style.cssText='margin:6px 0 0 6px';
+      k.onclick = () => { setStakeFlag([s.txid], false); renderStake(); };
+      mid.appendChild(k);
     }
     item.appendChild(mid);
     item.appendChild(el('span','amt', fmtAtoms(s.atoms,8)+' tSEQ'));
@@ -12216,7 +12418,7 @@ async function refreshStakes(){
     for(const csv of stakeRecords.STAKE_CSVS) found.push(...await stakeRecords.findStakes(stakeCtx(), csv));
     let cur; try{ cur=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ cur=[]; }
     const have = new Set(cur.map(s=>s.txid));
-    const add = found.filter(f=>!have.has(f.txid)).map(f=>({ ...f, period: Number(f.csv)===STAKE_CSV ? STAKE_PERIOD_LABEL : 'a time lock of about 15 days' }));
+    const add = found.filter(f=>!have.has(f.txid)).map(f=>({ ...f, period: stakePeriod(f.csv) }));
     if(add.length) localStorage.setItem(STAKES, JSON.stringify([...cur, ...add]));
   }catch{ /* the explorer could not be read: the stakes remembered here are still shown */ }
   let st; try{ st=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ st=[]; }
@@ -12224,22 +12426,26 @@ async function refreshStakes(){
   const GRACE=10*60*1000, before=JSON.stringify(st), keep=[];
   const ctx = stakeCtx();
   const tip = await tipHeight();
+  // Whether every stake was read this time: the idle-stake question is asked only on a complete
+  // reading, never on one where a lookup did not answer.
+  let complete = tip > 0;
   for(const s of st){
     try{
       const r=await fetch(`/api/tx/${s.txid}/status`);
       if(r.status===404){ if(Date.now()-(s.time||0) > GRACE) continue; s.confirmed=false; keep.push(s); continue; }
-      if(r.ok){ const j=await r.json(); s.confirmed=!!j.confirmed; }
+      if(r.ok){ const j=await r.json(); s.confirmed=!!j.confirmed; } else complete = false;
       if(s.confirmed && tip>0 && stakeRecords.unbondingSupported(lwk)){
         try{
           const state = await stakeRecords.stakeState(ctx, s, tip);
           state.tip = tip;
           if(state.state==='claimed'){ STAKE_STATES.delete(s.txid); continue; }
           STAKE_STATES.set(s.txid, state);
-        }catch{ /* transient: keep the last reading */ }
+        }catch{ complete = false; /* transient: keep the last reading */ }
       }
       keep.push(s);
-    }catch{ keep.push(s); }   // transient/network error — keep, don't drop on a blip
+    }catch{ complete = false; keep.push(s); }   // transient/network error — keep, don't drop on a blip
   }
+  _stakesReadAt = complete ? Date.now() : 0;
   // Re-read before writing: an unbond or claim recorded while this ran must
   // not be overwritten by the copy read at the start.
   if(JSON.stringify(keep)!==before){
@@ -12250,58 +12456,303 @@ async function refreshStakes(){
     localStorage.setItem(STAKES, JSON.stringify(merged));
   }
   renderStake();
+  // The pool list's shares count this key's stakes as just read (renderPools, shareWith).
+  try{ renderPools(); }catch{}
   try{ renderBalance(); }catch{}   // staked tokens count in the figure and the headline
+  askIfIdle().catch(()=>{});
+}
+
+// The stakes this wallet holds that still count as stake, as last read from the chain.
+function heldStakes(){
+  let st; try{ st=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ st=[]; }
+  return st.filter(s=>{ const x=STAKE_STATES.get(s.txid); return x && (x.state==='bonded' || x.state==='unbondable'); });
+}
+// When every stake was last read completely (refreshStakes), 0 when a lookup did not answer.
+let _stakesReadAt = 0;
+function setStakeFlag(txids, withdraw){
+  let cur; try{ cur=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ cur=[]; }
+  const ids = new Set(txids);
+  localStorage.setItem(STAKES, JSON.stringify(cur.map(s=>ids.has(s.txid) ? (withdraw ? {...s, withdraw: true} : (({withdraw, ...rest})=>rest)(s)) : s)));
+}
+
+// A stake its owner chose to take back (idle-stake.js) is never built or signed by itself. Once
+// its lock has passed, and again once it can return to the wallet, a short notice says so, at
+// most once each time the page is opened; only its button builds the step and opens its review.
+// The stake's line offers the same step and Keep staked. A stake that is in a pool again by then has its reminder dropped
+// without a word. A step sent a moment ago is never offered again, whatever the explorer shows.
+const _remindedThisOpening = new Set();
+async function offerWithdrawStep(){
+  if(!FEE_RATES_READ) return;           // shown once this session's rates are read
+  let st; try{ st=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ return; }
+  if(!st.some(s=>s.withdraw)) return;
+  let deleg; try{ deleg = await stakeRecords.findDelegation(stakeCtx(), { strict: true }); }catch{ return; }
+  const { due, drop } = idleStake.withdrawDue({ stakes: st, states: STAKE_STATES, delegation: deleg });
+  if(drop.length){ setStakeFlag(drop, false); renderStake(); }
+  if(document.querySelector('.modal')) return;
+  const next = due.find(d=>!_remindedThisOpening.has(d.txid+':'+d.step));
+  if(!next) return;
+  _remindedThisOpening.add(next.txid+':'+next.step);
+  const s = st.find(x=>x.txid===next.txid), state = STAKE_STATES.get(next.txid);
+  showStepNotice(next.step, s, state);
+}
+
+// The notice a due reminder shows: nothing is built or signed by it. Its first button builds
+// the step and opens that step's own review; the second keeps the stake (dropping the reminder)
+// or leaves the coins where they are until the next opening.
+function showStepNotice(step, s, state){
+  const W = idleStake.IDLE_WORDS;
+  const amount = tSEQ(BigInt(state?.stake?.value ?? s.atoms ?? 0));
+  const m=el('div','modal'); m.id='stakeStepNotice'; const c=el('div','card');
+  c.appendChild(el('label','lbl', step==='unbond' ? W.dueTitle : W.returnDueTitle));
+  c.appendChild(el('p','sub', step==='unbond' ? W.dueBody(amount) : W.returnDueBody(amount)));
+  const act=el('div','row'); act.style.marginTop='8px';
+  const go=el('button','primary', step==='unbond' ? W.takeBackNowButton : STAKE_WORDS.returnToWallet); go.id='stepNoticeGo';
+  const no=el('button','ghost', step==='unbond' ? W.keepStaked : W.notNow); no.id='stepNoticeNo';
+  const status=el('div','status err');
+  act.appendChild(go); act.appendChild(no); c.appendChild(act); c.appendChild(status);
+  m.appendChild(c); document.body.appendChild(m);
+  no.onclick=()=>{ if(step==='unbond'){ setStakeFlag([s.txid], false); renderStake(); } m.remove(); };
+  go.onclick=async()=>{
+    go.disabled=true; status.textContent='';
+    try{ m.remove(); await (step==='unbond' ? reviewUnbond(s, state) : reviewClaim(s, state)); }
+    catch(e){ $('stakeErr').className='status err'; $('stakeErr').textContent = prettyErr(e); }
+  };
+}
+
+// Ask the owner of an idle stake, once per stake, what to do with it (idle-stake.js): join one of
+// the pools producing their share, smallest first, or take it back. Asked only on a fresh and
+// complete reading (every stake read, the pool board fetched now, the delegation read with every
+// lookup answered), and only about stakes not answered before. Each answer is carried out
+// through its step's own review, and kept only once that step is signed (or "Not now" or "Take
+// back when it unlocks" is pressed); progress and errors are shown in the question itself.
+let _askingIdle = false;
+async function askIfIdle(){
+  if(_askingIdle || document.querySelector('.modal')) return;
+  if(!FEE_RATES_READ) return;           // asked once this session's rates are read
+  try{ if(!stakeRecords.delegationSupported(lwk) || !stakeRecords.unbondingSupported(lwk)) return; }catch{ return; }
+  let pub; try{ pub = signer.stakerPublicKey(); }catch{ return; }
+  let st; try{ st=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ return; }
+  const asked = readAsked(pub);
+  const inFlight = !!(STAKING && STAKING.state !== 'none' && STAKING.state !== 'unknown' && !STAKING.record);
+  if(!idleStake.shouldAsk(idleStake.idleStakes({ stakes: st, states: STAKE_STATES, delegation: null, joinInFlight: inFlight }), asked)){
+    await offerWithdrawStep().catch(()=>{});
+    return;
+  }
+  if(!_stakesReadAt || Date.now() - _stakesReadAt > 5*60*1000) return;
+  _askingIdle = true;
+  try{
+    // The board first, fetched now: its pools are probed for a record of ours as well as offered.
+    if(!(await fetchPools()) || !POOLS_FRESH) return;
+    // Asked only when a fresh reading says no record of this key is mined or waiting.
+    const now = await stakeRecords.stakingState(stakeCtx());
+    if(now.state !== 'none') return;
+    const idle = idleStake.toAsk(idleStake.idleStakes({ stakes: st, states: STAKE_STATES, delegation: null, joinInFlight: false }), readAsked(pub));
+    if(!idle.length || document.querySelector('.modal')) return;
+    showIdleQuestion(pub, idle);
+  } finally { _askingIdle = false; }
+}
+
+function readAsked(pub){
+  try{ return JSON.parse(localStorage.getItem(idleStake.askedKey(pub))||'null'); }catch{ return null; }
+}
+function answerIdle(pub, txids, answer){
+  try{ localStorage.setItem(idleStake.askedKey(pub), JSON.stringify(idleStake.recordAnswer(readAsked(pub), txids, answer))); }catch{}
+}
+
+function showIdleQuestion(pub, idle){
+  const W = idleStake.IDLE_WORDS;
+  const txids = idle.map(s=>s.txid);
+  const total = idle.reduce((n,s)=>n+BigInt((STAKE_STATES.get(s.txid)?.stake?.value) ?? s.atoms ?? 0), 0n);
+  const m=el('div','modal'); m.id='idleStakeQ'; const c=el('div','card');
+  c.appendChild(el('label','lbl', W.title));
+  c.appendChild(el('p','sub', idle.length > 1 ? W.whyMany(idle.length, tSEQ(total)) : W.why(tSEQ(total))));
+  c.appendChild(el('p','sub', W.ask));
+  const status=el('div','status'); status.id='idleStatus';
+  const say = (t, err)=>{ status.className = err ? 'status err' : 'status'; status.textContent = t || ''; };
+
+  // Join: pools producing their share first, then the smallest; the first chosen.
+  c.appendChild(el('div','sent-title', W.joinHead));
+  c.appendChild(el('p','sub', W.joinNote));
+  // What a join lends the pool: every stake of this key still counting.
+  let keyStakes = []; try{ keyStakes = JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{}
+  const offer = idleStake.poolsToOffer(POOLS, 3, { stake: idleStake.countingAtoms({ stakes: keyStakes, states: STAKE_STATES }) });
+  const total0 = Number(POOLS && POOLS.network_weight) || 0;
+  let pick = offer[0] ? offer[0].signer : null;
+  // None offered: why, truthfully: pools are making blocks but none fits, or none is making blocks.
+  if(!offer.length) c.appendChild(el('p','sub', idleStake.whyNoPool(POOLS) === 'none-fits' ? W.noPoolFits : W.noPoolProducing));
+  for(const p of offer){
+    const row=el('label'); row.style.cssText='display:flex;gap:10px;align-items:flex-start;margin:8px 0;cursor:pointer';
+    const r=document.createElement('input'); r.type='radio'; r.name='idlePool'; r.value=p.signer; r.checked = p.signer===pick;
+    r.style.cssText='flex:none;width:auto;margin:3px 0 0;padding:0';
+    r.onchange=()=>{ pick=p.signer; };
+    const share = total0 ? (Number(p.weight)/total0*100).toFixed(1)+'%' : '—';
+    const txt=el('div','grow'); txt.style.minWidth='0';
+    txt.appendChild(el('div', null, W.poolLine(poolName(p.signer), share, idleStake.poolVerdict(p))));
+    txt.appendChild(el('div','sub', poolPayout(p)));
+    row.appendChild(r); row.appendChild(txt); c.appendChild(row);
+  }
+  const act1=el('div','row'); act1.style.marginTop='8px';
+  const join=el('button','primary', W.joinButton); join.id='idleDelegate'; join.disabled=!offer.length;
+  act1.appendChild(join); c.appendChild(act1);
+
+  // Take back: one stake, named when there are several (the others stay as they are, unanswered):
+  // the first whose lock has passed, else the first still locked. Its review at once where the
+  // lock has passed, else a reminder for when it does.
+  c.appendChild(el('div','sent-title', W.takeBackHead)).style.marginTop='16px';
+  const plan = idleStake.withdrawPlan(idle, STAKE_STATES);
+  const target = plan.now[0] || plan.later[0];
+  const unlocked = plan.now.length > 0;
+  if(idle.length > 1) c.appendChild(el('p','sub', W.takeBackWhich(tSEQ(BigInt(STAKE_STATES.get(target.txid)?.stake?.value ?? target.atoms ?? 0)))));
+  if(unlocked) c.appendChild(el('p','sub', W.takeBackNow));
+  else {
+    const x = STAKE_STATES.get(target.txid);
+    const when = x.maturesAtTime ? new Date(x.maturesAtTime*1000)
+      : new Date(Date.now() + Math.max(0, x.maturesAt - (x.tip||0) - 1) * BLOCK_SECONDS * 1000);
+    c.appendChild(el('p','sub', W.takeBackLater(formatDate(when))));
+  }
+  const act2=el('div','row');
+  const wd=el('button', null, unlocked ? W.takeBackButton : W.takeBackLaterButton); wd.id='idleWithdraw';
+  const later=el('button','ghost', W.notNow); later.id='idleLater';
+  act2.appendChild(wd); act2.appendChild(later); c.appendChild(act2); c.appendChild(status);
+  m.appendChild(c); document.body.appendChild(m);
+
+  const busy = (on)=>{ join.disabled = on || !offer.length; wd.disabled = on; later.disabled = on; };
+  later.onclick=()=>{ answerIdle(pub, txids, 'later'); m.remove(); };
+  join.onclick=async()=>{
+    if(!pick) return;
+    busy(true); say(W.checking);
+    // Where the wallet stands is read again now: another page or device may have joined meanwhile.
+    const now = await stakeRecords.stakingState(stakeCtx());
+    if(now.state==='unknown'){ say(W.readFailed, true); busy(false); return; }
+    if(!(now.row>=6 && now.row<=10)){ say(W.alreadyInPool, true); answerIdle(pub, txids, 'in-pool'); busy(false); join.disabled = true; wd.disabled = true; refreshDelegation().catch(()=>{}); return; }
+    say('');
+    rememberSigner(pick);
+    try{
+      const joined = await reviewJoin(pick, say);
+      if(joined){ answerIdle(pub, txids, 'join'); m.remove(); }
+    }catch(e){ say(plainErr(e), true); addWayOut(status, e); }
+    busy(false);
+  };
+  wd.onclick=async()=>{
+    busy(true); say('');
+    try{
+      if(unlocked){
+        // Its review; only once it is signed is the answer kept for this stake, and the reminder
+        // set that shows its return's review when due (offerWithdrawStep).
+        const signed = await reviewUnbond(target, STAKE_STATES.get(target.txid), ()=>{
+          answerIdle(pub, [target.txid], 'take-back');
+          setStakeFlag([target.txid], true);
+          m.remove();
+        });
+        if(!signed) say('');
+      } else {
+        setStakeFlag([target.txid], true); answerIdle(pub, [target.txid], 'take-back-later');
+        m.remove(); toast(W.set); renderStake();
+      }
+    }catch(e){ say(prettyErr(e), true); }
+    busy(false);
+  };
+}
+
+// Every staking review is built without signing anything (stake-records.js plan*), from this
+// session's fee rates. Confirm reads the rates again, then signs and checks the step against what
+// was shown (execute*): the coin it named, what it keeps with the pool, a fee no higher than shown.
+// When that can no longer be done, nothing is sent and the review opens again with today's figures
+// and a line saying why. A refusal by the network reads in plain words, never the node's own.
+async function confirmStakeStep(m, st, run, reopen){
+  st.className='status'; st.innerHTML='<span class="spin"></span>Signing…';
+  await fetchFeeRates();
+  try{ return await run(); }
+  catch(e){
+    if(e && e.code==='step-changed'){ m.remove(); await reopen(stakeRecords.STEP_CHANGED); return null; }
+    throw e;
+  }
+}
+// What a failed staking step says, and whether its Confirm may be pressed again (a review whose
+// step the network refused, or that cannot be done, is spent: the step is opened again instead).
+// A pool step's send says what its answer was (stake-records.js answerClass): one sentence for a
+// refusal (R4) or a conflict (R5), already kept to be shown on the card until the next block; and
+// when no answer came, that it cannot be told yet. Its review is then spent.
+const STAKE_FINAL_CODES = ['not-now','rates-not-read','leave-unaffordable','move-unaffordable','note-failed','signed-differs','not-family','refused'];
+function stakeFailure(e){
+  if(e && e.code==='no-answer') return { text: STAKE_WORDS.noAnswer, final: true };
+  if(e && STAKE_FINAL_CODES.includes(e.code)) return { text: e.message, final: true };
+  const plain = stakeRecords.refusalWords(e);
+  if(plain) return { text: plain, final: true };
+  return { text: 'Failed: '+prettyErr(e), final: false };
+}
+// A review's opening line when it was opened again because its figures changed.
+function stakeReviewNote(m, note){
+  if(!note) return;
+  const n = el('p','status err', note); n.id = 'stakeReviewChanged';
+  m.querySelector('.card').insertBefore(n, m.querySelector('.kv'));
+}
+// The stake's state now, read from the chain, for a Confirm to check its review against.
+async function stakeStateNow(ctx, s){
+  return stakeRecords.stakeState(ctx, s, await stakeRecords.chainTip(ctx));
 }
 
 // Unbonding, step 1: the stake leaves staking for its unbonding output, still
 // under this wallet's staking key alone, and stops counting at once.
-async function reviewUnbond(s, state){
+async function reviewUnbond(s, state, signed, note){
   $('stakeErr').textContent='';
   const ctx = stakeCtx();
-  const built = await stakeRecords.buildUnbond(ctx, state);
-  const fee = BigInt(state.stake.value) - BigInt(built.unbondingValue);
-  const {m, ok, st} = modalRows({title:'Unbond this stake', kv:[
+  const plan = stakeRecords.planUnbond(ctx, state);
+  let done; const result = new Promise((ok)=>{ done = ok; });
+  const {m, ok, st} = modalRows({plain: true, title: STAKE_WORDS.takeBackTitle(tSEQ(plan.amount)), kv:[
     ['Network', 'Sequentia testnet'],
-    ['Stake', tSEQ(state.stake.value)],
-    ['Network fee', tSEQ(fee)+' (out of the stake)'],
-    ['Then', `it stops counting as stake at once, and can be claimed back into this wallet ${UNBOND_ANCHOR_DEPTH.toLocaleString()} Bitcoin blocks (about two weeks) after this confirms`],
+    [STAKE_WORDS.rowAmount, tSEQ(plan.amount)],
+    [STAKE_WORDS.rowFee, STAKE_WORDS.atMost(tSEQ(plan.fee))],
+    ['Then', STAKE_WORDS.takeBackThen],
   ]});
+  stakeReviewNote(m, note);
+  m.querySelector('button.ghost').addEventListener('click', ()=>done(false));
   ok.onclick = async () => {
-    ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>Broadcasting…';
+    ok.disabled=true;
     try{
+      const built = await confirmStakeStep(m, st, async () => stakeRecords.executeUnbond(stakeCtx(), plan, await stakeStateNow(stakeCtx(), s)),
+        async (n) => { done(await reviewUnbond(s, await stakeStateNow(stakeCtx(), s), signed, n)); });
+      if(!built) return;
+      st.innerHTML='<span class="spin"></span>Broadcasting…';
       const txid = await stakeRecords.broadcastStep(ctx, s.txid, 'unbond', built);
-      m.remove(); toast('Unbonding:', {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
+      m.remove(); toast(STAKE_WORDS.takeBackSent, {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
+      if(signed) signed();
+      done(true);
       await refreshStakes();
-    }catch(e){ st.className='status err'; st.textContent='Failed: '+prettyErr(e); ok.disabled=false; }
+    }catch(e){ const f = stakeFailure(e); st.className='status err'; st.textContent=f.text; ok.disabled=f.final; }
   };
+  return result;
 }
 
 // Unbonding, step 2: the unbonding output back into this wallet.
-async function reviewClaim(s, state){
+async function reviewClaim(s, state, note){
   $('stakeErr').textContent='';
   const ctx = stakeCtx();
   const addr = wollet.address(undefined).address().toUnconfidential().toString();
-  const built = await stakeRecords.buildClaim(ctx, state, addr);
-  const fee = BigInt(state.unbonding.value) - BigInt(built.outValue);
-  const {m, ok, st} = modalRows({title:'Claim unbonded stake', kv:[
+  const plan = stakeRecords.planClaim(ctx, state);
+  const {m, ok, st} = modalRows({plain: true, title: STAKE_WORDS.returnTitle(tSEQ(plan.back)), kv:[
     ['Network', 'Sequentia testnet'],
-    ['→ '+addr, tSEQ(built.outValue)],
-    ['Network fee', tSEQ(fee)],
+    [STAKE_WORDS.rowBack, STAKE_WORDS.atLeast(tSEQ(plan.back))],
+    [STAKE_WORDS.rowFee, STAKE_WORDS.atMost(tSEQ(plan.fee))],
+    ['Then', STAKE_WORDS.returnThen],
   ]});
+  stakeReviewNote(m, note);
   ok.onclick = async () => {
-    ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>Broadcasting…';
+    ok.disabled=true;
     try{
+      const built = await confirmStakeStep(m, st, async () => stakeRecords.executeClaim(stakeCtx(), plan, await stakeStateNow(stakeCtx(), s), addr),
+        async (n) => reviewClaim(s, await stakeStateNow(stakeCtx(), s), n));
+      if(!built) return;
+      st.innerHTML='<span class="spin"></span>Broadcasting…';
       const txid = await stakeRecords.broadcastStep(ctx, s.txid, 'claim', built);
-      m.remove(); toast('Claiming:', {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
+      m.remove(); toast(STAKE_WORDS.returnSent, {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
       await refreshStakes(); sync().catch(()=>{});
     }catch(e){
       st.className='status err';
       // A Bitcoin reorg, or a node reading an older tip than the explorer,
       // can still find it early; the node says so in so many words.
-      st.textContent = /bad-unbond-premature/.test(String(e?.message??e))
-        ? 'Not yet: the chain is not anchored that deep in Bitcoin. Try again in a few minutes.'
-        : 'Failed: '+prettyErr(e);
-      ok.disabled=false;
+      if(/bad-unbond-premature/.test(String(e?.message??e))){ st.textContent = STAKE_WORDS.returnNotYet; ok.disabled=false; return; }
+      const f = stakeFailure(e); st.textContent=f.text; ok.disabled=f.final;
     }
   };
 }
@@ -12599,7 +13050,7 @@ async function refreshAcStatus(){
     item.appendChild(el('span','badge b-out','converted'));
     const mid = el('div','grow');
     mid.appendChild(el('div','', `${fmtAtoms(BigInt(c.value), m.precision)} ${m.ticker} → ${acTargetTicker(c.target)}`));
-    mid.appendChild(el('div','sub', new Date(c.at).toLocaleString()));
+    mid.appendChild(el('div','sub', formatDate(c.at)));
     item.appendChild(mid);
     box.appendChild(item);
   }
@@ -12770,6 +13221,9 @@ function fillStakeFeeAssets(){
 }
 $('btnStake').onclick=()=>busyButton($('btnStake'), async()=>{ $('stakeErr').className='status err'; $('stakeErr').textContent='';
   try{
+    // Like every staking step: nothing is built on the rates of an earlier visit.
+    if(!FEE_RATES_READ) throw new Error(stakeRecords.RATES_NOT_READ);
+    if(!stakeRecords.delegationSupported(lwk)) throw new Error(STAKE_WORDS.notInThisBuild);
     await afterRecordedSpends();
     const csv=STAKE_CSV;
     const pubkey=signer.stakerPublicKey();
@@ -12796,8 +13250,10 @@ $('btnStake').onclick=()=>busyButton($('btnStake'), async()=>{ $('stakeErr').cla
     $('stakeErr').className='status err'; $('stakeErr').textContent='';
     const pset=applyFee(network.txBuilder().addStakeOutput(pubkey, csv, atoms), feeHex).finish(wollet);
     // The review says what is being signed: a stake, its lock and the key it pays, not a payment.
-    const extra=[['What it does', 'Locks this tSEQ in a stake that only this wallet\'s staker key can spend. Once its lock has passed it can be unbonded, and '+UNBOND_ANCHOR_DEPTH.toLocaleString()+' Bitcoin blocks (about two weeks) later claimed back into this wallet.'],
-      ['Lock', STAKE_PERIOD_LABEL], ['Staker key', pubkey]];
+    const extra=[['What it does', STAKE_WORDS.stakeWhat],
+      ['Lock', STAKE_PERIOD_LABEL]];
+    // The key it pays is a developer's detail: default mode's reviews show no keys.
+    if(devMode()) extra.push(['Staker key', pubkey]);
     await reviewBroadcast(pset, 'Confirm Sequentia stake', (txid)=>{
       const st=(()=>{try{return JSON.parse(localStorage.getItem(STAKES)||'[]')}catch{return[]}})();
       st.push({pubkey, csv, period:STAKE_PERIOD_LABEL, atoms:atoms.toString(), txid:txid.toString(), time:Date.now()});
@@ -12827,14 +13283,45 @@ let POOLS = null;
 // The live delegation record, discovered from the chain: {txid, vout, atoms, signer, confirmed}.
 let DELEG = null;
 let DELEG_SEL = null;   // the pool row the user has picked
+// Where this wallet stands with pools, as last read from the chain and the mempool
+// (stake-records.js stakingState): never from what this page sent.
+let STAKING = { state: 'unknown' };
+// The last reading made, while readings fail: counted in the figures for ten minutes at most, never
+// used for a step (stakedAtoms). Past that, what it held may have been left or dropped elsewhere,
+// and counting it could count the same value twice.
+const KEPT_READING_MS = 10 * 60 * 1000;
+function keptReading(){
+  const L = STAKING && STAKING.state==='unknown' && STAKING.last;
+  if(!L || !L.at || Date.now() - L.at > KEPT_READING_MS) return null;
+  // Only a reading that holds something the figures count: a membership not being left, or a
+  // waiting record counted while it waits. A wallet in no pool keeps nothing to speak of.
+  const counted = (L.record && L.state!=='leaving' && L.record.atoms!=null) || (L.waiting && L.waiting.atoms!=null && !L.waiting.unseen);
+  return counted ? L : null;
+}
+// What the pool card says once, kept for this page's life once taken (stake-records.js takeNotice),
+// for the staking key it was taken for: another wallet opened on this page starts with none.
+const STAKE_NOTICES = { key: null, list: [] };
+let _stakeUnsavedSaid = false;
+// Withdraw the taken "did not go through" sentences of these families; one said for several stays
+// while any of them still ended that way.
+function withdrawTakenNotices(txids){
+  STAKE_NOTICES.list = STAKE_NOTICES.list.filter(n => {
+    if(n.kind!=='used') return true;
+    n.txids = (n.txids||[]).filter(t => !txids.includes(t));
+    return n.txids.length > 0;
+  });
+}
 
+// Whether the last fetch answered (POOLS is then current), and when the reading POOLS holds was made.
+let POOLS_FRESH = false, POOLS_AT = 0;
 async function fetchPools(){
+  POOLS_FRESH = false;
   try{
     const r = await fetch(POOLS_FEED, {cache:'no-store'});
     if(!r.ok) throw new Error('HTTP '+r.status);
     const j = await r.json();
-    if(j && Array.isArray(j.pools)) POOLS = j;
-  }catch(e){ /* keep the previous reading; the UI says when it has none */ }
+    if(j && Array.isArray(j.pools)){ POOLS = j; POOLS_FRESH = true; POOLS_AT = Date.now(); }
+  }catch(e){ /* keep the previous reading, shown as from its time (renderPools); never asked from */ }
   return POOLS;
 }
 
@@ -12856,6 +13343,49 @@ function rememberSigner(signer){
 
 // The context the stake record flows run in (stake-records.js): this
 // wallet's keys, explorer, broadcast path and fee rate.
+// The wallet's transactions as the staking module reads them ({ txid, hex, height }); each
+// transaction's bytes are read from the kit once.
+const _txHexCache = new Map();
+function stakeWalletTxs(){
+  const out = [];
+  let txs = []; try{ txs = wollet.transactions(); }catch{}
+  for(const wtx of txs){
+    try{
+      const txid = wtx.txid().toString();
+      let hex = _txHexCache.get(txid);
+      if(!hex){ hex = wtx.tx().toString(); _txHexCache.set(txid, hex); }
+      out.push({ txid, hex, height: wtx.height() ?? null });
+    }catch{}
+  }
+  return out;
+}
+// A pool step's own transactions, by kind (stake-records.js recordTxids): a record's, a leave's, and
+// a join's payment while its record waits. History offers them no Bump fee or Replace, and Speed up
+// only for a leave; the automatic speed-up passes the others by.
+const _recordTxCache = new Map();
+let _recordTxCacheKey = null;
+function stakeTxIds(){
+  let mine; try{ mine = signer.stakerPublicKey(); }catch{ return new Set(); }
+  if(_recordTxCacheKey !== mine){ _recordTxCache.clear(); _recordTxCacheKey = mine; }
+  const S = STAKING || {};
+  const L = keptReading();
+  const known = [S.record, L && L.record].filter(Boolean);
+  return stakeRecords.recordTxids(lwk, mine, stakeWalletTxs(), known, _recordTxCache);
+}
+// What a History row of a pool step says instead of offering anything: the Stake tab's own line
+// for that step, or a plain line when the Stake tab has not read it.
+function stakeRowWords(txid, kind){
+  const S = STAKING || {}, W = STAKE_WORDS;
+  if(S.row===2) return W.stepHeld(S.waiting.kind, poolName(S.waiting.signer || ''));
+  if(S.row===3) return W.stepUnseen(S.waiting.kind)+' '+W.stepAgain;
+  if(S.row===5) return W.joinHeld(poolName(S.waiting.signer || ''));
+  if(REJOIN_WORDS[S.row]) return W[REJOIN_WORDS[S.row]];
+  return W.rowStakeStep;
+}
+// The words of the rows in which a join can be made again (stake-records.js stakingState rows 6 to 9).
+const REJOIN_WORDS = { 6: 'joinLate', 7: 'joinPaid', 8: 'joinPayHeld', 9: 'joinUnseen' };
+// The transactions live staking notes name (stake-records.js liveNoteTxids); none when it cannot say.
+function stakeNoteTxids(){ try{ return stakeRecords.liveNoteTxids(stakeCtx()); }catch{ return []; } }
 function stakeCtx(){
   return {
     lwk, network,
@@ -12868,18 +13398,40 @@ function stakeCtx(){
     },
     esplora: (path) => fetch(ESPLORA + path, {cache:'no-store'}),
     broadcast: broadcastSeqRaw,
-    signAuthorization,
-    walletTxs: () => {
-      const out = [];
-      let txs = []; try{ txs = wollet.transactions(); }catch{}
-      for(const wtx of txs){
-        try{ out.push({ txid: wtx.txid().toString(), hex: wtx.tx().toString(), height: wtx.height() ?? null }); }catch{}
-      }
-      return out;
+    signAuthorization, planAuthorization, signPlannedAuthorization,
+    // The coins at the staking address, from the wallet itself (built with the staking key): those
+    // that can fund a record (the Sequence token, explicit, spendable now). A failed read throws: it
+    // is never taken for "no coin there" (stake-records.js keyCoinFor).
+    keyCoins: async () => {
+      const coins = wollet.stakingKeyCoins() || [];
+      return coins.filter(c => c.asset===POLICY_HEX && !c.confidential && c.spendable)
+        .map(c => ({ txid: c.txid, vout: Number(c.vout), atoms: BigInt(c.value), confirmed: c.height!=null }));
     },
+    // The wallet's own transactions, read for records of this key (stake-records.js findDelegation).
+    walletTxs: () => stakeWalletTxs(),
+    // R7: whether a transaction not in a block spends only this wallet's coins, each in a block or
+    // from such a transaction of the wallet's, all the way down (ownUnconfirmed).
+    // A transaction the wallet has not read yet (another device's payment, seen by the explorer
+    // before a scan) is judged after a scan, never taken for anyone else's: null, "cannot tell yet",
+    // makes the reading say it could not read, and the card is read again once that scan ends.
+    spendsOnlyOwn: async (txid) => {
+      const judge = () => { try{ return wollet.transactions().some(t => t.txid().toString()===txid) ? ownUnconfirmed()(txid) : null; }catch{ return null; } };
+      let own = judge();
+      if(own == null && !_syncInFlight){ try{ await sync(); }catch{} own = judge(); }
+      if(own == null && _syncInFlight) _syncInFlight.then(() => refreshDelegation()).catch(()=>{});
+      return own;
+    },
+    // Whether this session has read the network's fees yet (stake-records.js requireRates).
+    get ratesRead(){ return FEE_RATES_READ; },
     tipHeight,
     recordsV2Height: (DEV_CHAIN && DEV_CHAIN.recordsV2Height != null) ? Number(DEV_CHAIN.recordsV2Height) : POS_RECORDS_V2_HEIGHT,
-    feeRate: DEFAULT_FEERATE,
+    // The rate in force, in tSEQ atoms per 1000 vB: the reference rate at tSEQ's published price,
+    // as every other tSEQ fee of this page pays it. A record pays its moves out of itself at this
+    // rate, which is what stake-records.js sizes it by.
+    get feeRate(){ return policyFeeRate(); },
+    // tSEQ's published rate (reference units per 1e8 atoms), from which the network's minimum is
+    // rounded as the node rounds it (stake-records.js floorFeeAtoms). A leave never pays less.
+    get policyRate(){ return Number(feeRateFor(POLICY_HEX)) * 100000000 / EXCHANGE_RATE_SCALE; },
     // Signers worth probing for a record of ours, in two groups tried in
     // order: the ones this browser has used (one or two keys, which hit at
     // once in the ordinary case), then the rest of the board (for a seed
@@ -12901,7 +13453,9 @@ function stakeCtx(){
       const a = await fetch(location.origin+'/anchor/'+(await r.text()).trim()).then(r=>r.ok?r.json():null);
       return a && a.anchorheight!=null ? Number(a.anchorheight) : null;
     },
-    unbondDepth: UNBOND_ANCHOR_DEPTH,
+    unbondDepth: (DEV_CHAIN && DEV_CHAIN.unbondDepth != null) ? Number(DEV_CHAIN.unbondDepth) : UNBOND_ANCHOR_DEPTH,
+    // Where nodes drop a waiting record at its expiry (stake-records.js blocksUntilDropped).
+    statementRuleHeight: (DEV_CHAIN && DEV_CHAIN.stakeAuthHeight != null) ? Number(DEV_CHAIN.stakeAuthHeight) : STAKE_AUTH_HEIGHT,
     store: localStorage,
     stakesKey: STAKES,
   };
@@ -12918,9 +13472,95 @@ async function discoverDelegation(){
 // The wallet's half of a join: pay this wallet's own staking key the record's
 // value and fee, signed and finalized but not broadcast. The record's
 // transaction spends that coin, which is what authorises it.
+// The payment to the staking key a join spends, at the rate in force (policyFeeRate: the
+// reference rate at tSEQ's published price), as every other staking transaction pays.
+// Built unsigned for the join's review: its fee is read from the build, and its coins are named, so
+// Confirm signs exactly this (signPlannedAuthorization) or nothing.
+// The wallet's coins on the chain as a join reads them: { txid, vout, asset, explicit, height, atoms }.
+function joinCoins(){
+  const out = [];
+  for(const u of spendableCoins()){
+    try{
+      const sec = u.unblinded(), o = u.outpoint();
+      out.push({ txid: o.txid().toString(), vout: o.vout(), asset: sec.asset().toString(),
+                 explicit: !sec.isExplicit || sec.isExplicit(), height: u.height() ?? null, atoms: BigInt(sec.value()) });
+    }catch{}
+  }
+  return out;
+}
+// A join's payment: from the coins it may spend (stake-records.js paymentCoins: confirmed, explicit
+// tSEQ, largest first), the fewest the kit can build it from. The kit spends every coin it is
+// handed, so it is handed no other. A join again (stake-records.js planJoin, R3) names coins the
+// payment must spend (`must`: the family's coin, or every coin of the noted payment), handed first,
+// whatever they are; one this wallet's view does not hold says the review cannot be built.
+function buildPayment(pubkey, atoms, must = []){
+  const key = (c) => c.txid + ':' + Number(c.vout);
+  const held = new Set(joinCoins().map(key));
+  if(!must.every(c => held.has(key(c)))) throw new Error(STAKE_WORDS.coinsNotRead);
+  const forced = new Set(must.map(key));
+  const coins = stakeRecords.paymentCoins(joinCoins(), POLICY_HEX).filter(c => !forced.has(key(c)));
+  let last = null;
+  // The coins it must spend alone first, then one more at a time; with no coin at all, one build
+  // with none says what the payment needs.
+  for(let k = (coins.length && !must.length) ? 1 : 0; k <= coins.length; k++){
+    const pick = [...must, ...coins.slice(0, k)].map(c => new lwk.OutPoint(c.txid + ':' + c.vout));
+    try{ return network.txBuilder().setWalletUtxos(pick).addRecordAuthorization(pubkey, atoms).feeRate(policyFeeRate()).finish(wollet); }
+    catch(e){ last = e; if(!/insufficient funds/i.test(String(e?.message ?? e))) throw e; }
+  }
+  throw stakeRecords.joinShortError(last, coins.reduce((t, c) => t + c.atoms, 0n));
+}
+// A join again's payment spends the family's coins (`opts.must`), which this page's replay of its
+// own sends shows spent by the family's own transactions (`opts.free`): those leave the wallet's
+// view for the build alone, from a scan of what the explorer shows, and are put back at once, so
+// nothing else built meanwhile can spend coins a node may still hold a spend of.
+async function withFamilyFreed(txids, f){
+  if(!txids || !txids.length) return f();
+  // Taken out of the replay for the build, and put back after it in the order they were sent (the
+  // replay reads which of two sends is the later from that order: own-txs.js replayPlan).
+  const saved = _ownTxRing.slice();
+  const keep = saved.filter(e => { try{ return txids.includes(new Transaction(e.hex).txid().toString()); }catch{ return false; } });
+  for(let i = _ownTxRing.length - 1; i >= 0; i--) if(keep.includes(_ownTxRing[i])) _ownTxRing.splice(i, 1);
+  try{
+    // The scan, then every other send of the replay again (the family's are out of it now), so the
+    // build never takes a coin a recent send of this wallet spent.
+    const u = await client.fullScan(wollet); if(u) wollet.applyUpdate(u);
+    try{ reapplyOwnTxs(); }catch{}
+    return await f();
+  } finally {
+    const added = _ownTxRing.filter(e => !saved.includes(e));
+    _ownTxRing.splice(0, _ownTxRing.length, ...saved, ...added);
+    try{ reapplyOwnTxs(); }catch{}
+  }
+}
+async function planAuthorization(pubkey, atoms, opts = {}){
+  return withWollet(() => withFamilyFreed(opts.free, async () => {
+    const pset = buildPayment(pubkey, atoms, opts.must || []);
+    let fee = 0n;
+    for(const o of pset.outputs()){
+      try{ if(o.scriptPubkey().bytes().length === 0 && o.asset() && o.asset().toString() === POLICY_HEX) fee += BigInt(o.amount()); }catch{}
+    }
+    const inputs = pset.inputs().map(i => ({ txid: i.previousTxid().toString(), vout: Number(i.previousVout()) }));
+    return { atoms, fee, inputs, pset: pset.toString(), must: opts.must || [], free: opts.free || [] };
+  }));
+}
+// On Confirm: the planned payment signed as it was shown, while its coins are still this wallet's
+// and unspent; otherwise the review is out of date and nothing is signed.
+async function signPlannedAuthorization(plan){
+  return withWollet(() => withFamilyFreed(plan.free, async () => {
+    let have = new Set();
+    try{ have = new Set(spendableCoins().map(u => { const o = u.outpoint(); return o.txid().toString()+':'+o.vout(); })); }catch{}
+    if(!plan.inputs.every(i => have.has(i.txid+':'+i.vout))){
+      const e = new Error(stakeRecords.STEP_CHANGED); e.code = 'step-changed'; e.why = 'coin'; throw e;
+    }
+    const finalized = wollet.finalize(signer.sign(new Pset(plan.pset)));
+    const tx = finalized.extractTx();
+    let fee = null; try{ fee = BigInt(tx.fee(POLICY)); }catch{}
+    return { hex: tx.toString(), txid: tx.txid().toString(), fee };
+  }));
+}
 async function signAuthorization(pubkey, atoms){
   return withWollet(async () => {
-    const pset = network.txBuilder().addRecordAuthorization(pubkey, atoms).feeRate(DEFAULT_FEERATE).finish(wollet);
+    const pset = buildPayment(pubkey, atoms);
     const finalized = wollet.finalize(signer.sign(pset));
     const tx = finalized.extractTx();
     let fee = null; try{ fee = BigInt(tx.fee(POLICY)); }catch{}
@@ -12935,9 +13575,26 @@ function poolPayoutLine(p){
   return String(p.payout || 'unknown').replace(/\boperator commission\b/g, "the pool's commission").replace(/\bon-chain\b/g, 'on the chain');
 }
 
+// What shareWith needs to know about this wallet: every stake of its key still counting, and the
+// pool it is in now, if any (then its stake is already counted there).
+function poolShareArgs(){
+  let st = []; try{ st = JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{}
+  return { stake: idleStake.countingAtoms({ stakes: st, states: STAKE_STATES }), from: DELEG ? DELEG.signer : null };
+}
+// The review row for a pool that would hold a third or more of all stake with this key's stake.
+function poolSizeRow(signer){
+  const p = POOLS && POOLS.pools.find(x => x.signer === signer);
+  if(!p) return null;
+  const share = idleStake.shareWith(POOLS, p, poolShareArgs());
+  return share.overThird ? [STAKE_WORDS.rowPoolSize, STAKE_WORDS.poolLarge(share.pct)] : null;
+}
 function renderPools(){
   const list = $('poolList'); if(!list) return;
+  // A key's format is shown to developers only.
+  try{ $('delegSigner').placeholder = devMode() ? '66 hex characters' : ''; }catch{}
   list.innerHTML='';
+  // A list the last fetch could not refresh is shown as from its time, never as current.
+  if(POOLS && !POOLS_FRESH) list.appendChild(el('div','sub', idleStake.IDLE_WORDS.boardStale(new Date(POOLS_AT).toLocaleTimeString())));
   if(!POOLS || !POOLS.pools.length){
     list.appendChild(el('div','muted', POOLS ? 'No signers are producing yet.' : 'Pool list unavailable right now.'));
     return;
@@ -12954,22 +13611,30 @@ function renderPools(){
     return;
   }
   const total = Number(POOLS.network_weight)||0;
-  for(const p of offered){
+  // In the question's order (idle-stake.js rankPools): a pool that would hold a third or more of all
+  // stake with this key's stake in it stays listed, last, and says so.
+  const ranked = idleStake.rankPools(POOLS, poolShareArgs()).filter(r => r.pool.declared !== false);
+  for(const { pool: p, share: size } of ranked){
     const item = el('div','item');
     item.style.cursor='pointer';
     if(DELEG_SEL===p.signer || (DELEG && DELEG.signer===p.signer)) item.style.outline='1px solid var(--gold, #f5b301)';
     const mid = el('div','grow');
-    mid.appendChild(el('div', 'mono', 'Pool '+p.signer.slice(0,12)+'…'));
+    mid.appendChild(el('div', 'mono', poolName(p.signer)));
     const share = total ? (Number(p.weight)/total*100).toFixed(1)+'%' : '—';
-    // Reliability is the share of the blocks its stake was due that it produced, said as a percentage.
-    const rel = (p.reliability===undefined) ? 'no blocks due yet'
-              : ('made '+Math.round(p.reliability*100)+'% of the blocks it was due');
-    const n = Number(p.delegators)||0;
-    mid.appendChild(el('div','sub', `${fmtAtoms(BigInt(p.weight),8)} tSEQ (${share} of the network) · ${n} ${n===1?'wallet':'wallets'} delegating · ${rel}`));
-    mid.appendChild(el('div','sub', poolPayoutLine(p)));
-    if((p.policy_pending||[]).length){
-      const w = el('div','sub','⚠ has announced a payout change that binds in '+p.policy_pending[0].blocks_away+' blocks');
+    // In the forms the reviews and the question use: its share of all stake, its members, and the
+    // board's verdict on whether it makes the blocks its stake is due.
+    mid.appendChild(el('div','sub', STAKE_WORDS.poolLine(fmtAtoms(BigInt(p.weight),8)+' tSEQ', STAKE_WORDS.share(share), STAKE_WORDS.members(Number(p.delegators)||0), idleStake.poolVerdict(p))));
+    mid.appendChild(el('div','sub', poolPayout(p)));
+    // An announced change, in the words the pool card uses.
+    for(const q of (p.policy_pending||[])){
+      const when = new Date(Date.now() + Number(q.blocks_away) * (POOLS.block_seconds||60) * 1000);
+      const w = el('div','sub','⚠ '+STAKE_WORDS.policyChange(poolPayout({ policy_in_force: q }), formatDate(when), Number(q.blocks_away).toLocaleString('en-US')));
       w.style.color='#f5b301';
+      mid.appendChild(w);
+    }
+    if(size.overThird){
+      const w = el('div','sub', (DELEG && DELEG.signer===p.signer) ? STAKE_WORDS.poolLargeNow(size.pct) : STAKE_WORDS.poolLarge(size.pct));
+      w.style.color='#f5b301'; w.dataset.poolSize = p.signer;
       mid.appendChild(w);
     }
     if(p.eligible===false){
@@ -12983,29 +13648,159 @@ function renderPools(){
   }
 }
 
+// A move's or a leave's review whose figures changed at Confirm is opened again on a fresh reading
+// of where the wallet stands; when that reading does not allow the step, the card says why instead
+// of the review closing without a word.
+async function reopenPoolStep(id, open){
+  await refreshDelegation();
+  if(DELEG && poolStepAllowed(id)) return open();
+  $('delegErr').className='status err';
+  $('delegErr').textContent = (STAKING && STAKING.state==='unknown') ? STAKE_WORDS.couldNotRead : STAKE_WORDS.stepGone;
+}
+// Whether a pool step may be offered in the row last read (stake-records.js stakingState, the rule's
+// R4): Join in no pool and wherever a join can be made again (rows 6 to 10); Move and Leave in a
+// pool (row 4) and beside a move or leave the network has not shown (row 3). Taking a stake back and
+// returning it are offered in every state.
+function poolStepAllowed(id){
+  const r = (STAKING || {}).row;
+  if(id==='btnDelegate') return [3, 4, 6, 7, 8, 9, 10].includes(r);
+  if(id==='btnUndelegate') return r===3 || r===4;
+  return true;
+}
+// When a waiting record is dropped, in clock time, where that is known to be true; else null.
+// The way out (the rule's R6), under the confidential-coins sentence and as the quiet third choice
+// wherever a join can be made again: all of the wallet's tSEQ sent to itself, through the ordinary
+// review. While an earlier step is held, that send may itself be refused (R5).
+function wayOutButton(){
+  const b=el('button','ghost wayout', STAKE_WORDS.sendAllToSelf); b.type='button'; b.style.cssText='display:block;margin:8px 0';
+  b.onclick=()=>{ const m=b.closest('.modal'); if(m) m.remove(); sendAllTseqToSelf().catch(e=>{ const st=$('sendErr'); if(st) st.textContent=plainErr(e); }); };
+  return b;
+}
+// Under an error that is the confidential-coins sentence: the button.
+function addWayOut(box, e){ if(box && e && (e.message===STAKE_WORDS.joinCoinsConfidential || e.message===STAKE_WORDS.joinFamiliesApart)) box.appendChild(wayOutButton()); }
+// All of the wallet's tSEQ (the coins the Send row counts, sendCoins) to its own address in the
+// clear, with no change, its fee in tSEQ, opened in the Send tab's ordinary review: in every mode,
+// an address on the chain, never a receive code, so the payment spends every tSEQ coin the wallet
+// holds on the chain, a coin at the staking address included.
+// The way out's own review: one row, all of the tSEQ, to the address the way out filled in. Its
+// refusal as a conflict reads in R5's words; no other send's does.
+let _wayOutTo = null;
+function isWayOut(review){
+  const rows = review && review.rows;
+  return !!_wayOutTo && Array.isArray(rows) && rows.length===1 && rows[0].addr===_wayOutTo && rows[0].hex===POLICY_HEX;
+}
+async function sendAllTseqToSelf(){
+  tab('send');
+  $('recipients').innerHTML=''; addRecipientRow();
+  const r=$('recipients').firstElementChild;
+  const sel=r.querySelector('.rasset'); sel.value=POLICY_HEX; sel.dispatchEvent(new Event('change'));
+  const addr=wollet.address(undefined).address().toUnconfidential().toString();
+  _wayOutTo = addr;
+  const a=r.querySelector('.raddr'); a.value=addr; a.dispatchEvent(new Event('input'));
+  const f=$('feeAsset');
+  if(f && f.value!==POLICY_HEX && [...f.options].some(o=>o.value===POLICY_HEX)){ f.value=POLICY_HEX; f.dispatchEvent(new Event('change')); }
+  for(let i=0; i<40 && sendFee && sendFee.hex===POLICY_HEX && !(sendFee.perKvb>0); i++) await new Promise(ok=>setTimeout(ok, 250));
+  if(!sendFee || sendFee.hex!==POLICY_HEX || !(sendFee.perKvb>0)) throw new Error(STAKE_WORDS.sendAllNoFee);
+  const max=drainedAtoms(buildSendPset([{ addr, asset:POLICY_HEX, amtS:'1', ref:null, drain:true }], { hex:POLICY_HEX, unitsPerVb: sendFee.unitsPerVb }), addr);
+  const s=fmtAtoms(max, feeMeta(POLICY_HEX).precision).replace(/,/g,'');
+  r._drainFor={ addr, amtS:s };
+  const amt=r.querySelector('.ramt'); amt.value=s; amt.dispatchEvent(new Event('input'));
+  $('btnReview').click();
+}
+// The staking card: the rule's R4 row the last reading found (stake-records.js stakingState `row`),
+// its words as stake-words.js writes them, and its buttons in the table's order.
 function renderDelegation(){
   const st=$('delegStatus'); if(!st) return;
   const alerts=$('delegAlerts'); alerts.innerHTML='';
+  const next=$('delegNext'); if(next) next.innerHTML='';
   const row=$('delegPoolRow'), leave=$('btnUndelegate'), go=$('btnDelegate');
-  if(!DELEG){
-    st.textContent='Not delegating. Your stake signs for itself, so this wallet has to be producing blocks to earn from it.';
-    row.style.display='none';
-    leave.style.display='none';
-    go.textContent='Delegate';
-    return;
+  const S = STAKING || { state: 'unknown', row: 1 }, W = STAKE_WORDS;
+  const line = (text, warnStyle)=>{ const d=el('div','sub', warnStyle ? '⚠ '+text : text); d.style.cssText = warnStyle ? 'color:#f5b301;margin:6px 0' : 'margin:6px 0'; alerts.appendChild(d); };
+  const button = (label, id, run, quiet)=>{
+    const b=el('button', quiet ? 'ghost' : null, label); b.type='button'; b.id=id; b.dataset.poolStep='1';
+    b.style.cssText='margin:6px 8px 6px 0';
+    b.onclick=async()=>{ $('delegErr').textContent=''; try{ await run(); }catch(e){ $('delegErr').className='status err'; $('delegErr').textContent=plainErr(e); addWayOut($('delegErr'), e); } };
+    if(next) next.appendChild(b); return b;
+  };
+  // Said once: a join whose coins went to another payment, or a join an earlier version kept; kept
+  // on the card for this page's life, each sentence once, and withdrawn when its ending is undone.
+  // Both are taken from the store here, whichever reading put them there (the page's own, or one a
+  // send made for itself): one place.
+  const ctx = stakeCtx();
+  let key = null; try{ key = ctx.stakerPublicKey(); }catch{}
+  if(STAKE_NOTICES.key !== key){ STAKE_NOTICES.key = key; STAKE_NOTICES.list = []; }
+  let taken = []; try{ taken = stakeRecords.takeNotice(ctx); }catch{}
+  for(const n of taken){
+    const text = n.kind==='used' ? W.joinUsed : n.kind==='earlier' ? W.noticeEarlier : null;
+    if(!text) continue;
+    const had = STAKE_NOTICES.list.find(x => x.text===text);
+    if(had){ if(n.txid && !had.txids.includes(n.txid)) had.txids.push(n.txid); }
+    else STAKE_NOTICES.list.push({ kind: n.kind, text, txids: n.txid ? [n.txid] : [] });
   }
+  let withdrawn = []; try{ withdrawn = stakeRecords.takeWithdrawn(ctx); }catch{}
+  if(withdrawn.length) withdrawTakenNotices(withdrawn);
+  for(const n of STAKE_NOTICES.list) if(!(n.kind==='earlier' && S.row===1)) line(n.text);
+  // The sentence the node's answer to a send added, until a reading at a later block.
+  if(S.answer) line(S.answer, true);
+  // A reading whose own notes the browser would not save: the row stands, said once.
+  if(S.unsaved && !_stakeUnsavedSaid){ _stakeUnsavedSaid = true; line(W.notSaved); }
+  else if(!S.unsaved && S.row!==1) _stakeUnsavedSaid = false;
+  row.style.display='none'; leave.style.display='none'; go.style.display='none';
+  const showPool = (signer)=>{ if(signer){ row.style.display=''; $('delegPool').textContent = poolName(signer); } };
+  if(S.row===1 || S.state==='unknown'){
+    st.textContent = W.couldNotRead;
+    const L = keptReading();
+    if(L) line(W.keptReading(new Date(L.at).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})));
+    button(W.reload, 'stakeReload', () => refreshDelegation()).dataset.poolStep='';
+    renderStakingGate(); return;
+  }
+  if(S.row===2){
+    st.textContent = W.stepHeld(S.waiting.kind, poolName(S.waiting.signer || ''));
+    showPool(S.waiting.signer);
+    renderStakingGate(); return;
+  }
+  if(S.row===5){
+    st.textContent = W.joinHeld(poolName(S.waiting.signer || ''));
+    showPool(S.waiting.signer);
+    renderStakingGate(); return;
+  }
+  if(REJOIN_WORDS[S.row]){
+    st.textContent = W[REJOIN_WORDS[S.row]];
+    showPool(S.family && S.family.signer);
+    // Join again (to the family's pool, or the one picked below when its pool is not known); choose
+    // another pool below; and, quietly, the way out.
+    button(W.joinAgain, 'stakeJoinAgain', () => {
+      const target = (S.family && S.family.signer) || ($('delegSigner').value||'').trim().toLowerCase();
+      if(!/^0[23][0-9a-f]{64}$/.test(target)) throw new Error(stakeRecords.BAD_POOL_KEY);
+      return reviewJoin(target);
+    });
+    // Another pool: the list below, and its Join, shown once asked for.
+    button(W.chooseAnother, 'stakeChooseAnother', () => { go.style.display=''; go.textContent=W.joinButton; const l=$('poolList'); if(l && l.scrollIntoView) l.scrollIntoView({behavior:'smooth'}); $('delegSigner').focus(); });
+    if(next) next.appendChild(wayOutButton());
+    renderStakingGate(); return;
+  }
+  if(S.row===10 || S.state==='none'){
+    st.textContent = W.notInPool;
+    go.style.display=''; go.textContent=W.joinButton;
+    renderStakingGate(); return;
+  }
+  // In a pool (row 4), or beside a move or leave the network has not shown (row 3).
+  showPool(DELEG.signer);
+  // Row 3: the step again, and the other step beside it (Leave beside Move again, Move beside Leave
+  // again); row 4: Move and Leave.
+  const again = S.row===3 ? S.waiting.kind : null;
+  if(again){
+    st.textContent = W.stepUnseen(again)+' '+W.stepAgain;
+    if(again==='leave') button(W.leaveAgain, 'stakeLeaveAgain', () => reviewLeave());
+    else button(W.moveAgain, 'stakeMoveAgain', () => reviewMove(S.waiting.signer));
+  } else st.textContent = W.inPoolRow(poolName(DELEG.signer));
+  if(again!=='move'){ go.style.display=''; go.textContent=W.moveButton; }
+  if(again!=='leave'){ leave.style.display=''; leave.textContent=W.leaveButton; }
+  renderStakingGate();
   const pool = POOLS && POOLS.pools.find(p=>p.signer===DELEG.signer);
-  st.textContent = DELEG.confirmed
-    ? 'Delegated. Your stake weight is producing blocks for the pool below; your coins have not moved.'
-    : 'Delegation sent, waiting to confirm. Until it does, your weight still counts for you.';
-  row.style.display='';
-  $('delegPool').textContent = DELEG.signer.slice(0,16)+'…';
-  leave.style.display='';
-  go.textContent='Move to the selected pool';
-
   const warn = (text)=>{ const d=el('div','sub','⚠ '+text); d.style.cssText='color:#f5b301;margin:6px 0'; alerts.appendChild(d); };
   if(!pool){
-    warn('This pool is not on the board right now, so what it has committed to cannot be shown. Leaving always works.');
+    warn(STAKE_WORDS.notOnBoard);
     return;
   }
   if(pool.declared === false){
@@ -13016,38 +13811,84 @@ function renderDelegation(){
   } else if(pool.policy_in_force.mode==='direct'){
     warn('This pool pays a committed address. The chain stops it redirecting the reward silently, but does not check that address shares anything with you.');
   } else if(pool.policy_in_force.mode==='split'){
-    warn('This pool shares rewards proportionally: they pool up on the chain and anyone can trigger the payout. Leaving forfeits your unclaimed share, so claim your rewards before you leave.');
+    warn(STAKE_WORDS.potWarning);
   }
   for(const q of (pool.policy_pending||[])){
     const secs = q.blocks_away * (POOLS.block_seconds||60);
     const when = new Date(Date.now()+secs*1000);
-    warn(`This pool has announced a NEW payout policy (${q.mode}${q.commission_bp!==undefined?', '+(q.commission_bp/100).toFixed(2)+'% commission':''}) `
-       + `binding in ${q.blocks_away} blocks, around ${when.toLocaleString()}. If you do not accept it, leave before then: leaving is immediate and needs nobody's permission.`);
+    warn(STAKE_WORDS.policyChange(poolPayout({ policy_in_force: q }), formatDate(when), Number(q.blocks_away).toLocaleString('en-US')));
   }
   if(pool.reliability!==undefined && pool.reliability < 0.5){
-    warn('This pool has produced far fewer blocks than its weight is owed. While that lasts, your delegated weight is earning you nothing.');
+    warn(STAKE_WORDS.lowReliability);
   }
 }
 
+// Until this session has read the network's fee rates, the staking buttons wait, with a plain
+// line; a failed read says so and offers to read them again. The idle-stake question and a due
+// reminder are not shown until then either (askIfIdle, offerWithdrawStep).
+function renderStakingGate(){
+  const line = $('stakeRatesLine'); if(!line) return;
+  const ready = FEE_RATES_READ;
+  // A kit that does not hold the staking address's coins makes no new stake and no pool step.
+  let built = true; try{ built = stakeRecords.delegationSupported(lwk); }catch{ built = false; }
+  // Pool steps only in the states that allow them (stakingState); the stake's own Review stake,
+  // like every staking step, only after this session's first rate read.
+  for(const id of ['btnDelegate','btnUndelegate']){ const b=$(id); if(b) b.disabled = !ready || !built || !poolStepAllowed(id); }
+  for(const b of document.querySelectorAll('#delegNext button[data-pool-step="1"]')) b.disabled = !ready || !built;
+  { const b=$('btnStake'); if(b) b.disabled = !ready || !built; }
+  for(const b of document.querySelectorAll('#stakeList button[data-step]')) b.disabled = !ready;
+  line.innerHTML='';
+  if(ready){ line.style.display='none'; return; }
+  line.style.display='';
+  line.appendChild(el('span', null, FEE_RATES_FAILED ? STAKE_WORDS.ratesFailed : STAKE_WORDS.ratesReading));
+  if(FEE_RATES_FAILED){
+    const again = el('button', 'ghost', STAKE_WORDS.tryAgain); again.id='stakeRatesRetry';
+    again.style.marginLeft='8px';
+    again.onclick = async () => { again.disabled=true; FEE_RATES_FAILED=false; renderStakingGate(); await fetchFeeRates(); };
+    line.appendChild(again);
+  }
+}
+// The first read of this session: what waited for it goes on (the pool card is read, the question
+// is asked).
+function stakingRatesArrived(){
+  try{ renderStake(); }catch{}
+  if(_delegReadAt) refreshDelegation().catch(()=>{});
+  else askIfIdle().catch(()=>{});
+}
 async function refreshDelegation(){
   if(!stakeRecords.delegationSupported(lwk)){
-    // A wallet deployed against an older pkg/ cannot spend a record, and
-    // offering "join a pool" without "leave a pool" would be a one-way door.
+    // A wallet deployed against an older pkg/ cannot spend a record (offering "join a pool" without
+    // "leave a pool" would be a one-way door), or does not hold the staking address's coins (every
+    // join would pay again): staking is refused (renderStakingGate).
     const st=$('delegStatus');
-    if(st) st.textContent='Staking pools need a newer wallet build; reload, or update this wallet.';
+    if(st) st.textContent=STAKE_WORDS.notInThisBuild;
     const go=$('btnDelegate'); if(go) go.disabled=true;
     const list=$('poolList'); if(list) list.innerHTML='';
     return;
   }
   await fetchPools();
-  // A join this browser started and did not see through (a closed tab between
-  // its two broadcasts) is finished first, so the record it creates is found.
-  try{ await stakeRecords.resumeJoin(stakeCtx()); }catch{}
-  try{ DELEG = await discoverDelegation(); }catch{ DELEG = null; }
+  await readStaking();
   _delegReadAt = Date.now();
   renderPools();
   renderDelegation();
   try{ renderBalance(); }catch{}   // the record's tokens count in the figure and the headline
+  askIfIdle().catch(()=>{});
+}
+// Where this wallet stands with pools, read from the chain and the mempool. A join an earlier version of the wallet kept to finish later is dropped first
+// (said once on the pool card).
+async function readStaking(){
+  const ctx = stakeCtx();
+  try{ stakeRecords.dropLegacyJoin(ctx); }catch{}
+  const prev = STAKING;
+  let next; try{ next = await stakeRecords.stakingState(ctx); }catch{ next = { state: 'unknown' }; }
+  // A reading that could not be made keeps the last one made for the figures (stakedAtoms), never
+  // for a step; and it belongs to this wallet's key alone.
+  let key = null; try{ key = ctx.stakerPublicKey(); }catch{}
+  if(next.state==='unknown' && prev && prev.key===key) next.last = prev.state==='unknown' ? prev.last : prev;
+  else if(next.state!=='unknown') next.at = Date.now();
+  next.key = key;
+  STAKING = next;
+  DELEG = STAKING.record || null;
 }
 // The delegation record is read again after a sync at most every five minutes, so its tokens
 // count in the balance without the Stake tab being opened.
@@ -13056,7 +13897,9 @@ async function refreshDelegationHeld(){
   if(Date.now() - _delegReadAt < 5*60*1000) return;
   _delegReadAt = Date.now();
   try{ if(!stakeRecords.delegationSupported(lwk)) return; }catch{ return; }
-  try{ DELEG = await discoverDelegation(); renderBalance(); }catch{}
+  await readStaking();
+  try{ renderBalance(); }catch{}
+  askIfIdle().catch(()=>{});
 }
 
 // The seed, from where every other signing flow in this wallet reads it. A
@@ -13074,31 +13917,164 @@ const tSEQ = (atoms) => fmtAtoms(BigInt(atoms), 8)+' tSEQ';
 // wallet pays its own staking key the record's value and fee, and the record's
 // transaction spends that coin. Both are built and shown before either is
 // signed into the chain.
-async function reviewJoin(target){
-  // The delegation record and its two fees are paid in tSEQ from coins on the chain.
-  await ensureOnChain([{ hex:POLICY_HEX, atoms: stakeRecords.RECORD_ATOMS + feeMarginAtoms(POLICY_HEX, 2000) }],
-    (t)=>{ $('delegErr').className='status'; $('delegErr').textContent=t; }, 'used to join the pool');
-  $('delegErr').className='status err'; $('delegErr').textContent='';
+// Joining a pool: one review; Confirm signs the payment to the staking address (when no coin there
+// is large enough) and the record, both before either is sent, then sends them in that action
+// (stake-records.js sendJoin: only while nothing of this key is mined or waiting).
+// `report(text, isError)` says how it goes where the person is looking (the idle-stake question
+// passes its own); otherwise the Stake tab's line. `note` heads a review opened again because its
+// figures changed.
+async function reviewJoin(target, report, note){
+  const say = report || ((t, err)=>{ $('delegErr').className = err ? 'status err' : 'status'; $('delegErr').textContent = t; });
   const ctx = stakeCtx();
-  const p = await stakeRecords.prepareJoin(ctx, target);
+  // A confirmed coin already at the staking address that holds a full join is spent, and nothing
+  // is paid (stake-records.js keyCoinFor); which one it is does not concern the person. The coin is
+  // chosen from a scan that starts now and succeeds, and from a coin list that was read: a failed
+  // or stale reading is never taken for "no coin there", which would pay again, so the review is
+  // not opened.
+  // Where the wallet stands, read now. A join is made in no pool (row 10), or again from a live
+  // family's coins (rows 6 to 9, the rule's R3). A join again is planned from the family's coins as
+  // the notes and the explorer give them, never from this page's replay of its own sends (which
+  // would show them spent by the family's own transactions): those leave the replay first, so the
+  // scan that follows reads the wallet as the explorer shows it.
+  let keyCoin = null, family = null;
+  const now = await stakeRecords.stakingState(ctx);
+  if(now.row===1) throw new Error(STAKE_WORDS.couldNotRead);
+  if(now.row>=6 && now.row<=9) family = now.family;
+  else if(now.row!==10) throw new Error(stakeRecords.STEP_WAITS);
+  if(_syncInFlight) await _syncInFlight.catch(()=>{});
+  const scanFrom = Date.now();
+  await sync();
+  if(!(_lastSyncOk >= scanFrom)) throw new Error(STAKE_WORDS.coinsNotRead);
+  if(!family){ try{ keyCoin = await stakeRecords.keyCoinFor(ctx); }catch{ throw new Error(STAKE_WORDS.coinsNotRead); } }
+  say('', false);
+  // The record and its two fees are paid in tSEQ, from confirmed, explicit coins only
+  // (stake-records.js paymentCoins), added one at a time until the kit builds the payment: that,
+  // and no fixed margin, decides whether a join can be made. When it cannot, the kit's figure of
+  // what is missing says what the join needs, and the join says where the rest is: not in a block
+  // yet, in confidential coins, or not on the chain, which is moved there first where the wallet
+  // can (default mode), else said with the figure that is short. Nothing is opened.
+  let plan;
+  for(let tries = 0; ; tries++){
+    try{ plan = await stakeRecords.planJoin(ctx, target, { keyCoin, family, families: family ? now.families : undefined }); break; }
+    catch(e){
+      if(!e || e.code!=='join-short' || e.need==null || tries) throw e;
+      const need = e.need;
+      let where = stakeRecords.joinCoinsShort(joinCoins(), POLICY_HEX, need);
+      if(where==='short'){
+        try{ await ensureOnChain([{ hex:POLICY_HEX, atoms: need }], (t)=>say(t, false), 'used to join the pool'); }
+        catch(m){
+          const short = /^Not enough tSEQ: (\S+) tSEQ short\.$/.exec(String(m?.message ?? m));
+          if(short) throw new Error(STAKE_WORDS.joinShort(short[1]));
+          throw m;
+        }
+        where = stakeRecords.joinCoinsShort(joinCoins(), POLICY_HEX, need);
+      }
+      if(where==='arriving') throw new Error(STAKE_WORDS.joinCoinsArriving);
+      if(where==='confidential') throw new Error(STAKE_WORDS.joinCoinsConfidential);
+      if(where==='short') throw new Error(STAKE_WORDS.joinShort(fmtAtoms(need - joinCoins().filter(c => c.asset===POLICY_HEX).reduce((t, c) => t + c.atoms, 0n), 8)));
+      say('', false);
+    }
+  }
+  const W = STAKE_WORDS;
   const kv = [
     ['Network', 'Sequentia testnet'],
-    ['Pool signer', p.signer],
-    ['1. Pays your staking key', tSEQ(p.recordAtoms + p.createFee)],
-    ['2. Creates the delegation record', tSEQ(p.recordAtoms)+' (comes back when you leave)'],
-    ['Network fees', (p.authFee!=null ? tSEQ(p.authFee)+' + ' : '')+tSEQ(p.createFee)],
-    ['Your stake', 'does not move; the pool can never spend it'],
-  ];
-  const {m, ok, st} = modalRows({title:'Delegate to a staking pool', kv});
+    [W.rowPool, poolName(plan.signer)],
+    poolSizeRow(plan.signer),
+    [W.rowKept, W.joinKeeps(tSEQ(plan.recordAtoms))],
+    plan.keyCoin ? [W.rowFee, tSEQ(plan.createFee)]
+                 : [W.rowFees, (plan.payment.fee!=null ? tSEQ(plan.payment.fee)+' + ' : '')+tSEQ(plan.createFee)],
+    [W.rowStake, W.rowStakeValue],
+  ].filter(Boolean);
+  const {m, ok, st} = modalRows({plain: true, title: W.joinTitle(poolName(plan.signer)), kv});
+  m.querySelector('.card').insertBefore(el('p','sub', W.joinBody), m.querySelector('.kv'));
+  stakeReviewNote(m, note);
+  return await new Promise((resolve)=>{
+    m.querySelector('button.ghost').addEventListener('click', ()=>resolve(false));
+    ok.onclick = async () => {
+      ok.disabled=true;
+      try{
+        const p = await confirmStakeStep(m, st, () => stakeRecords.executeJoin(stakeCtx(), plan),
+          async (n) => { try{ resolve(await reviewJoin(target, report, n)); }catch(e){ say(plainErr(e), true); resolve(false); } });
+        if(!p) return;
+        st.innerHTML='<span class="spin"></span>Broadcasting…';
+        // Both signed; sent now, in this action, only if nothing of this key is mined or waiting.
+        const r = await stakeRecords.sendJoin(ctx, p);
+        m.remove();
+        toast(W.joiningToast, {href:'/explorer/tx/'+r.createTxid, label:r.createTxid.slice(0,18)+'…'});
+        $('delegSigner').value=''; DELEG_SEL=null;
+        resolve(true);
+        await refreshDelegation(); sync().catch(()=>{});
+      }catch(e){
+        const f = stakeFailure(e);
+        st.className='status err'; st.textContent = f.text; ok.disabled = f.final;
+        if(f.final) refreshDelegation().catch(()=>{});
+      }
+    };
+  });
+}
+
+// Moving to another pool, and leaving: each shows what it does and its fee, and needs one
+// confirmation. A move the record cannot afford is refused before anything is signed, with the
+// way forward (stake-records.js MOVE_UNAFFORDABLE). Both are planned without signing; Confirm
+// reads the membership again and signs the step on it, or opens the review again.
+async function reviewMove(target, note){
+  const ctx = stakeCtx();
+  const plan = stakeRecords.planMove(ctx, DELEG, target);
+  const W = STAKE_WORDS;
+  const {m, ok, st} = modalRows({plain: true, title: W.moveTitle(poolName(target)), kv:[
+    ['Network', 'Sequentia testnet'],
+    [W.rowPool, poolName(target)],
+    poolSizeRow(target),
+    [W.rowFee, tSEQ(plan.fee)+' (from what is kept with the pool)'],
+    [W.rowKept, tSEQ(plan.kept)],
+    [W.rowStake, W.rowStakeValue],
+  ].filter(Boolean)});
+  m.querySelector('.card').insertBefore(el('p','sub', W.moveBody), m.querySelector('.kv'));
+  stakeReviewNote(m, note);
   ok.onclick = async () => {
-    ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>Broadcasting…';
+    ok.disabled=true;
     try{
-      const r = await stakeRecords.commitJoin(ctx, p);
-      m.remove();
-      toast('Delegating:', {href:'/explorer/tx/'+r.createTxid, label:r.createTxid.slice(0,18)+'…'});
+      const built = await confirmStakeStep(m, st, async () => stakeRecords.executeMove(stakeCtx(), plan, await discoverDelegation()),
+        async (n) => reopenPoolStep('btnDelegate', () => reviewMove(target, n)));
+      if(!built) return;
+      st.innerHTML='<span class="spin"></span>Broadcasting…';
+      const txid = await stakeRecords.sendMove(stakeCtx(), built, plan);
+      m.remove(); toast(W.moving, {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
       $('delegSigner').value=''; DELEG_SEL=null;
-      await refreshDelegation(); sync().catch(()=>{});
-    }catch(e){ st.className='status err'; st.textContent='Failed: '+prettyErr(e); ok.disabled=false; }
+      await refreshDelegation();
+    }catch(e){ const f = stakeFailure(e); st.className='status err'; st.textContent=f.text; ok.disabled=f.final; if(f.final) refreshDelegation().catch(()=>{}); }
+  };
+}
+async function reviewLeave(note){
+  const ctx = stakeCtx();
+  // Explicit, not confidential: what comes back is an unblinded output of this wallet.
+  const addr = wollet.address(undefined).address().toUnconfidential().toString();
+  // A join of this wallet still waiting for the network (another device's) would put the wallet in
+  // its pool once this record is gone: read before the review, and said on it.
+  const waiting = await stakeRecords.waitingRecords(ctx, { except: DELEG.txid });
+  const plan = stakeRecords.planLeave(ctx, DELEG);
+  const W = STAKE_WORDS;
+  const {m, ok, st} = modalRows({plain: true, title: W.leaveTitle, kv:[
+    ['Network', 'Sequentia testnet'],
+    [W.rowPool, poolName(DELEG.signer)],
+    [W.rowBack, W.leaveBack(W.atLeast(tSEQ(plan.back)))],
+    [W.rowFee, W.atMost(tSEQ(plan.fee))],
+    [W.rowStake, W.rowStakeStays],
+    ...(waiting.length ? [[W.rowWaiting, W.leaveWaiting(poolName(waiting[0].signer))]] : []),
+  ]});
+  m.querySelector('.card').insertBefore(el('p','sub', W.leaveBody), m.querySelector('.kv'));
+  stakeReviewNote(m, note);
+  ok.onclick = async () => {
+    ok.disabled=true;
+    try{
+      const built = await confirmStakeStep(m, st, async () => stakeRecords.executeLeave(stakeCtx(), plan, await discoverDelegation(), addr),
+        async (n) => reopenPoolStep('btnUndelegate', () => reviewLeave(n)));
+      if(!built) return;
+      st.innerHTML='<span class="spin"></span>Broadcasting…';
+      const txid = await stakeRecords.sendLeave(stakeCtx(), built, plan);
+      m.remove(); toast(W.leaving, {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
+      await refreshDelegation();
+    }catch(e){ const f = stakeFailure(e); st.className='status err'; st.textContent=f.text; ok.disabled=f.final; if(f.final) refreshDelegation().catch(()=>{}); }
   };
 }
 
@@ -13106,33 +14082,25 @@ $('btnDelegate').onclick=async()=>{
   $('delegErr').textContent='';
   try{
     const target=($('delegSigner').value||'').trim().toLowerCase();
-    if(!/^0[23][0-9a-f]{64}$/.test(target)) throw new Error('pick a pool above, or paste its 66-character signer key');
+    if(!/^0[23][0-9a-f]{64}$/.test(target)) throw new Error(stakeRecords.BAD_POOL_KEY);
     if(target===signer.stakerPublicKey()) throw new Error('that is your own staking key; delegating to yourself is what already happens with no pool at all');
     rememberSigner(target);
     if(DELEG){
       // Moving pools: the old record is spent and the new one created in ONE
       // transaction, paid for out of the record.
-      const built = await stakeRecords.buildMove(stakeCtx(), DELEG, target);
-      const txid = await broadcastSeqRaw(built.rawHex);
-      toast('Moving to the new pool:', {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
-      await refreshDelegation();
+      await reviewMove(target);
       return;
     }
     await reviewJoin(target);
-  }catch(e){ $('delegErr').className='status err'; $('delegErr').textContent = plainErr(e); }
+  }catch(e){ $('delegErr').className='status err'; $('delegErr').textContent = plainErr(e); addWayOut($('delegErr'), e); }
 };
 
 $('btnUndelegate').onclick=async()=>{
   $('delegErr').textContent='';
   try{
     if(!DELEG) throw new Error('you are not delegating');
-    // Explicit, not confidential: the record spend creates an unblinded output.
-    const addr = wollet.address(undefined).address().toUnconfidential().toString();
-    const built = await stakeRecords.buildLeave(stakeCtx(), DELEG, addr);
-    const txid = await broadcastSeqRaw(built.rawHex);
-    toast('Leaving the pool:', {href:'/explorer/tx/'+txid, label:txid.slice(0,18)+'…'});
-    await refreshDelegation();
-  }catch(e){ $('delegErr').textContent = e?.message ?? String(e); }
+    await reviewLeave();
+  }catch(e){ $('delegErr').className='status err'; $('delegErr').textContent = plainErr(e); }
 };
 
 // The chain tip, for the nLockTime of record spends (the transaction cannot be

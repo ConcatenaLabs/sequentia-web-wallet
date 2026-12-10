@@ -123,7 +123,8 @@ test('staked tokens count in the figure and the headline, each stake once', () =
     ['c', { state: 'unbonding', stake: { value: '6000000000000' }, unbonding: { value: '5999999990000' } }],
     ['d', { state: 'claimed' }], ['e', { state: 'left' }],
   ]);
-  const staked = new Function('localStorage', 'STAKES', 'STAKE_STATES', 'DELEG', 'return ' + fn('stakedAtoms'))(
-    { getItem: () => JSON.stringify(stakes) }, 'k', states, { atoms: '100000' });
+  // The membership, as the Stake tab last read it (index.html STAKING).
+  const staked = new Function('localStorage', 'STAKES', 'STAKE_STATES', 'STAKING', 'keptReading', 'return ' + fn('stakedAtoms'))(
+    { getItem: () => JSON.stringify(stakes) }, 'k', states, { state: 'in-pool', record: { atoms: '100000' } }, () => null);
   assert.equal(staked(), 4000000000000n + 5000000000000n + 5999999990000n + 100000n);
 });

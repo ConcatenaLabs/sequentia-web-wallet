@@ -626,7 +626,122 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
   with too little tSEQ for both the wallet chooses another held asset there and says "Not enough
   tSEQ for the stake and its fee: the fee is paid in <TICKER> instead, chosen below. Press Review
   stake again."
+- A new stake is locked for the network's minimum, about 15 days: the review's **Lock** row says
+  "about 15 days (the network minimum)". A stake bonded earlier under the 43,200-block lock is
+  still found, shown with its own lock ("about 30 days (43,200 blocks)") and taken back.
 - Mix says what is held of the asset, wherever it is held: "you hold <amount> <TICKER>".
+- A stake earns only while a pool makes blocks with its weight, because the wallet makes none
+  itself. When a stake counts and no pool has it, the wallet asks once per stake (the words are
+  `IDLE_WORDS` in `idle-stake.js`), and only when every reading it needs has just answered: "Your
+  stake is not making blocks", why, and two answers. **Join a pool** lists up to three pools that
+  are producing, would hold under a third of all stake once this wallet's stake joined them, and
+  have a payout policy in force that pays their
+  members on the chain (each member its share of every block, or one member per block drawn by
+  stake) at a commission under 100%, with no change to it announced; those producing their share
+  first, then the smallest, the first chosen, each with what it pays and its commission in
+  Ambra's words, and opens the join's review. **Take it back** handles one stake, named when
+  there are several ("This takes back your <amount> stake. Your other stakes stay as they are,
+  and are asked about next time."). It opens that step's review where the lock has passed ("It
+  stops counting as stake once this confirms, and is ready to return to your wallet about two
+  weeks later."), else says when it unlocks ("It is locked until about 1 Jan 2027. … About two
+  weeks after that, it can return to your wallet: that is a step you confirm too.") and, on
+  **Take back when it unlocks**, sets a
+  reminder: once the lock has passed, the next time the wallet is opened it says "Your stake’s
+  lock has passed." with **Take back now** and **Keep staked**; only **Take back now** builds the
+  step and opens its review. Later "Your stake can return to your wallet." with **Return to
+  wallet** and **Not now**, the same way. Dates are written "1 Jan 2027". The stake's
+  line says so and offers **Keep staked**. An answer is kept only once its step is signed: a
+  cancelled or failed review asks again. **Not now** is an answer too: that stake is not asked
+  about again. When pools are making blocks but none can be offered: "No pool can be suggested
+  right now: none of the pools making blocks meets everything this wallet asks of a pool it
+  suggests. You can still choose one yourself on the Stake tab." When none is making blocks:
+  "No pool is making blocks right now, so there is none to join yet." The pool card then says "You are not in a
+  pool." Whatever reaches the wallet's staking address (a pool's payout, a block reward
+  once it can be spent, what a join that did not finish left there, anyone's payment) is in the
+  balance and can be sent like any coin. The next Join uses a coin there, paying nothing more,
+  when it is in a block and holds at least a full join and at most twice that (a join made again
+  uses only the coins of the join it is made again from); otherwise the join
+  pays from tSEQ coins that are in a block and not confidential, and moves no other asset. When
+  the tSEQ it needs is not in a block yet: "Some of the tSEQ this join needs is not in a block
+  yet: try again once it is, in about a minute." When part of it is in confidential coins (received
+  at a confidential address, or the change of a confidential payment): "Some of the tSEQ this join
+  needs is in confidential coins, which a join cannot spend. Send all of your tSEQ to yourself, then
+  try again once that payment is in a block.", with the button "Send all my tSEQ to myself" under
+  it, which opens the Send tab's review of all of the wallet's tSEQ to its own address in the clear,
+  one coin with no change. When the
+  wallet does not hold enough at all, and none can be moved from the Ark: "Not enough tSEQ for this
+  join and its fee: at least <amount> tSEQ short." Whether a join can be made is the payment's own answer,
+  built from those coins, with no margin added: each try asks it again, and says what is still short. A join's row in History
+  offers nothing while it waits and says where it stands, in the Stake tab's words; a waiting
+  leave's row says so too, and the wallet speeds it up by itself as it does any payment. Where the wallet stands is
+  read from the network each time, and the card shows one row, the first that fits: "Could not
+  read where this wallet stands." with **Reload**; "Moving to <pool>: waiting for a block." or
+  "Leaving <pool>: waiting for a block."; "The network has not shown this move." (or "this leave")
+  "You can do it again: only one can go through." with **Move again** (or **Leave again**),
+  **Move** and **Leave**; "In <pool>." with **Move** and **Leave**; "Joining <pool>: waiting for a
+  block."; for a join the network has not taken into a block, "This join was not included in time.
+  You can join again." (where the network drops a join at its last block and that block has
+  passed), "The payment for this join is in a block, the join itself is not. You can join again:
+  only one of the two can go through.", "The payment for this join is waiting for a block, and the
+  network has not shown the join itself. You can join again: only one of the two can go through.",
+  or "The network has not shown this join. You can join again: only one of the two can go
+  through.", each with **Join again**, **Choose another pool** and, quietly, **Send all my tSEQ to
+  myself**; and "You are not in a pool." with **Join**. Doing a step again is safe: a join made
+  again spends a coin every earlier attempt spends, and a move or leave made again spends the same
+  membership, so only one of them can ever go through. Nothing waits for a step the wallet cannot
+  see: a join whose answer never came is offered again at once. When the network refuses a step it
+  says so once, until the next block: "The network did not take this join: <reason>." with the
+  reason in plain words; when it refuses one because it holds an earlier step that uses the same
+  coins: "The network is already holding an earlier step from this wallet that uses these coins.
+  This screen shows where you stand once it reaches a block." **Send all my tSEQ to myself** opens
+  the Send tab's ordinary review of all of the wallet's tSEQ to its own address on the chain; once
+  that payment is in a block, no earlier join can go through, and while the network still holds an
+  earlier step it may be refused with that same sentence. Taking a stake back and returning it stay
+  available in every row. When the last reading held a membership or a waiting join, the figures
+  keep it for ten minutes, with "Until it can be read again, your balance counts the pool
+  membership as it was read at <time>." A join whose coins went to another payment of this wallet
+  is said once: "This join did not go through: its coins were used by another payment from this
+  wallet." A join an earlier version of the
+  wallet kept: "A join started by an earlier version of this wallet did not finish. Nothing more
+  was sent, and your balance shows what this wallet holds." Each is said for the wallet whose
+  step it was, and never for another wallet opened in the same browser. A wallet build that
+  cannot hold the coins at the staking address says "Staking is not available in this build of
+  the wallet. Reload the page, or update this wallet." and offers no stake and no pool step.
+- The Stake tab names its steps as Ambra does: **Take back** (it stops counting as stake) and
+  **Return to wallet** (spendable again, about two weeks later). Joining, moving to another pool
+  and leaving one each show a review with what it does and its fee, and need one confirmation; a
+  pool is named "Pool" and the first eight characters of its key. Nothing is signed until
+  Confirm, and the step then does exactly what its review showed: the same coin, the same amount
+  kept with the pool, and a fee no higher than shown (a leave, a take-back and a return show it
+  "at most", since they pay the fee for the size built). When the network's fee has moved or a
+  coin is gone, nothing is sent and the review opens again: "Something changed since this was
+  shown: the network’s fee, or a coin it uses. Nothing was sent. Here it is again with today’s
+  figures." Until the wallet has read today's network fees, the Stake tab's buttons wait:
+  "Reading today’s network fees. Joining, moving, leaving and taking back wait until they are
+  read."; a failed read says "Today’s network fees could not be read, so joining, moving, leaving
+  and taking back wait. Nothing was done." with **Try again**. A step the network refuses says
+  so in plain words: "The network did not take this step: its fee is less than the network asks
+  for today. Nothing moved; your coins are where they were. Open the step again to see today’s
+  figures." A join whose record the network refuses after its payment went out says so at once:
+  "The network did not take the membership, and this step sent nothing more. Your balance shows
+  what this wallet holds." A move that
+  would leave too little to pay for a move after it is refused before anything is signed:
+  "Moving now would leave too little with this pool to pay for a move after it. Leave this pool,
+  then join the other one." A leave pays what the membership holds when fees have risen past the wallet's rate; when
+  even the network's minimum costs more: "At today’s network fees, leaving this pool costs more
+  than the membership holds. Your stake is not affected and can still be taken back; the
+  membership can be left once fees are lower." A join or a move of this wallet waiting beside a
+  membership is named by its kind: "A join of this wallet to <pool> is also waiting for the
+  network. Moving and leaving wait until the network takes it or drops it." When a join of this
+  wallet is still waiting, the leave's review says "A join of this wallet is still waiting for the
+  network: once you leave, it puts this wallet in <pool>." The pool list says each pool's share
+  "of all stake", its members and the board's verdict ("Producing its share", "Missing some
+  blocks", "Mostly offline", "Not producing yet"). It is in the order the question suggests pools
+  in: those producing their share first, then the smallest. A pool that would hold a third or
+  more of all stake with this wallet's stake in it stays listed, last, with "With your stake in
+  it, this pool would hold <share> of all stake: a third or more." (for the pool it is already
+  in, "… this pool holds …"), and a join's or a move's review to it carries the same line as
+  **Its size**.
 
 ## BTC
 

@@ -234,10 +234,167 @@ Root is flat: production modules and tests sit side by side.
   transaction over a bare script of the staking key, built and signed by SWK for the height of the
   block it enters. It refuses to sign without a chain tip, because the signature a stake record
   spend needs changes at the chain's `pos_records_v2_height`. A join is two transactions (the
-  wallet pays its own staking key, the record spends that coin), persisted before either is
-  broadcast. It finds and unbonds stakes under both locks a Sequentia wallet bonds with
-  (`STAKE_CSVS`: the height lock this page uses and the time lock Ambra uses).
-  `tooling/stake-records-regtest.mjs` runs it against a real node.
+  wallet pays its own staking address, the record spends that coin), both signed before either is
+  sent, then sent in the same action. It finds and unbonds stakes under both locks a Sequentia wallet bonds with
+  (`STAKE_CSVS`: the time lock this page and Ambra bond new stakes with, `TIME_CSV`, and the
+  height lock this page used before).
+  A record a join or a move creates carries the staking key's statement, which SWK signs over the
+  chain's genesis and an expiry height (`STATEMENT_BLOCKS` past the tip); the wallet signs
+  only after `/block-height/0` from its own explorer matches the genesis its network signs for.
+  A record transaction is therefore valid only up to its expiry, which `statementExpiryIn` reads
+  from the transaction itself; once the rule is active, nodes drop a record not mined by then, and
+  the coin it spent is free again. Nothing is stored to be signed or sent later: no join is
+  resumed, retired or replaced by fee. The chain allows one unspent delegation record per staking
+  key, and every step uses the one key, so a wallet can never hold two memberships at once; what a
+  wallet can still cause is a stale record (one it signed, never mined, still held somewhere) mined
+  after the person has left their pool. Pool steps keep the one rule every Sequentia wallet keeps
+  (R1 to R8 below). Before anything is sent, a note of the step is written whole
+  and read back, from the signed bytes (`txidOf`, `parseTx`): the record's id (or the leave's), the
+  coin it spends, its last block, and for a join its payment's id and every coin the payment spends
+  (`NOTES_KEY`, under the staking key: every note in one value, written in one write, so a write
+  that fails leaves them as they were); if that fails, or the bytes are not what the kit said,
+  nothing is sent (R1). Notes that cannot be read are kept as they are and the reading says it
+  could not read where the wallet stands, rather than writing over them. A step rebuilt byte for
+  byte (a join again to the same pool, a move or leave again, before the next block) is the same
+  step: its note stands, and it is sent again. A note is kept until a block ends it: its
+  transaction in a block, its coin spent by another transaction in a block, or, while its payment is
+  in no block, a coin of that payment spent in a block; that spender is read and corroborated. Every
+  reading reads every note again, so a replaced block makes a note live again; no answer from the
+  node, no expiry and no age ends one (R2). Whether the network has a transaction is read from the
+  transaction itself (`txState`: `/tx/<id>`, 404 for one it does not know); the explorer answers
+  `/tx/<id>/status` with `{"confirmed":false}` for ANY id, so that is read only for the block. An
+  answer of "not found" is an answer (a coin whose transaction is known nowhere is not free); only a
+  request that fails, or answers that contradict each other, make the reading say it could not read.
+  A join again that spends the coin of a payment the family made names that payment and its coins in
+  its note, so a block that spends one of them ends it even once the payment is known nowhere.
+  Notes whose transactions conflict over a coin are one family; an ended family
+  is pruned `RECORD_MAX_EXPIRY_BLOCKS` after the block that ended its last note. While a join
+  family is live, a join is made again only from its coins (`planJoin` with `family`, R3): its record
+  coin when its payment can be read or it had none, spent by the record alone when that still pays
+  for a move after it, else by a new payment together with other coins; and when the payment can be
+  read nowhere, a new payment spending every coin the noted one spent. `sendJoin` checks the signed
+  bytes against every earlier record of each live join family (`familyAllows`: a coin they all
+  spend, directly or through the payment their record spends), so at most one record of a family
+  can ever be in a block; a move or a leave always spends the membership, so the same holds for
+  them. With two live join families that share no coin (this device's, and another device's payment
+  taken by R7), a join again's payment spends a coin of each (`families`); when the wallet cannot
+  build that payment, the refusal says so with the way out (`joinFamiliesApart`). A write the
+  reading makes for itself that the browser refuses never changes the row: the card says once that
+  it could not save (`unsaved`, `notSaved`), and the next reading writes again. Where the wallet stands is R4's ten rows, the first that fits (`stakingState`, `row`):
+  could not read; a move or leave in the mempool; one noted and shown nowhere (Move again or Leave
+  again, Move, Leave); in a pool; a join's record in the mempool; a live join family past its last
+  block where the statements rule binds, its payment in a block, its payment in the mempool, or
+  nothing of it shown (Join again, Choose another pool, and the way out); not in a pool. The words
+  are in `stake-words.js`, exactly as the rule writes them. A send's answer only chooses one
+  sentence (`answerClass`: this network's explorer passes on the last line of the node's error,
+  with no code; "conflict" gives `earlierHeld`, R5; a refusal gives `notTaken` with its reason in
+  plain words), shown until a reading at a later block (`ANSWER_KEY`, the state's `answer`). A
+  family whose coins went to another payment of this wallet says once `joinUsed` (`NOTICE_KEY`),
+  withdrawn when that ending is undone (`takeWithdrawn`, `WITHDRAWN_KEY`): whichever reading made
+  it, the page's own or one a send made for itself, the page takes both in one place, when it draws
+  the card. A payment to the staking address in the mempool that no note names and that spends only
+  this wallet's coins (`ctx.spendsOnlyOwn`, the page's `ownUnconfirmed`) is taken for a noted join
+  (R7: another device, a reinstall); one with anyone else's coin never is, and a coin at the staking
+  address that is not in a block and not a live family's own never funds a record. One the wallet
+  has not read yet is read after a scan (`spendsOnlyOwn` answers null meanwhile, and the reading
+  says it could not read); one with a confidential amount is passed by. The way out (R6)
+  is the button that opens the Send tab's ordinary review of all of the wallet's tSEQ to its own
+  address in the clear (`sendAllToSelf`, `sendAllTseqToSelf`): in a block it ends the family; while
+  an earlier step is held it may itself be refused, and then says R5's sentence (that send's own
+  review only, `isWayOut`). A join again is
+  planned from the family's coins as the notes and the explorer give them: for the payment's build
+  and its signing alone, the family's own transactions leave the page's replay of its sends, a scan
+  reads what the explorer shows, every other send of the replay is applied again on it, and the
+  family's are put back at once (`withFamilyFreed`, given the
+  family's ids as `free`), so nothing else built meanwhile spends coins a node may still hold a
+  spend of; at Confirm those coins are read again from the explorer. The page's
+  `planAuthorization` takes the coins a payment must spend (`must`), first and alone before any
+  other. History says a transaction a live note names in the Stake tab's words (`liveNoteTxids`):
+  a block ends a note, and each reading derives that again from the chain.
+  Removing the wallet clears every note and
+  notice (`forgetStakeNotes`).
+  A join an earlier version stored is dropped at the first start (`dropLegacyJoin`), and said
+  once its record is known to be neither mined nor waiting. Outside a live family, a record is
+  funded either by the coin its own join's payment has just made, or by a confirmed coin at the
+  staking address holding at least a full join (what a join puts in plus the record's fee) and at
+  most twice that (`stakingAddressCoins`, `keyCoinFor`), whatever put it there. A
+  join's payment moves nothing but the stake's asset: it spends only confirmed, explicit tSEQ
+  coins, the fewest that cover it, largest first (`paymentCoins`, the page's `buildPayment`,
+  which hands the kit only those, since the kit spends every coin it is handed). When the wallet
+  holds the tSEQ on the chain but not yet in such coins, the join says it is still arriving or in
+  confidential coins (`joinCoinsShort`), and how to make it spendable (the button that sends all
+  of the wallet's tSEQ to itself, `sendAllTseqToSelf`). Whether the payment can be made is the kit's own answer as coins are
+  added, with no margin; when it cannot, its "missing" figure gives what the join needs
+  (`joinShortError`). History never replaces a
+  pool step's own transactions (`recordTxids`: a record's, a leave's, a join's payment while its
+  record waits), nor speeds up a record or a payment; a waiting leave may be sped up, by hand or
+  by itself, with a child of the coin it returns. A kit whose
+  wallet does not hold the staking address's coins is refused for staking
+  (`stakingAddressSupported`). The wallet is built with the staking
+  key (`new Wollet(network, descriptor, signer.stakerPublicKey())`), so the coins at that address
+  are the wallet's own: `balance()` counts them, an ordinary send spends them, and
+  `stakingKeyCoins()` lists them (`ctx.keyCoins`). What the kit signs, and any figure beside
+  `balance()`, reads `spendableUtxos()` (`spendableCoins()`); a flow that signs a coin itself from
+  its derivation (sites, restricted assets, coinjoin, covenant fills) reads `utxos()`, which lists
+  only the descriptor's coins. A record must
+  always pay for its next step, the node wallet's rule: after any join or move it holds at least
+  `RECORD_DUST` plus one move's fee at the rate in force (`minRecordAtoms`), a join puts in that
+  plus ten more moves' fees or `RECORD_ATOMS`, whichever is more (`joinRecordAtoms`), and a move
+  that would leave less is refused before anything is signed (`MOVE_UNAFFORDABLE`: leave, then
+  join the other pool). The rate in force is the page's `policyFeeRate()`, which the payment to the
+  staking key pays too. Every step runs exactly as its review showed it, or not at all: its review
+  is planned without signing (`planJoin`, `planMove`, `planLeave`, `planUnbond`, `planClaim`; the
+  join's payment built unsigned by the page's `planAuthorization`), with each fee at the step's
+  `VBYTES` size, the most it is built at. Confirm reads the rates again, then signs (`executeJoin`
+  and the others): the coin named is the coin used, a join or a move pays exactly the fee shown so
+  what is kept with the pool is what was shown, and a leave, a take-back or a return pays the fee
+  for the size built, never more than shown (`feeAtMostShown`). When that can no longer be done
+  (the rate moved, the coin or the record is gone), nothing is sent and the page opens the review
+  again with `STEP_CHANGED`. Fees and the network's minimum are checked at the size built, as the
+  node counts it, with no margin. No step is planned before the page's first fee-rate read of
+  the session (`ctx.ratesRead`, `RATES_NOT_READ`), the stake bond's
+  Review stake included; a refusal by the network reads in plain words (`refusalWords`). A record
+  refused after its payment went out is said at once (`JOIN_HALF`). A leave pays that
+  rate when the membership holds enough, otherwise what it holds above the coin that comes back
+  (`returnFloorAtoms`: 1,000 atoms or the node's dust for it at tSEQ's price, whichever is more),
+  never below the network's minimum (`floorFeeAtoms`: the reference fee rounded up, then the atoms
+  at tSEQ's rate rounded up, as the node values them); below even that it is refused in Ambra's words
+  (`LEAVE_UNAFFORDABLE`). Before a leave is signed, `waitingRecords` reads the key's unconfirmed
+  history for a join of this wallet still waiting, which the leave's review names. A join, a move
+  and a leave are sent (`sendJoin`, `sendMove`, `sendLeave`) only from the state their review was
+  built in, read strictly at Confirm. The size of a built transaction is measured by the wallet
+  itself (`parseTx`, checked against the node's `vsize`). `VBYTES` holds the sizes measured
+  at the testnet's heights (create 370, move 413, leave 235 vB), which every threshold decided
+  before a build is priced from; every Sequentia wallet prices them from the same three. A strict `findDelegation` fails
+  on any lookup that did not answer. `tooling/stake-records-regtest.mjs` runs it against a real
+  node.
+- `stake-words.js` — the Stake tab's words for its steps and reviews, with Ambra's names for the
+  steps (**Take back**, **Return to wallet**) and pools named `Pool <first 8 hex>`, never by their
+  full key; `stake-words.test.mjs` checks each against the default screens' word list.
+- `idle-stake.js` — a stake of this wallet's key earns only while a pool makes blocks with its
+  weight: the wallet bonds with no committee key and makes no blocks. When a stake counts and no
+  delegation is live, the page (`askIfIdle`) asks once per stake (`toAsk`, `recordAnswer`), only
+  on a complete and fresh reading, whether to join a pool (`poolsToOffer` over the board's answer:
+  declared, eligible, rated above 0, under a third of all stake with this key's counting stake
+  after the step (`shareWith`, as the node counts weight: a signer counts only at `min_stake` or
+  more, so the pool joined, the pool left and the stake itself are each re-counted at the minimum),
+  its `policy_in_force`
+  paying members on the chain (`split` or `lottery`) at a commission under 100%, with no change
+  announced (`policy_pending` empty); in `rankPools`' order, which the Stake page's pool list
+  shares: those producing their share (0.9) first, then the smallest, and any pool that would hold
+  a third or more last, listed with `poolLarge` (and a join's or a move's review with the same
+  line as a row);
+  with none, `whyNoPool` says whether pools are making blocks at all) or take back one stake,
+  named when there are several. Each answer goes through its step's own review and is kept only once that step is signed,
+  or Not now or Take back when it unlocks is pressed. Nothing is ever signed by itself: a stake
+  set to be taken back gets a reminder (`withdrawDue`, `offerWithdrawStep`): when its step is due,
+  a notice (`showStepNotice`) says so, at most once per opening; only its button builds the step
+  and opens that step's review. Keep staked is on the notice and the stake's line, and it is
+  dropped silently if the stake is in a pool again. It offers no way to sign with the stake
+  itself. `tooling/idle-stake-drive.mjs` drives each answer in the page against a real node.
+  Every staking test and drive feeds the pool board's real shape: `tooling/pool-board-fixture.mjs`
+  (the board's own `listpools` sample, `tooling/fixtures/pool-board-listpools.json`), never a
+  hand-made feed.
 - `swap.js` — the Trade tab core and by far the largest file: the symmetric Pay/Receive composer.
   Routing is derived from the chosen assets. It imports the rail modules (`seqob.js`, `btc.js`,
   `covenant*.js`, `ln-rail.js`, `seqln.js`, `submarine.js`, `sbtc.js`, `subswap.js`) and three
