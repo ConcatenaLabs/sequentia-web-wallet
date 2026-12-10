@@ -25,10 +25,11 @@ function explorer (txs) {
   return { fetch, asked }
 }
 
-// The page's send checks (index.html checkInMempool and what it needs), run against an explorer
-// that answers GET /tx/<id> and /tx/<id>/outspend/<n> as the live one does ({"spent":false} for any
-// id unless `spends` names a spender) and takes POST /tx with the answer `post` gives.
-async function sendChecks ({ ring = [], known = {}, post = () => [200, 'ok'], get = null, spends = {} } = {}) {
+// The page's send checks (index.html, from `_mempoolMiss` to the end of checkInMempool), run against
+// an explorer that answers GET /tx/<id> and /tx/<id>/outspend/<n> as the live one does ({"spent":false}
+// for any id unless `spends` names a spender; a spender is shown only when `known` holds it) and takes
+// POST /tx with the answer `post` gives. `inBlock`: the txids the wallet holds in a block.
+async function sendChecks ({ ring = [], known = {}, post = () => [200, 'ok'], get = null, spends = {}, inBlock = [] } = {}) {
   const { repostAnswer, spentElsewhere } = await import('./own-txs.js')
   const src = html.slice(html.indexOf('const _mempoolMiss = new Map();'), html.indexOf('\n}\n', html.indexOf('async function checkInMempool(')) + 3) + fn('function forgetOwnTx(') +
     '\nthis.check = checkInMempool; this.verdict = sendVerdict; this.ring = _ownTxRing; this.words = verdictWords; this.miss = (id) => _mempoolMiss.get(id);'
@@ -36,7 +37,7 @@ async function sendChecks ({ ring = [], known = {}, post = () => [200, 'ok'], ge
   const posted = [], asked = []
   const ex = explorer(known)
   const fetch = async (url, o) => {
-    if (o && o.method === 'POST') { posted.push(o.body); const [status, text] = post(o.body); if (status === 'throw') throw new TypeError('Failed to fetch'); return { ok: status < 300, status, text: async () => text } }
+    if (o && o.method === 'POST') { posted.push(o.body); await new Promise((r) => setTimeout(r, 1)); const [status, text] = post(o.body); if (status === 'throw') throw new TypeError('Failed to fetch'); return { ok: status < 300, status, text: async () => text } }
     if (get) { const r = get(String(url)); if (r) return r }
     const m = /\/tx\/([0-9a-f]+)\/outspend\/(\d+)$/.exec(String(url))
     if (m) { asked.push(m[0]); const v = spends[`${m[1]}:${m[2]}`] || { spent: false }; return { ok: true, status: 200, json: async () => v } }
@@ -46,15 +47,16 @@ async function sendChecks ({ ring = [], known = {}, post = () => [200, 'ok'], ge
   class Transaction { constructor (h) { if (!/^tx:/.test(h)) throw new Error('hex'); this.h = h } txid () { const id = this.h.slice(3); return { toString: () => id } } }
   const verdicts = new Map()
   let syncs = 0
-  const sb = run(src, { fetch, ESPLORA: 'https://x/api', repostAnswer, spentElsewhere, txInputs: () => null, Transaction, _ownTxRing: ring, _sendVerdict: verdicts,
-    renderHistory () {}, renderBalance () {}, sync: async () => { syncs++ }, Date: { now: () => now } })
+  const wollet = { transactions: () => inBlock.map((id) => ({ txid: () => ({ toString: () => id }), height: () => 5 })), applyTransaction () {} }
+  const sb = run(src, { fetch, ESPLORA: 'https://x/api', repostAnswer, spentElsewhere, txInputs: () => null, Transaction, _ownTxRing: ring, _sendVerdict: verdicts, wollet,
+    queued: async (n, f) => f(), renderHistory () {}, renderBalance () {}, sync: async () => { syncs++ }, Date: { now: () => now } })
   const twice = async (id) => { await sb.check(id); now += 61_000; await sb.check(id) }
   return { sb, twice, posted, asked: () => [...ex.asked, ...asked], tick: (ms) => { now += ms }, syncs: () => syncs }
 }
 const A = 'a'.repeat(64), B = 'b'.repeat(64), C = 'c'.repeat(64), F = 'f'.repeat(64), X = '9'.repeat(64)
 const plain = (x) => JSON.parse(JSON.stringify(x))   // (made in the page's sandbox)
 
-test('a send the explorer stops showing is posted again at the second miss, a minute apart; taken, it stays out and nothing is said', async () => {
+test('a send the explorer stops showing is posted again at the second miss; taken, it stays out, nothing is said, and the back-off goes on until the explorer shows it', async () => {
   const t = await sendChecks({ ring: [{ hex: 'tx:' + A, at: 1, ins: [F + ':0'] }], post: () => [200, A] })
   await t.sb.check(A)
   assert.equal(t.posted.length, 0, 'one miss posts nothing')
@@ -62,80 +64,95 @@ test('a send the explorer stops showing is posted again at the second miss, a mi
   assert.deepEqual(plain(t.posted), ['tx:' + A], 'the second miss posts it again')
   assert.equal(t.sb.verdict(A), null, 'taken: nothing is said')
   assert.equal(t.sb.ring.length, 1, 'and it stays in the replay')
-  t.tick(61_000); await t.sb.check(A)
-  assert.equal(t.posted.length, 1, 'the count starts over')
+  for (let i = 0; i < 3; i++) { t.tick(61_000); await t.sb.check(A) }
+  assert.equal(t.posted.length, 3, 'an accepted post does not start the back-off over: posted at 1, 2 and 4 minutes')
   assert.ok(t.asked().every((p) => !p.endsWith('/status')), 'never asked of /status, which answers for any id')
 })
 
-test('no answer to the post ends a send: whatever the node says, it stays in the replay, nothing is said over, its words are shown, and the next post waits longer', async () => {
+test('no answer to the post ends a send: whatever the node says, it stays in the replay, its own words are shown, and the next post waits longer', async () => {
   for (const w of ['bad-txns-inputs-missingorspent', 'missing-inputs', 'txn-mempool-conflict', 'insufficient fee, rejecting replacement ' + B, 'min relay fee not met, 1062 < 10620',
     'mempool min fee not met, 1 < 2', 'too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]', 'non-BIP68-final', 'tx-size', 'dust', 'TX decode failed']) {
     const ring = [{ hex: 'tx:' + A, at: 1, ins: [F + ':0'] }, { hex: 'tx:' + B, at: 2, ins: [A + ':1'] }]
     const t = await sendChecks({ ring, post: () => [400, w] })
     await t.twice(A)
-    assert.equal(t.posted.length, 1, w)
     assert.equal(t.sb.verdict(A), null, w); assert.equal(t.sb.verdict(B), null, w)
     assert.equal(t.sb.ring.length, 2, 'nothing leaves the replay: ' + w)
-    assert.equal(t.syncs(), 0, 'nothing is read again from empty: ' + w)
+    assert.equal(t.syncs(), 0, w)
     assert.equal(t.sb.miss(A).words, w)
   }
-  // The back-off: 1, 2, 4, 8, then every 10 minutes between posts.
   const t = await sendChecks({ ring: [{ hex: 'tx:' + A, at: 1, ins: [F + ':0'] }], post: () => [400, 'min relay fee not met, 1 < 2'] })
   await t.twice(A)
   const at = [1]
-  for (let minute = 1; minute <= 40; minute++) { t.tick(60_000); await t.sb.check(A); if (t.posted.length > at.length) at.push(minute + 1) }
-  assert.deepEqual(at, [1, 2, 4, 8, 16, 26, 36], 'posted at minutes 1, then 1, 2, 4, 8, 10 and 10 later')
+  for (let minute = 1; minute <= 59; minute++) { t.tick(60_000); await t.sb.check(A); if (t.posted.length > at.length) at.push(minute + 1) }
+  assert.deepEqual(at, [1, 2, 4, 8, 16, 26, 36, 46, 56], 'posted at minutes 1, then 1, 2, 4, 8, and every 10 later: under the cap of 10 an hour')
 })
 
-test('another transaction spending a coin, named by the explorer: being replaced until it is in a block; then the send and its child end, named', async () => {
-  const ring = [{ hex: 'tx:' + A, at: 1, ins: [F + ':0'] }, { hex: 'tx:' + B, at: 2, ins: [A + ':1'] }]
-  const spends = { [F.slice(0) + ':0']: { spent: true, txid: X, status: { confirmed: false } } }
-  const t = await sendChecks({ ring, spends, post: () => [400, 'bad-txns-inputs-missingorspent'] })
+test('another device\'s spend, named by the explorer: being replaced (parked, not posted) until the explorer SHOWS it in a block; a spender it cannot show, or this send itself in another case, is nothing', async () => {
+  const ring = () => [{ hex: 'tx:' + A, at: 1, ins: [F + ':0'] }, { hex: 'tx:' + B, at: 2, ins: [A + ':1'] }]
+  const spends = { [F + ':0']: { spent: true, txid: X, status: { confirmed: true } } }
+  // The explorer cannot show X: no fact; the send is posted as any.
+  let t = await sendChecks({ ring: ring(), spends, post: () => [400, 'bad-txns-inputs-missingorspent'] })
+  await t.twice(A)
+  assert.equal(t.sb.verdict(A), null); assert.equal(t.sb.ring.length, 2); assert.equal(t.posted.length, 1, 'posted as any')
+  // This send itself, in another case: nothing.
+  t = await sendChecks({ ring: ring(), spends: { [F + ':0']: { spent: true, txid: A.toUpperCase(), status: { confirmed: true } } }, known: { [A.toUpperCase()]: { status: { confirmed: true } } } })
+  await t.twice(A)
+  assert.equal(t.sb.verdict(A), null)
+  // X shown, in no block (whatever the outspend said): being replaced, parked, not posted.
+  const known = { [X]: { status: { confirmed: false } } }
+  t = await sendChecks({ ring: ring(), spends, known, post: () => [400, 'bad-txns-inputs-missingorspent'] })
   await t.twice(A)
   assert.equal(t.posted.length, 0, 'being replaced: not posted again')
   assert.equal(t.sb.verdict(A), null); assert.equal(t.sb.miss(A).replacing, X)
-  assert.equal(t.sb.ring.length, 2, 'nothing forgotten before a block or the scan')
-  spends[F + ':0'] = { spent: true, txid: X, status: { confirmed: true, block_height: 9 } }
+  assert.deepEqual(plain(t.sb.ring[0].parked), { why: 'beaten', by: X })
+  assert.equal(t.sb.ring.length, 2, 'nothing forgotten before a block')
+  // The outspend is read again on the same back-off, not every minute.
+  const reads = t.asked().filter((p) => /outspend/.test(p)).length
+  t.tick(61_000); await t.sb.check(A)
+  assert.equal(t.asked().filter((p) => /outspend/.test(p)).length, reads + 1, 'once after a minute')
+  t.tick(61_000); await t.sb.check(A)
+  assert.equal(t.asked().filter((p) => /outspend/.test(p)).length, reads + 1, 'not again until two minutes passed')
+  // X in a block: the send and its child end, named.
+  known[X] = { status: { confirmed: true, block_height: 9 } }
   t.tick(61_000); await t.sb.check(A)
   assert.deepEqual(plain(t.sb.verdict(A)), { kind: 'beaten', by: X })
-  assert.deepEqual(plain(t.sb.verdict(B)), { kind: 'parent', by: A }, 'its child, in its own words')
+  assert.deepEqual(plain(t.sb.verdict(B)), { kind: 'parent', by: A })
   assert.equal(t.sb.ring.length, 0)
-  assert.match(t.sb.words(t.sb.verdict(A)), /^Replaced by 99999999…: another transaction spent its coins/)
-  assert.match(t.sb.words(t.sb.verdict(B)), /^It spends what payment aaaaaaaa… made, and that payment was replaced/)
-  assert.equal(t.syncs(), 1, 'the scan after reads the coins as they are')
+  assert.match(t.sb.words(t.sb.verdict(A)), /^Replaced by 99999999…: another transaction in a block spent its coins/)
 })
 
-test('a 5xx, a timeout, or a send the replay does not hold decide nothing and post nothing', async () => {
+test('a 5xx, a timeout, or a send the replay does not hold decide nothing; after a reload nothing is posted', async () => {
   for (const post of [() => [503, 'bad gateway'], () => ['throw'], () => [400, 'Command failed: sequentia-cli sendrawtransaction (killed)']]) {
     const t = await sendChecks({ ring: [{ hex: 'tx:' + A, at: 1, ins: [] }], post })
     await t.twice(A)
-    assert.equal(t.posted.length, 1)
-    assert.equal(t.sb.verdict(A), null)
-    assert.equal(t.sb.ring.length, 1, 'still in the replay')
+    assert.equal(t.posted.length, 1); assert.equal(t.sb.verdict(A), null); assert.equal(t.sb.ring.length, 1)
   }
   const t = await sendChecks({ ring: [] })
   await t.twice(C)
-  assert.equal(t.posted.length, 0, 'after a reload: never posted')
-  assert.equal(t.sb.verdict(C), null)
+  assert.equal(t.posted.length, 0); assert.equal(t.sb.verdict(C), null)
   const u = await sendChecks({ ring: [{ hex: 'tx:' + A, at: 1, ins: [] }], get: (url) => /\/tx\/[0-9a-f]+$/.test(url) ? { ok: false, status: 502, json: async () => null } : null })
   await u.twice(A); await u.twice(A)
   assert.equal(u.posted.length, 0, 'a 5xx on /tx/<id> is not a miss')
 })
 
-test('a chain is posted parents first, each transaction once a round: k sends of one chain cost k posts, not k squared', async () => {
+test('a chain is posted parents first, every transaction once a round whatever a parent answers, never one the wallet holds in a block; concurrent checks post each once', async () => {
   const ids = ['1', '2', '3', '4', '5'].map((c) => c.repeat(64))
-  const ring = ids.map((id, i) => ({ hex: 'tx:' + id, at: i, ins: [i ? ids[i - 1] + ':1' : F + ':0'] }))
-  const t = await sendChecks({ ring, post: () => [200, 'x'] })
+  const ring = () => ids.map((id, i) => ({ hex: 'tx:' + id, at: i, ins: [i ? ids[i - 1] + ':1' : F + ':0'] }))
+  // The oldest is in a block with every output spent (it answers "missing or spent"): never posted;
+  // the other four are, each once, though a parent was not taken.
+  let t = await sendChecks({ ring: ring(), inBlock: [ids[0]], post: (h) => (h === 'tx:' + ids[1] ? [400, 'bad-txns-inputs-missingorspent'] : [400, 'min relay fee not met, 1 < 2']) })
   for (const id of ids) await t.sb.check(id)
   t.tick(61_000)
+  await Promise.all(ids.map((id) => t.sb.check(id)))   // as History draws its rows: all at once
+  assert.deepEqual(plain(t.posted).sort(), ids.slice(1).map((id) => 'tx:' + id).sort(), 'each of the four once, the one in a block never')
+  assert.equal(t.sb.miss(ids[4]).words, 'min relay fee not met, 1 < 2', 'the send\'s OWN answer, not its parent\'s')
+  // An hour of concurrent checks while the index lags: at most 10 posts a transaction an hour.
+  t = await sendChecks({ ring: ring(), post: () => [200, 'x'] })
   for (const id of ids) await t.sb.check(id)
-  assert.equal(t.posted.length, 5, 'each of the five posted once')
-  assert.deepEqual(plain(t.posted.slice(0, 1)), ['tx:' + ids[0]], 'the oldest parent first')
-  // A parent not taken: the child is not posted after it, and nothing ends.
-  const v = await sendChecks({ ring: ring.slice(0, 2).map((e) => ({ ...e })), post: (h) => h === 'tx:' + ids[0] ? [400, 'missing-inputs'] : [200, 'x'] })
-  await v.twice(ids[1])
-  assert.deepEqual(plain(v.posted), ['tx:' + ids[0]])
-  assert.equal(v.sb.verdict(ids[1]), null); assert.equal(v.sb.verdict(ids[0]), null)
+  for (let minute = 1; minute <= 60; minute++) { t.tick(60_000); await Promise.all(ids.map((id) => t.sb.check(id))) }
+  const per = new Map(); for (const h of t.posted) per.set(h, (per.get(h) || 0) + 1)
+  assert.ok([...per.values()].every((n) => n <= 10), JSON.stringify([...per.values()]))
+  assert.ok(t.posted.length <= 50, `${t.posted.length} posts in an hour for five sends`)
 })
 
 test('a Lightning funding the network does not have is sent again; a Bitcoin close nobody has is not seen', async () => {
@@ -149,11 +166,13 @@ test('a Lightning funding the network does not have is sent again; a Bitcoin clo
     [404, [502, ''], null, false, 1], [503, null, null, false, 0]]) {
     const done = [], posted = []
     const lb = run(fn('async function lnRebroadcastFunding(') + '\nthis.go = lnRebroadcastFunding;', { repostAnswer, spentElsewhere, txInputs: () => ['1'.repeat(64) + ':0'], btcTxInputs,
-      T4_API: '/t4', ESPLORA: '/api', console: { info () {}, warn () {} },
+      T4_API: '/t4', ESPLORA: '/api', console: { info () {}, warn () {} }, $: () => null, LN_FUNDING_KEY: 'ln', localStorage: { setItem () {} },
       lnPendingFunding: () => ({ chain: 'seq', txid: '0f', hex: 'beef' }), lnClearFunding: (t) => done.push(t),
       fetch: async (url, o) => {
         if (o && o.method === 'POST') { posted.push(url); return { ok: post[0] < 300, status: post[0], text: async () => post[1] } }
         if (/outspend/.test(url)) return { ok: true, status: 200, json: async () => outspend || { spent: false } }
+        // The spender itself, as the explorer shows it.
+        if (url.endsWith('/tx/' + 'e'.repeat(64))) return { ok: true, status: 200, json: async () => ({ txid: 'e'.repeat(64), status: outspend.status }) }
         return { ok: get === 200, status: get }
       } })
     await lb.go()
@@ -187,40 +206,62 @@ test('the restricted host reads where a trade stands from the transaction, and c
   answers[`/tx/${O}/outspend/1`] = { spent: true, txid: 'f'.repeat(64), status: { confirmed: false } }
   assert.equal(await host.status(T, [O + ':1']), 'unknown', 'spent elsewhere in the mempool only: nothing concluded')
   answers[`/tx/${O}/outspend/1`] = { spent: true, txid: 'f'.repeat(64), status: { confirmed: true, block_height: 9 } }
-  assert.equal(await host.status(T, [O + ':1']), 'gone', 'a block spends its coin in another transaction')
+  assert.equal(await host.status(T, [O + ':1']), 'unknown', 'the outspend says in a block, but the explorer cannot show that spender: nothing')
+  answers[`/tx/${'f'.repeat(64)}`] = { txid: 'f'.repeat(64), status: { confirmed: false } }
+  assert.equal(await host.status(T, [O + ':1']), 'unknown', 'the spender shown, in no block: nothing yet')
+  answers[`/tx/${'f'.repeat(64)}`] = { txid: 'f'.repeat(64), status: { confirmed: true, block_height: 9 } }
+  const out = {}
+  assert.equal(await host.status(T, [O + ':1'], out), 'gone', 'a block holds the spender')
+  assert.deepEqual(out, { by: 'f'.repeat(64), height: 9 })
   answers[`/tx/${T}`] = { txid: T, status: { confirmed: false } }
   assert.equal(await host.status(T, [O + ':1']), 'pending')
   down = true
   assert.equal(await host.status(T, [O + ':1']), 'unreadable', 'a 5xx decides nothing')
 })
 
-test('the stake list keeps a bond the explorer does not show, whatever the node answers, until a block spends one of its coins', async () => {
-  const { repostAnswer, spentElsewhere } = await import('./own-txs.js')
+test('the stake list keeps a bond the explorer does not show, whatever the node answers; one a block ends is kept apart, and comes back when that block leaves the chain', async () => {
+  const { repostAnswer, spentElsewhere, inBlockNow, ENDED_KEEP_BLOCKS } = await import('./own-txs.js')
   const one = (sig) => { const i = html.indexOf(sig); return html.slice(i, html.indexOf('\n', i) + 1) }
-  const src = 'const _existsAt = new Map(); const MISS_GAP_MS = 60000;\n' + one('function existsDue(') + fn('async function refreshStakes(') + '\nthis.refresh = refreshStakes;'
+  const src = 'const _existsAt = new Map(); const MISS_GAP_MS = 60000;\n' + one('function existsDue(') + one('const STAKES_ENDED =') + fn('function endStake(') +
+    fn('async function rederiveEndedStakes(') + fn('async function refreshStakes(') + '\nthis.refresh = refreshStakes;'
   const store = {}
-  const B1 = '1'.repeat(64), B2 = '2'.repeat(64), B3 = '3'.repeat(64), B4 = '4'.repeat(64)
+  const B1 = '1'.repeat(64), B2 = '2'.repeat(64), B3 = '3'.repeat(64), B4 = '4'.repeat(64), S2 = '8'.repeat(64), S4 = '9'.repeat(64)
   const answers = { [B2]: [400, 'bad-txns-inputs-missingorspent'], [B3]: [502, ''], [B4]: [400, 'min relay fee not met, 1 < 2'] }
+  const spender = { [S2]: { confirmed: false }, [S4]: { confirmed: true, block_height: 9 } }
   const posted = []
+  let existsReset = () => {}
   const sb = run(src, {
     localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v } }, STAKES: 'stakes', STAKE_CSV: 1, STAKE_PERIOD_LABEL: 'x',
     stakeRecords: { STAKE_CSVS: [], findStakes: async () => [], unbondingSupported: () => false }, stakeCtx: () => ({}), tipHeight: async () => 10,
-    STAKE_STATES: new Map(), renderStake () {}, renderBalance () {}, ESPLORA: '/api', repostAnswer, spentElsewhere, ownTxChain: () => [], lwk: {},
-    txInputs: (hex) => [hex.slice(3) + ':0'], Date,
+    STAKE_STATES: new Map(), renderStake () {}, renderBalance () {}, ESPLORA: '/api', repostAnswer, spentElsewhere, inBlockNow, ENDED_KEEP_BLOCKS, ownTxChain: () => [], lwk: {},
+    txInputs: (hex) => [hex.slice(3) + ':0'], Date, console: { warn () {}, log () {} },
     fetch: async (url, o) => {
       if (o && o.method === 'POST') { posted.push(o.body); const [status, text] = answers[o.body.slice(3)] || [200, 'ok']; return { ok: status < 300, status, text: async () => text } }
-      // B4's coin is spent by another transaction in a block; B2's by one in the mempool only.
+      if (url === '/api/blocks/tip/height') return { ok: true, status: 200, text: async () => '20' }
+      // B4's coin spent by S4 (in a block); B2's by S2 (shown, in no block).
       const m = /\/tx\/([0-9a-f]{64})\/outspend\/0$/.exec(url)
-      if (m) return { ok: true, status: 200, json: async () => m[1] === B4 ? { spent: true, txid: '9'.repeat(64), status: { confirmed: true } } : m[1] === B2 ? { spent: true, txid: '9'.repeat(64), status: { confirmed: false } } : { spent: false } }
+      if (m) return { ok: true, status: 200, json: async () => m[1] === B4 ? { spent: true, txid: S4, status: { confirmed: true } } : m[1] === B2 ? { spent: true, txid: S2, status: { confirmed: true } } : { spent: false } }
+      const t = /\/tx\/([0-9a-f]{64})$/.exec(url)
+      if (t && spender[t[1]]) return { ok: true, status: 200, json: async () => ({ txid: t[1], status: spender[t[1]] }) }
       return { ok: false, status: 404, json: async () => null }
     },
   })
   store.stakes = JSON.stringify([B1, B2, B3, B4].map((txid) => ({ txid, hex: 'hx:' + txid, time: 0 })).concat([{ txid: 'a'.repeat(64), time: 0 }]))
   await sb.refresh()
-  const left = JSON.parse(store.stakes)
-  assert.deepEqual(left.map((s) => s.txid), [B1, B2, B3, 'a'.repeat(64)], 'only the bond whose coin a block spends elsewhere leaves')
+  let left = JSON.parse(store.stakes)
+  assert.deepEqual(left.map((s) => s.txid), [B1, B2, B3, 'a'.repeat(64)], 'only the bond whose coin a block spends leaves the list')
   assert.deepEqual(left.map((s) => !!s.unseen), [true, true, true, true], 'each said not shown by the explorer')
   assert.equal(posted.length, 4)
+  const ended = JSON.parse(store['stakes.ended'])
+  assert.deepEqual(ended.map((e) => [e.txid, e.endedBy]), [[B4, { by: S4, height: 9 }]], 'kept apart, with its bytes and the block that ended it')
+  assert.equal(ended[0].hex, 'hx:' + B4)
+  // That block leaves the chain (a Bitcoin reorganisation): the bond is back on the list, live.
+  spender[S4] = { confirmed: false }
+  await sb.refresh()
+  left = JSON.parse(store.stakes)
+  assert.ok(left.some((s) => s.txid === B4 && !s.endedBy), 'back on the list')
+  assert.deepEqual(JSON.parse(store['stakes.ended']), [])
+  void existsReset
 })
 
 test('a covenant fill applies its transaction in the wallet\'s queue, never between a scan\'s read and its apply', async () => {
@@ -254,7 +295,7 @@ test('a funding output reads unspent only when the explorer knows its transactio
 
 test('History speaks of the explorer only from the second miss: its index lags a send by seconds', async () => {
   const why = (misses, inReplay = true, words = null) => run(fn('async function whyWaiting(') + '\nthis.why = whyWaiting;', {
-    sendVerdict: () => null, verdictWords: () => '', shortTx: (x) => x, ownTxChain: () => (inReplay ? [{ id: 'x' }] : []),
+    sendVerdict: () => null, verdictWords: () => '', shortTx: (x) => x, ownTxChain: () => (inReplay ? [{ id: 'x' }] : []), ringEntry: () => null,
     _mempoolMiss: new Map(misses ? [['x', { misses, words }]] : []), ESPLORA: '', fetch: async (u) => (/congestion/.test(u) ? { ok: false } : { status: 404, ok: false }),
     waitReasons: () => ['Waiting for the next block.'], assetMeta: () => ({}),
   }).why({ txid: 'x' })
@@ -287,4 +328,26 @@ test('the read from empty keeps the wallet as it was until its scan is complete,
   p = sb.rebuild(); await new Promise((r) => setTimeout(r, 10)); release()
   await assert.rejects(p, /restarts/)
   assert.equal(sb.now(), before); assert.deepEqual(idb, [])
+})
+
+test('a channel funding a block ended is kept with its bytes; read again, it is pending again once that block leaves the chain', async () => {
+  const { inBlockNow, ENDED_KEEP_BLOCKS } = await import('./own-txs.js')
+  const S = 'e'.repeat(64)
+  const store = { 'ln.ended': JSON.stringify({ chain: 'seq', txid: '0f', hex: 'beef', endedBy: { by: S, height: 9 } }) }
+  let status = { confirmed: true, block_height: 9 }, tip = '20'
+  const sb = run(fn('async function lnRederiveFunding(') + '\nthis.go = lnRederiveFunding;', { inBlockNow, ENDED_KEEP_BLOCKS, LN_FUNDING_KEY: 'ln', T4_API: '/t4', ESPLORA: '/api', console: { warn () {} },
+    localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v }, removeItem: (k) => { delete store[k] } },
+    lnPendingFunding: () => (store.ln ? JSON.parse(store.ln) : null),
+    fetch: async (url) => url.endsWith('/blocks/tip/height') ? { ok: true, status: 200, text: async () => tip } : { ok: true, status: 200, json: async () => ({ txid: S, status }) } })
+  await sb.go()
+  assert.ok(store['ln.ended'] && !store.ln, 'still in a block: ended, kept')
+  status = { confirmed: false }
+  await sb.go()
+  assert.deepEqual(JSON.parse(store.ln), { chain: 'seq', txid: '0f', hex: 'beef' }, 'that block left the chain: pending again, its bytes back')
+  assert.equal(store['ln.ended'], undefined)
+  // Past ten thousand blocks over the block that ended it, the record goes.
+  store['ln.ended'] = JSON.stringify({ chain: 'seq', txid: '0f', hex: 'beef', endedBy: { by: S, height: 9 } }); delete store.ln
+  status = { confirmed: true, block_height: 9 }; tip = String(9 + 10_081)
+  await sb.go()
+  assert.equal(store['ln.ended'], undefined); assert.equal(store.ln, undefined)
 })

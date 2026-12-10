@@ -820,6 +820,7 @@
         <div class="warn hide" id="lnStrandNote" style="margin-bottom:10px"></div>
         <div class="warn hide" id="lnUpgradeNote" style="margin-bottom:10px"></div>
         <div class="status hide" id="lnCreditNote" style="margin-bottom:10px"></div>
+        <div class="sub hide" id="lnFundingNote" style="margin-bottom:10px"></div>
         <details class="ln-note hide" id="lnHelpNote">
           <summary>About your Lightning balances</summary>
           <ul class="sub ln-help">
@@ -1600,9 +1601,9 @@
           </ul>
           <p>Each one checks, just before you sign, that the stuck transaction has not confirmed in the meantime.</p>
         </details>
-        <details id="faq-dropped"><summary>What does "Replaced" mean?</summary>
-          <p>A payment ends in one of two ways: a block holds it, or another transaction spends the same coins. <b>Replaced by</b> names that other transaction: a payment from another device of this wallet, or a new version of the same payment. Once it is in a block, the payment it replaced can never confirm; until then the row says it is being replaced, and a block decides which one counts.</p>
-          <p>When the explorer does not show a payment (its server restarted, or the payment fell out of one mempool), the wallet sends it again by itself and shows what the explorer answered. Whatever that answer, the payment is still on its way, and its coins stay spent, until a block holds it or another transaction spends them. Do not send it again by another way: both could confirm.</p>
+        <details id="faq-dropped"><summary>What do "Replaced" and "Being replaced" mean?</summary>
+          <p>A payment ends in one of two ways: a block holds it, or a block holds another transaction that spends the same coins. <b>Replaced by</b> names that other transaction: a payment from another device of this wallet, or a new version of the same payment. Until a block holds one of them, the row says <b>Being replaced</b>: the wallet keeps this one, does not count its coins twice, and a block decides which one counts. If a Bitcoin reorganisation takes that block back, the payment is live again.</p>
+          <p>When the explorer does not show a payment (its server restarted, or the payment fell out of one mempool), this page sends it again by itself for an hour after you made it, and shows what the explorer answered; whatever that answer, the payment is still on its way. After that hour, or once the page has been reloaded, the wallet no longer has a copy to send: a block can still take the payment in, and its coins count as yours again once the explorer has shown for a while that it is not there. Do not send it again by another way while it may still confirm: both could.</p>
         </details>
         <details id="faq-blinded"><summary>What is a blinded address, and can I bring those coins back to my usual address?</summary>
           <p>Every address of this wallet has two forms. The usual one, starting tb1, receives in the clear: anyone can see on the explorer how much of which asset arrived. The blinded one, starting tsqb1, hides the amount and the asset from everyone but you. Both belong to this wallet and to the same recovery phrase.</p>
@@ -1945,7 +1946,7 @@ import { composerState, setComposerRail, canonicalPair } from './swap.js';
 import { mountPageApi } from './wallet-api.js';
 import { mountContracts } from './contracts.js';
 import { watchTips } from './tip-watch.js';
-import { reapplyUnseen, heldInputs, txInputs, btcTxInputs, doubleCounted, repostAnswer, spentElsewhere } from './own-txs.js';
+import { reapplyUnseen, heldInputs, walletInputs, txInputs, btcTxInputs, doubleCounted, repostAnswer, spentElsewhere, inBlockNow, ENDED_KEEP_BLOCKS } from './own-txs.js';
 import { watchInvoicePaid } from './ln-invoice-watch.js';
 
 const ESPLORA = location.origin + '/api';
@@ -4421,10 +4422,17 @@ function forgetOwnTx(txid){
 // Only those the scan has not returned (own-txs.js says why the others must be left alone). A send that
 // left on a fact (another transaction spends its coins, or the one whose outputs it spends) is said so
 // in History, naming that transaction.
-function reapplyOwnTxs(){
+// A verdict is derived again at every scan: one whose spender is no longer in a block in the wallet's
+// view (a block a Bitcoin reorganisation took back) is withdrawn, and that send is read as any other.
+// `w`: the wallet to apply them to (a wallet read from empty, before it is put in place).
+function reapplyOwnTxs(w = wollet){
   const dropped = [];
-  reapplyUnseen(wollet, _ownTxRing, (hex) => new Transaction(hex), Date.now(), undefined, { dropped });
+  reapplyUnseen(w, _ownTxRing, (hex) => new Transaction(hex), Date.now(), undefined, { dropped });
   for (const d of dropped) if (d.final) _sendVerdict.set(d.txid, { kind: d.why==='parent' ? 'parent' : 'beaten', by: d.by });
+  if(_sendVerdict.size){
+    let inBlock; try{ inBlock = new Set(w.transactions().filter((t) => t.height() != null).map((t) => t.txid().toString())); }catch{ return; }
+    for(const [id, v] of [..._sendVerdict]) if(v.kind==='beaten' && !inBlock.has(v.by)){ _sendVerdict.delete(id); for(const [c, cv] of [..._sendVerdict]) if(cv.kind==='parent' && cv.by===id) _sendVerdict.delete(c); }
+  }
 }
 // SINGLE-FILE QUEUE for the shared wasm objects (wollet + esplora client). wasm-bindgen
 // forbids re-entrant mutable use of one object ("recursive use of an object detected which
@@ -4585,7 +4593,7 @@ async function openWallet(phrase, kind = 'bip39'){
   // Finish a Move-to-Lightning that was interrupted after its deposit landed (funds on the user's
   // own node, never lost) — self-healing so a network blip / reload can't strand a deposit.
   try{ updateLnMoveBanner(); }catch{}   // show the in-flight banner immediately if a move is still pending from last session
-  try{ lnRebroadcastFunding(); }catch{}
+  try{ lnRederiveFunding().then(()=>lnRebroadcastFunding()).catch(()=>{}); }catch{}
   try{ lnResumeReceiveRoom(); }catch{}
   setInterval(()=>{ watchOwnConfirmations().catch(()=>{}); }, 15000);
   try{ resumeMove(); }catch(e){ console.warn('[resume] move resume failed:', e?.message??e); }
@@ -6523,18 +6531,42 @@ async function lnFundDirectSeq({ address, script, amount, asset, complete, onBro
 // 5xx, ends it; the next open tries again.
 async function lnRebroadcastFunding(){
   const f = lnPendingFunding();
-  if(!f || !f.hex) return;
+  // A funding that waits says so, once, under the Lightning card: what it waits for.
+  const note = (t) => { const n=$('lnFundingNote'); if(!n) return; n.textContent=t||''; n.classList.toggle('hide', !t); };
+  if(!f || !f.hex){ note(''); return; }
   try{
     const api = f.chain==='btc' ? T4_API : ESPLORA;
     const r = await fetch(api+'/tx/'+f.txid);
-    if(r.ok){ lnClearFunding(f.txid); return; }
+    if(r.ok){ lnClearFunding(f.txid); note(''); return; }
     if(r.status!==404) return;
+    note('A channel funding is waiting: the explorer does not show it yet. The wallet sends it again each time it opens, until a block holds it or another transaction spends its coins.');
     const b = await fetch(api+'/tx', { method:'POST', body: f.hex });
     if(repostAnswer(b.status, await b.text().catch(()=>'')).kind==='live'){ console.info('[ln] channel funding '+f.txid+' broadcast again'); return; }
     const ins = f.chain==='btc' ? btcTxInputs(f.hex) : txInputs(f.hex);
     const sp = await spentElsewhere(async (path) => { const q = await fetch(api+path); if(q.status===404) return null; if(!q.ok) throw new Error('HTTP '+q.status); return q.json(); }, f.txid, ins);
-    if(sp && sp.final){ console.warn('[ln] channel funding '+f.txid+': a block holds '+sp.by+', which spends its coins; given up'); lnClearFunding(f.txid); }
+    if(sp && sp.final){
+      // Ended by a block: kept, with its bytes, under a key of its own (lnRederiveFunding reads it again).
+      console.warn('[ln] channel funding '+f.txid+': a block holds '+sp.by+', which spends its coins; ended, kept');
+      try{ localStorage.setItem(LN_FUNDING_KEY+'.ended', JSON.stringify({ ...f, endedBy: { by: sp.by, height: sp.height } })); }catch{}
+      lnClearFunding(f.txid);
+    }
   }catch(e){ console.warn('[ln] channel funding rebroadcast (retried on the next open):', e?.message??e); }
+}
+// A funding ended by a block is read again at each open and on the reorganisation path: while that
+// block is in the chain it stays ended, and once ENDED_KEEP_BLOCKS have passed over it the record goes;
+// a block a Bitcoin reorganisation took back makes it pending again (posted again from its bytes),
+// unless another funding is pending by then. A failed read changes nothing.
+async function lnRederiveFunding(){
+  let x; try{ x=JSON.parse(localStorage.getItem(LN_FUNDING_KEY+'.ended')||'null'); }catch{ return; }
+  if(!x || !x.endedBy) return;
+  const api = x.chain==='btc' ? T4_API : ESPLORA;
+  const read = async (path) => { const q = await fetch(api+path); if(q.status===404) return null; if(!q.ok) throw new Error('HTTP '+q.status); return path.startsWith('/blocks/tip') ? q.text() : q.json(); };
+  try{
+    const b = await inBlockNow(read, x.endedBy.by);
+    if(b.in){ if(Number(await read('/blocks/tip/height')) - (x.endedBy.height ?? b.height) > ENDED_KEEP_BLOCKS) localStorage.removeItem(LN_FUNDING_KEY+'.ended'); return; }
+    localStorage.removeItem(LN_FUNDING_KEY+'.ended');
+    if(!lnPendingFunding()){ const { endedBy, ...f } = x; localStorage.setItem(LN_FUNDING_KEY, JSON.stringify(f)); console.warn('[ln] the block that ended channel funding '+f.txid+' left the chain; pending again'); }
+  }catch{}
 }
 // Every Move funds its channel in one transaction when the service can; a service without the
 // endpoints gets the deposit to the node.
@@ -8200,6 +8232,9 @@ let _scannedOnce = false;   // false until the first live scan completes; gates 
 async function rebuildAfterReorg(e){
   console.warn('[sync] the chain went back below this wallet, rebuilding from empty:', e?.message??e);
   await rebuildFromEmpty();
+  // What a block ended is read again from the chain now (each also at its own screen's next read):
+  // the replay's sends (reapplyOwnTxs, above), ended stakes, an ended funding, a join's stored bytes.
+  setTimeout(() => { rederiveEndedStakes().catch(()=>{}); lnRederiveFunding().catch(()=>{}); try{ stakeRecords.resumeJoin(stakeCtx()).catch(()=>{}); }catch{} }, 0);
 }
 // The wallet read again from empty, then the page's own sends on top. It is read into a wallet of its
 // own and put in place only once that read is complete, and only then is the scan cache dropped: until
@@ -8209,10 +8244,12 @@ async function rebuildFromEmpty(){
   const w = new Wollet(network, signer.wpkhSlip77Descriptor());
   const u = await client.fullScan(w);
   if(u) w.applyUpdate(u);
-  wollet = w;
+  // The page's own sends on it, and the cache dropped, before it is put in place: no moment shows the
+  // new wallet without them.
+  try { reapplyOwnTxs(w); } catch {}
   try{ await idbPut(wolletKey(), null); await idbPut(wolletKey()+':at', null); }catch{}
   _cacheRestored = false; _cachePersisted = false;
-  try { reapplyOwnTxs(); } catch {}
+  wollet = w;
 }
 // Coins a read from empty was made for: never read from empty twice in a row for the same coin.
 const _rebuiltFor = new Set();
@@ -8252,11 +8289,20 @@ async function _syncImpl(){
           console.warn('[sync] coins counted unspent that the wallet spends, rebuilding from empty:', twice);
           for(const k of twice) _rebuiltFor.add(k);
           await rebuildFromEmpty();
+          // Still counted twice: the replay's send that spends the coin leaves it only when the other
+          // transaction spending that coin is in a block (fact (2)); otherwise it is parked.
           const still = doubleCounted(wollet);
-          for(const e of _ownTxRing.slice()) if((e.ins || []).some((k) => still.includes(k))){
-            try{ const id = new Transaction(e.hex).txid().toString(); console.warn('[sync] still counted twice after the read from empty; its send leaves the replay:', id); forgetOwnTx(id); }catch{}
+          if(still.length){
+            let spentInBlock = new Set();
+            try{ for(const t of wollet.transactions()) if(t.height() != null) for(const k of walletInputs(t)) spentInBlock.add(k); }catch{}
+            for(const e of _ownTxRing.slice()) for(const k of (e.ins || []).filter((x) => still.includes(x))){
+              const id = txIdOf(e.hex); if(!id) continue;
+              if(spentInBlock.has(k)){ console.warn('[sync] still counted twice after the read from empty; another transaction in a block spends its coin, so it leaves the replay:', id); forgetOwnTx(id); }
+              else { console.warn('[sync] still counted twice after the read from empty; parked:', id); e.parked = { why:'beaten', by:'' }; }
+              break;
+            }
           }
-        } else if(!twice.length) _rebuiltFor.clear();
+        } else if(update && !twice.length) _rebuiltFor.clear();
       }catch(e){
         // The chain went back below what the wallet saw (reorg.js): rebuilt from empty, never stuck.
         if(!isStaleTipError(e)) throw e;
@@ -8273,6 +8319,7 @@ async function _syncImpl(){
     // used on either chain; one New code moved to stays while it is unused (receive-index.js).
     addrIndex = shownReceiveIndex(addrIndex, unifiedNextUnused()); keepRecvIndex(addrIndex);
     renderBalance(); renderHistory(); renderReceive(); refreshStakes(); refreshDelegationHeld(); populateFeeAssets(); refreshRecipientAssets();
+    checkReplay();   // the replay's sends the wallet does not hold: posted again, or read as ended, like a History row
     // Default mode: coins new on the chain go into the tree by themselves (leaves.js boardArrivals).
     try{ const k=JSON.stringify(balObj(), (_, v)=> typeof v==='bigint' ? String(v) : v); if(k!==_onchainSeen){ _onchainSeen=k; if(leavesApi) leavesApi.boardSoon(); } }catch{}
     // Default mode: BTC confirmed at the wallet's address goes into the Bitcoin ark by itself.
@@ -11618,7 +11665,13 @@ function renderHistory(){
     if(k && k.kind==='speedup') mid.appendChild(el('div','kind','Speeds up '+short(k.of)));
     else if(k && k.kind==='bump') mid.appendChild(el('div','kind','Same payment as '+short(k.of)+', at a higher fee'));
     else if(k && k.kind==='replace') mid.appendChild(el('div','kind','Replaces '+short(k.of)));
-    if(replaced) mid.appendChild(el('div','kind','Replaced by '+short(replacedBy.get(txid))+'; it will not confirm'));
+    // The page's own new version of it: "replaced" once that one is in a block, "being replaced" before.
+    if(replaced){ const nv = byId.get(replacedBy.get(txid));
+      mid.appendChild(statusHelp('kind', nv && nv.height ? 'Replaced by '+short(replacedBy.get(txid))+': it will not confirm'
+        : 'Being replaced by your faster payment '+short(replacedBy.get(txid))+': a block decides which one counts')); }
+    // Another device's spend of its coins, in no block yet (the explorer or the wallet's scan names it).
+    else if(!r.height && !dropped){ const pk=(ringEntry(txid)||{}).parked, mm=_mempoolMiss.get(txid), by=(mm && mm.replacing) || (pk && pk.by);
+      if(by) mid.appendChild(statusHelp('kind', 'Being replaced by '+short(by)+': a block decides which one counts')); }
     if(dropped) mid.appendChild(statusHelp('kind', verdictWords(dropped)));
     // Rescues act on the live wollet, so they are offered only once this session has synced.
     let tipNow = 0; try{ tipNow = wollet.tip().height(); }catch{}
@@ -11740,9 +11793,14 @@ function instantItem(r){
 // (A transaction of a block that left the chain is answered 200 unconfirmed by the explorer, so it is
 // not missed and not posted again; the next scan, and a block, show where it is.)
 const _mempoolMiss = new Map();   // txid -> { misses, first, last, checked, posts, nextPost, words, replacing }
-const _postedAt = new Map();      // txid -> { at, answer }: each transaction is posted once a round
+// Each transaction's posts in the last hour, and the answer to the last: it is marked as being posted
+// before its post is sent, so two checks never post it at once, and it is posted at most
+// POST_CAP_PER_HOUR times an hour whatever happens.
+const _postLog = new Map();       // txid -> { times: [ms], answer, inFlight }
 const MISS_GAP_MS = 60_000;
 const POST_BACKOFF_MIN = [1, 2, 4, 8, 10];
+const POST_CAP_PER_HOUR = 10;
+let _postRound = null;            // one round of posts at a time for the whole wallet
 // Whether the explorer is asked again, now, whether it has a transaction (GET /tx/<id>, the whole
 // transaction): at most once a minute an id; a block is read from /status meanwhile.
 const _existsAt = new Map();
@@ -11750,10 +11808,14 @@ function existsDue(txid){ const t=_existsAt.get(txid)||0; if(Date.now()-t < MISS
 function sendVerdict(txid){ return _sendVerdict.get(txid) || null; }
 const shortTx = (id) => String(id).slice(0, 8)+'…';
 const VERDICT_WORDS = {
-  beaten: (by) => 'Replaced by '+shortTx(by)+': another transaction spent its coins, so this one will not confirm.',
-  parent: (by) => 'It spends what payment '+shortTx(by)+' made, and that payment was replaced, so this one will not confirm either.',
+  beaten: (by) => 'Replaced by '+shortTx(by)+': another transaction in a block spent its coins, so this one will not confirm.',
+  parent: (by) => 'It spends what payment '+shortTx(by)+' made, and that payment was replaced in a block, so this one will not confirm either.',
 };
 function verdictWords(v){ return v.kind==='parent' ? VERDICT_WORDS.parent(v.by) : VERDICT_WORDS.beaten(v.by); }
+const txIdOf = (hex) => { try { return new Transaction(hex).txid().toString(); } catch { return null; } };
+function ringEntry(txid){ return _ownTxRing.find((e) => txIdOf(e.hex) === txid) || null; }
+// Whether the wallet holds a transaction in a block.
+function heldInBlock(txid){ try{ const t = wollet.transactions().find((x) => x.txid().toString() === txid); return !!t && t.height() != null; }catch{ return false; } }
 // The replay's sends to post again for `txid`, as { id, hex, ins }: the sends of the replay it spends an
 // output of (and theirs), oldest first, then itself. Empty when the replay does not hold it.
 function ownTxChain(txid){
@@ -11765,16 +11827,31 @@ function ownTxChain(txid){
   visit(txid);
   return out;
 }
-// Fact (2) at the explorer, for a send whose coins it names: the transaction spending one of them.
+// Fact (2) at the explorer, for a send whose coins it names: the transaction spending one of them, once
+// the explorer shows that transaction itself (own-txs.js spentElsewhere).
 async function explorerSpender(txid, ins){
   return spentElsewhere(async (path) => { const r = await fetch(ESPLORA+path); if (r.status===404) return null; if (!r.ok) throw new Error('HTTP '+r.status); return r.json(); }, txid, ins);
 }
-// A send ended by fact (2): out of the replay, with every send of it that spends its outputs, each said
-// in its own words; the next scan reads the wallet's coins as they are.
+// A send ended by fact (2), its spender read in a block: out of the replay, with every send of it that
+// spends its outputs, each said in its own words; the next scan reads the wallet's coins as they are.
+// (Derived again at every scan: reapplyOwnTxs withdraws it when that block is no longer in the chain.)
 function endByFact(txid, by){
   for(const id of forgetOwnTx(txid)){ _sendVerdict.set(id, id===txid ? { kind:'beaten', by } : { kind:'parent', by:txid }); _mempoolMiss.delete(id); }
   sync().catch(()=>{});
   try{ renderHistory(); renderBalance(); }catch{}
+}
+// One transaction posted: never twice at once, not again within a minute, at most POST_CAP_PER_HOUR
+// times an hour. -> the answer (own-txs.js repostAnswer), or the last one when it is not posted now.
+async function postOnce(x){
+  const now = Date.now(), log = _postLog.get(x.id) || { times: [] };
+  log.times = log.times.filter((t) => now - t < 3_600_000);
+  _postLog.set(x.id, log);
+  if(log.inFlight || (log.times.length && now - log.times[log.times.length-1] < MISS_GAP_MS) || log.times.length >= POST_CAP_PER_HOUR) return log.answer || null;
+  log.inFlight = true; log.times.push(now);
+  let a;
+  try{ const p=await fetch(ESPLORA+'/tx', { method:'POST', body:x.hex }); a=repostAnswer(p.status, await p.text().catch(()=>'')); }catch{ a={ kind:'waiting', words:null }; }
+  log.answer = a; log.inFlight = false;
+  return a;
 }
 async function checkInMempool(txid){
   if(_sendVerdict.has(txid)) return;
@@ -11783,7 +11860,9 @@ async function checkInMempool(txid){
   m.checked=Date.now(); _mempoolMiss.set(txid, m);
   let r; try{ r=await fetch(ESPLORA+'/tx/'+txid); }catch{ return; }   // no answer is not an answer
   if(r.ok){
+    // The explorer shows it: the count and the back-off start over, and a parked send is out again.
     _mempoolMiss.delete(txid);
+    const e = ringEntry(txid); if(e && e.parked && e.parked.why==='beaten'){ delete e.parked; e.revived = Date.now(); }
     try{ const t=await r.json(); if(t && t.status && t.status.confirmed) sync().catch(()=>{}); }catch{}   // confirmed meanwhile: read it in
     return;
   }
@@ -11793,35 +11872,53 @@ async function checkInMempool(txid){
   if(m.misses < 2 || m.last - m.first < MISS_GAP_MS || Date.now() < m.nextPost) return;
   const chain = ownTxChain(txid);
   if(!chain.length) return;   // not in the replay: never posted, never said over from absence
-  // Fact (2) at the explorer first: a send whose coin another transaction spends is not posted again.
-  try{
-    const sp = await explorerSpender(txid, chain[chain.length-1].ins);
-    if(sp && sp.final){ endByFact(txid, sp.by); return; }
-    m.replacing = sp ? sp.by : null;
-  }catch{}
-  if(m.replacing) return;   // being replaced: the scan or a block says which one counts
-  let a = { kind:'waiting', words:null };
-  for(const x of chain){
-    const done = _postedAt.get(x.id);
-    if(done && Date.now() - done.at < MISS_GAP_MS) a = done.answer;   // posted this round already
-    else {
-      try{ const p=await fetch(ESPLORA+'/tx', { method:'POST', body:x.hex }); a=repostAnswer(p.status, await p.text().catch(()=>'')); }catch{ a={ kind:'waiting', words:null }; }
-      _postedAt.set(x.id, { at: Date.now(), answer: a });
-    }
-    if(a.kind!=='live') break;   // a parent not taken: the child is not posted after it
-  }
-  if(a.kind==='live'){ _mempoolMiss.delete(txid); return; }   // out again: the count starts over
-  m.words = a.words || m.words || null;
+  // One round at a time for the whole wallet: a check that finds one running waits for it (a transaction
+  // that round posted is not posted again within the minute: postOnce).
+  while(_postRound){ try{ await _postRound; }catch{} }
+  if(_sendVerdict.has(txid)) return;
+  // The next round for it waits longer: 1, 2, 4, 8, then every 10 minutes. Only the explorer showing
+  // it (a 200 above) starts that over, never an accepted post.
   m.nextPost = Date.now() + POST_BACKOFF_MIN[Math.min(m.posts, POST_BACKOFF_MIN.length-1)] * 60_000;
   m.posts++;
-  try{ renderHistory(); }catch{}
+  _postRound = (async () => {
+    // Fact (2) at the explorer first, on the same back-off: a spender in a block ends it; one that is
+    // not parks it (not applied, not posted) until a block holds one of them, or the spender is gone.
+    try{
+      const sp = await explorerSpender(txid, chain[chain.length-1].ins);
+      if(sp && sp.final){ endByFact(txid, sp.by); return; }
+      m.replacing = sp ? sp.by : null;
+      const e = ringEntry(txid);
+      if(e && sp) e.parked = { why:'beaten', by:sp.by };
+    }catch{}
+    if(m.replacing) return;
+    // Every transaction of its chain the wallet does not know in a block, parents first, once a round,
+    // whatever a parent answers. What it answered is the send's OWN answer.
+    let own = null;
+    for(const x of chain){ if(heldInBlock(x.id)) continue; const a = await postOnce(x); if(x.id === txid) own = a; }
+    if(own && own.kind==='live'){
+      m.words = null;
+      // Taken: whatever parked it is gone from that node, so it counts again.
+      const e = ringEntry(txid);
+      if(e && e.parked){ delete e.parked; e.revived = Date.now(); queued('replay › revive', () => { try{ wollet.applyTransaction(new Transaction(e.hex)); }catch{} }).catch(()=>{}); }
+    } else if(own) m.words = own.words || m.words || null;
+    try{ renderHistory(); }catch{}
+  })().finally(() => { _postRound = null; });
+  return _postRound;
+}
+// Every send of the replay the wallet does not hold (parked, or lost by the explorer) is checked like a
+// History row: History draws only what the wallet holds.
+function checkReplay(){
+  let held; try{ held = new Set(wollet.transactions().map((t) => t.txid().toString())); }catch{ return; }
+  for(const e of _ownTxRing){ const id = txIdOf(e.hex); if(id && !held.has(id)) checkInMempool(id).catch(()=>{}); }
 }
 // Why an unconfirmed transaction is still waiting (wait-reason.js), from what the explorer says
 // about it and about the next block. Gone from the mempool is said first: nothing else matters then.
 async function whyWaiting(r){
   const v=sendVerdict(r.txid); if(v) return [verdictWords(v)];
   const m=_mempoolMiss.get(r.txid);
-  if(m && m.replacing) return ['Being replaced by '+shortTx(m.replacing)+': another transaction spends its coins. A block decides which one counts.'];
+  const parked = (ringEntry(r.txid) || {}).parked;
+  const by = (m && m.replacing) || (parked && parked.by);
+  if(by) return [(parked && parked.why==='replaced' ? 'Being replaced by your faster payment '+shortTx(by) : 'Being replaced by '+shortTx(by))+': another transaction spends its coins. A block decides which one counts; until then the wallet keeps this one and sends it again.'];
   let tx=null;
   // (The explorer's index lags a send by seconds: a send of the replay missed once waits as any other.)
   try{ const q=await fetch(ESPLORA+'/tx/'+r.txid);
@@ -12315,7 +12412,9 @@ function renderStake(){
     { const _d=el('div'); _d.appendChild(txLink('/explorer/tx/'+s.txid, s.txid.slice(0,18)+'…')); mid.appendChild(_d); }
     mid.appendChild(el('div','sub', stakeLine(s, state)));
     // A bond the explorer does not show: what it waits for.
-    if(s.unseen && s.confirmed===false) mid.appendChild(el('div','sub', 'The explorer does not show this stake yet. It counts once a block holds it, and ends only if another transaction spends its coins.'));
+    if(s.unseen && s.confirmed===false) mid.appendChild(el('div','sub', s.hex
+      ? 'The explorer does not show this stake yet. The wallet sends it again; it counts once a block holds it, and ends only if a block holds another payment of its coins.'
+      : 'The explorer does not show this stake, and this wallet has no copy to send again: it counts if a block holds it. Its coins are in your balance meanwhile; paying with them elsewhere ends it.'));
     if(canUnbond && state && (state.state==='unbondable' || state.state==='claimable')){
       const b = el('button', null, state.state==='unbondable' ? 'Unbond' : 'Claim');
       b.style.marginTop='6px';
@@ -12334,7 +12433,40 @@ function renderStake(){
 // a block holds another transaction spending one of its coins, never from
 // absence, any answer to the post, a 5xx or no answer. A stake whose claim has
 // confirmed is dropped too: those coins are back in the wallet.
+// A stake ended by a block (its claim, or another transaction spending its coins) leaves the list for
+// a list of its own, its record and bytes kept: at each refresh, and on the reorganisation path, that
+// block is read again; while it is in the chain the stake stays ended, and once ENDED_KEEP_BLOCKS have
+// passed over it the record goes; a block a Bitcoin reorganisation took back puts the stake back on
+// the list, live (its bond posted again from its bytes). A failed read changes nothing.
+const STAKES_ENDED = () => STAKES + '.ended';
+function endStake(s, by, height){
+  let e; try{ e=JSON.parse(localStorage.getItem(STAKES_ENDED())||'[]'); }catch{ e=[]; }
+  if(!e.some(x=>x.txid===s.txid)) e.push({ ...s, endedBy: { by: String(by||'').toLowerCase(), height: height ?? null } });
+  try{ localStorage.setItem(STAKES_ENDED(), JSON.stringify(e)); }catch{}
+}
+async function rederiveEndedStakes(){
+  let e; try{ e=JSON.parse(localStorage.getItem(STAKES_ENDED())||'[]'); }catch{ return; }
+  if(!e.length) return;
+  const read = async (path) => { const q = await fetch(ESPLORA+path); if(q.status===404) return null; if(!q.ok) throw new Error('HTTP '+q.status); return path.startsWith('/blocks/tip') ? q.text() : q.json(); };
+  let tip = null; try{ tip = Number(await read('/blocks/tip/height')); }catch{ return; }
+  const keep = [], back = [];
+  for(const x of e){
+    if(!x.endedBy || !x.endedBy.by){ keep.push(x); continue; }
+    let b; try{ b = await inBlockNow(read, x.endedBy.by); }catch{ keep.push(x); continue; }
+    if(!b.in){ const { endedBy, ...live } = x; back.push(live); continue; }
+    const h = x.endedBy.height ?? b.height;
+    if(tip - h > ENDED_KEEP_BLOCKS) continue;
+    keep.push({ ...x, endedBy: { ...x.endedBy, height: h } });
+  }
+  try{ localStorage.setItem(STAKES_ENDED(), JSON.stringify(keep)); }catch{}
+  if(back.length){
+    console.warn('[stake] the block that ended these left the chain; live again:', back.map(x=>x.txid));
+    let cur; try{ cur=JSON.parse(localStorage.getItem(STAKES)||'[]'); }catch{ cur=[]; }
+    localStorage.setItem(STAKES, JSON.stringify([...cur.filter(c=>!back.some(b=>b.txid===c.txid)), ...back]));
+  }
+}
 async function refreshStakes(){
+  try{ await rederiveEndedStakes(); }catch{}
   // Stakes this browser does not remember (a restore, another browser) are read from the chain.
   try{
     // Both locks: a stake this phrase bonded in another wallet is found here too.
@@ -12364,7 +12496,7 @@ async function refreshStakes(){
           const p=await fetch(ESPLORA+'/tx', { method:'POST', body:hex });
           if(repostAnswer(p.status, await p.text().catch(()=>'')).kind!=='live'){
             const sp = await spentElsewhere(async (path) => { const q = await fetch(ESPLORA+path); if(q.status===404) return null; if(!q.ok) throw new Error('HTTP '+q.status); return q.json(); }, s.txid, txInputs(hex));
-            if(sp && sp.final) continue;
+            if(sp && sp.final){ endStake(s, sp.by, sp.height); continue; }
           }
         }catch{} }
         s.confirmed=false; s.unseen=true; keep.push(s); continue;
@@ -12374,7 +12506,7 @@ async function refreshStakes(){
         try{
           const state = await stakeRecords.stakeState(ctx, s, tip);
           state.tip = tip;
-          if(state.state==='claimed'){ STAKE_STATES.delete(s.txid); continue; }
+          if(state.state==='claimed'){ STAKE_STATES.delete(s.txid); endStake(s, state.claim, null); continue; }
           STAKE_STATES.set(s.txid, state);
         }catch{ /* transient: keep the last reading */ }
       }
@@ -13133,6 +13265,10 @@ function renderDelegation(){
   const row=$('delegPoolRow'), leave=$('btnUndelegate'), go=$('btnDelegate');
   if(!DELEG){
     st.textContent='Not delegating. Your stake signs for itself, so this wallet has to be producing blocks to earn from it.';
+    // A join sent and not in a block yet: what it waits for, and what sits outside the balance meanwhile.
+    let jf=null; try{ jf=stakeRecords.joinInFlight(stakeCtx()); }catch{}
+    if(jf) alerts.appendChild(el('div','sub', 'A pool join is waiting for a block; the wallet sends it again until one holds it.'
+      + (jf.atoms != null ? ' Meanwhile '+fmtAtoms(jf.atoms, 8)+' tSEQ of it waits at your staking address, outside your balance.' : ' Meanwhile what it pays waits at your staking address, outside your balance.')));
     row.style.display='none';
     leave.style.display='none';
     go.textContent='Delegate';

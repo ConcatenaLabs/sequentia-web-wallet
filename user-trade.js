@@ -81,6 +81,7 @@ import { btcTrades } from './user-trade-btc.js'
 import { DEFAULT_WORDS, vestingShort, nextFinalBy, settleMinutesOf, SETTLE_LATE_MS } from './default-arca.js'
 import { restrictedQuote, restrictedConfirm, restrictedAdvance } from './restricted-engine.js'
 import { composedQuote, composedAdvance, openComposedIds, claimOnce } from './restricted-composed.js'
+import { ENDED_KEEP_BLOCKS } from './own-txs.js'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 
@@ -281,7 +282,10 @@ export const USER_WORDS = Object.freeze({
   // A trade whose taking back waits for an answer that has not come: the wallet asks again by itself.
   sentAwaiting: 'Sent, waiting for an answer: nothing more is needed from you',
   // A trade on the chain the explorer does not show (onchain-fill, restricted): what it waits for.
-  sentUnseen: 'Sent. The explorer does not show it yet: it is done once a block holds it, and returned only if another transaction spends its coins',
+  sentUnseen: 'Sent. The explorer does not show it yet, and the wallet sends it again: it is done once a block holds it, and returned only if a block holds another payment of its coins',
+  // The same, for a trade this wallet kept no copy of (one made before it did, or one its policy
+  // server sends): nothing to send again, so what ends it is said with what the person can do.
+  sentUnseenNoCopy: 'Sent. The explorer does not show it, and this wallet has no copy to send again: it is done if a block holds it. The coins it pays with are in your balance meanwhile; paying with them elsewhere ends it',
   settled: 'Settled',
   // Buying with BTC, until what is bought is held for the wallet (its round, then that round's block
   // certified): the wallet pays its BTC only then, and only an open page pays it. Closed before
@@ -461,7 +465,8 @@ export function tradeStateWord (r, now = Date.now()) {
     const through = (r.settleState || []).length > 0 && r.settleState.every((x) => x === 'released')
     return m >= SLOW_SETTLE_MIN && !through ? W.receivedSlow : W.received
   }
-  if ((r.source === 'onchain-fill' || r.source === 'restricted') && r.chainState === 'unknown') return W.sentUnseen
+  if (r.source === 'onchain-fill' && r.chainState === 'unknown') return r.fillHex ? W.sentUnseen : W.sentUnseenNoCopy
+  if (r.source === 'restricted' && r.chainState === 'unknown') return W.sentUnseenNoCopy
   const word = r.source === 'btc-gateway' && r.dir === 'sell' ? W.btcOnItsWay
     : r.source === 'btc-gateway' && r.dir === 'buy' ? (r.preimage && r.posted ? W.btcCollecting : W.btcPaying)
       : r.awaiting ? W.sentAwaiting : W.sent
@@ -2258,6 +2263,7 @@ export function createEngine (deps) {
   }
 
   async function advanceOnce (rec) {
+    if (rec && rec.endedBy && (rec.state === 'returned' || rec.state === 'failed')) return rederiveEnded(rec)
     if (!rec || ['settled', 'returned', 'failed', 'undone'].includes(rec.state)) return rec
     // A trade waiting to be priced again moves on under a claim no other page of this wallet holds
     // at the same time (as a composed trade does), from its record as stored then: two tabs never
@@ -2319,9 +2325,10 @@ export function createEngine (deps) {
         // again when the explorer does not: onchain.status), and nothing moved once a block holds
         // another transaction spending its coins. A FILL never built moved nothing. Absence, any answer
         // to a post, a 5xx or no answer decide nothing.
-        const st = rec.txid ? await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex)).catch(() => 'unreadable') : 'unknown'
+        const by = {}
+        const st = rec.txid ? await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex, by)).catch(() => 'unreadable') : 'unknown'
         if (st === 'final' || st === 'pending') { rec.state = 'sent'; rec.sentAt = now() }
-        else if (st === 'gone') { rec.state = 'failed'; rec.error = 'a block holds another transaction spending its coins' }
+        else if (st === 'gone') { rec.state = 'failed'; rec.error = 'a block holds another transaction spending its coins'; if (by.by) rec.endedBy = { by: by.by, height: by.height } }
         else if (!rec.txid) notFound('not broadcast')
         else return rec
       } else if (rec.source === 'btc-gateway' && rec.hash) {
@@ -2346,11 +2353,30 @@ export function createEngine (deps) {
   // Absence at the explorer, any answer to a post, a 5xx or no answer end nothing: the trade waits
   // (onchain.status) until a block holds it or another transaction spends its coins.
   async function advanceOnchain (rec) {
-    const st = await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex)).catch(() => 'unreadable')
+    const by = {}
+    const st = await Promise.resolve(deps.onchain.status(rec.txid, rec.fillHex, by)).catch(() => 'unreadable')
     rec.chainState = st
     delete rec.missingSince
     if (st === 'final') { rec.state = 'settled'; rec.settledAt = now() }
-    else if (st === 'gone') { rec.state = 'returned'; rec.error = 'a block holds another transaction spending its coins: the order was taken first' }
+    else if (st === 'gone') { rec.state = 'returned'; rec.error = 'a block holds another transaction spending its coins: the order was taken first'; if (by.by) rec.endedBy = { by: by.by, height: by.height } }
+    return put(rec)
+  }
+
+  // A trade on the chain ended by a block (another transaction in it spends its coins) is read again
+  // from the chain at each resume: while ENDED_KEEP_BLOCKS have not passed over that block, a block a
+  // Bitcoin reorganisation took back makes the trade live again (Sent, its FILL posted again from its
+  // bytes); past them the ending is kept for good. A failed read changes nothing.
+  async function rederiveEnded (rec) {
+    const R = rec.source === 'restricted' ? deps.restricted : deps.onchain
+    if (!R || typeof R.ended !== 'function') return rec
+    let b
+    try { b = await R.ended(rec.endedBy.by) } catch { return rec }
+    if (b.in) {
+      if (b.tip != null && rec.endedBy.height != null && b.tip - rec.endedBy.height > ENDED_KEEP_BLOCKS) { delete rec.endedBy; return put(rec) }
+      return rec
+    }
+    log('[user trade] the block that ended it left the chain; live again:', rec.id)
+    rec.state = 'sent'; rec.error = null; rec.whyKind = null; rec.reopenedAt = now(); delete rec.endedBy
     return put(rec)
   }
 
@@ -2586,7 +2612,7 @@ export function createEngine (deps) {
       for (const r of watch) { const x = by.get(r.swap); const u = x && undoneOf(r, x.state, x.return); if (u) out.push(put(u)) }
     }
     for (const r of all) {
-      if (ENDED_STATES.includes(r.state)) continue
+      if (ENDED_STATES.includes(r.state) && !(r.endedBy && (r.state === 'returned' || r.state === 'failed'))) continue
       try { out.push(await advance(r)) } catch (e) { log('[user trade] resume', r.id, e.message) }
     }
     return out

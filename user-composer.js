@@ -718,7 +718,8 @@ export function mountUserComposer (ctx) {
   }
   async function followOnce () {
     clearTimeout(S.timer)
-    const openRecs = ctx.engine.records().filter((r) => !['settled', 'returned', 'failed', 'undone'].includes(r.state))
+    // (A trade a block ended is followed too: its ending is read again from the chain at each pass.)
+    const openRecs = ctx.engine.records().filter((r) => !['settled', 'returned', 'failed', 'undone'].includes(r.state) || r.endedBy)
     if (!openRecs.length) return
     if (S.busy) { S.timer = setTimeout(follow, ctx.followMs || 4000); return }
     // A trade written since the last paint (a site's, accepted as waiting) has its row before the

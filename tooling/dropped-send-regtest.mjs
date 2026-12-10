@@ -31,7 +31,7 @@
 //
 //   SEQUENTIA_BIN=/path/to/Sequentia/src node tooling/dropped-send-regtest.mjs [workdir]
 //   PAGE_REF=<commit> runs the cases with that commit's index.html and own-txs.js.
-//   CASES=IxzyrQMSFP (the default) or any of them, in that order.
+//   CASES=IxzyrQMSFPVDLGEKRfRsRlRj (the default) or any of them, in that order.
 //
 // Needs pkg/ (the lwk_wasm build). Stops its nodes and removes the work directory it made.
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -51,13 +51,16 @@ let failures = 0
 const ok = (cond, what) => { console.log((cond ? 'ok   ' : 'FAIL ') + what); if (!cond) failures++ }
 const note = (s) => console.log('     ' + s)
 const REF = process.env.PAGE_REF || null
-const CASES = process.env.CASES || 'IxzyrQMSFP'
+const CASES = process.env.CASES || 'IxzyrQMSFPVDLGEKRfRsRlRj'
 const source = (f) => REF ? execFileSync('git', ['-C', root, 'show', `${REF}:${f}`], { encoding: 'utf8' }) : readFileSync(join(root, f), 'utf8')
+// The modules (the trade engine, the FILL's status, the staking module) from the same commit as the page.
+let modRoot = root
 console.log(`the page's code: ${REF || 'this tree'}; cases ${CASES}`)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 const dir = process.argv[2] ? (mkdirSync(process.argv[2], { recursive: true }), process.argv[2]) : mkdtempSync(join(tmpdir(), 'dropped-send-'))
 const free = () => new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
+if (REF) { modRoot = join(dir, 'src-' + REF.replace(/[^0-9a-z]/gi, '')); mkdirSync(modRoot, { recursive: true }); execFileSync('sh', ['-c', `git -C '${root}' archive '${REF}' | tar -x -C '${modRoot}'`]) }
 const [ep2p, erpc, pp2p, prpc, op2p, orpc, proxyPort] = [await free(), await free(), await free(), await free(), await free(), await free(), await free()]
 mkdirSync(join(dir, 'parent'), { recursive: true })
 const parent = spawn(join(BIN, 'sequentiad'), [`-datadir=${join(dir, 'parent')}`, '-chain=regtest', `-port=${pp2p}`, `-rpcport=${prpc}`, '-listen=0', '-server',
@@ -109,6 +112,8 @@ try {
   await connect()
   ecli('createwallet', 'bank')
   const SINK = ecli('getnewaddress', '')
+  // O mines to an address of its own: a block O makes then never equals one E made (and invalidated).
+  const SINK_O = ecli('getnewaddress', '')
   const mine = async (n = 1) => { ecli('generatetoaddress', String(n), SINK); await synced() }
   await mine(101); ecli('rescanblockchain')
   const policy = ej('getsidechaininfo').pegged_asset
@@ -116,7 +121,7 @@ try {
   const shimPort = await free()
   shim = await startEsploraShim({ rpc: { url: `http://127.0.0.1:${erpc}/`, auth: 'drive:drive' }, port: shimPort })
   // The proxy the page and the kit read through.
-  const P = { lag: new Set(), answer: new Map(), posts: [] }
+  const P = { lag: new Set(), answer: new Map(), posts: [], outspend: new Map(), clock: () => Date.now() }
   proxy = http.createServer((req, res) => {
     const chunks = []
     req.on('data', (c) => chunks.push(c))
@@ -124,9 +129,12 @@ try {
       const body = Buffer.concat(chunks), path = req.url
       const m = path.match(/^\/tx\/([0-9a-f]{64})$/)
       if (req.method === 'GET' && m && P.lag.has(m[1])) { res.writeHead(404); return res.end('Transaction not found') }
+      // An outspend answered as the proxy is told (an explorer that lies or fails).
+      if (req.method === 'GET' && P.outspend.has(path)) { const [st, b] = P.outspend.get(path); res.writeHead(st); return res.end(b) }
       if (req.method === 'POST' && path === '/tx') {
         const hex = body.toString().trim()
-        P.posts.push({ hex })
+        let id = null; try { id = new lwk.Transaction(hex).txid().toString() } catch {}
+        P.posts.push({ hex, id, at: P.clock() })
         if (P.answer.has(hex)) { const [st, text] = P.answer.get(hex); P.posts.at(-1).answer = st + ' ' + text; res.writeHead(st); return res.end(text) }
       }
       const up2 = http.request({ host: '127.0.0.1', port: shimPort, path, method: req.method, headers: { 'content-type': req.headers['content-type'] || 'text/plain' } }, (r) => {
@@ -157,20 +165,23 @@ try {
   const payeeAddr = wallet(PAYEE).wollet.address(0).address().toUnconfidential().toString()
   const received = () => fresh(PAYEE)
   let now = Date.now()
+  P.clock = () => now
   // One page: a context of its own (a reload is a new page), the page's functions, the sync's checks.
   const twiceAfterUpdate = has('const twice = update ? doubleCounted(wollet)')
   const page = (phrase) => {
     const d = wallet(phrase)
     const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, console: { log () {}, warn () {}, info () {} }, Transaction: lwk.Transaction, Wollet: lwk.Wollet, wollet: d.wollet,
       reapplyUnseen: own.reapplyUnseen, heldInputs: own.heldInputs || (() => null), txInputs: own.txInputs || (() => null), btcTxInputs: own.btcTxInputs, doubleCounted: own.doubleCounted || (() => []),
-      repostAnswer: own.repostAnswer, spentElsewhere: own.spentElsewhere, ESPLORA: URL_,
-      fetch: (u, o) => (String(u).startsWith('/congestion') ? Promise.reject(new Error('none')) : fetch(u, o)),
+      repostAnswer: own.repostAnswer, spentElsewhere: own.spentElsewhere, walletInputs: own.walletInputs, inBlockNow: own.inBlockNow, ENDED_KEEP_BLOCKS: own.ENDED_KEEP_BLOCKS, ESPLORA: URL_,
+      queued: async (n, f) => f(), network, signer: d.signer, client: d.client, idbPut: async () => { await sleep(20) }, wolletKey: () => 'w', _cacheRestored: true, _cachePersisted: true,
+      fetch: (u, o) => (String(u).startsWith('/congestion') ? Promise.reject(new Error('none')) : fetch(String(u).startsWith('/api/') ? URL_ + String(u).slice(4) : u, o)),
       Date: class extends Date { static now () { return now } }, renderHistory () {}, renderBalance () {},
       sync: async () => {}, feeInfo: null, _feeInfo: null, assetMeta: () => ({ ticker: 'tSEQ', precision: 8 }), waitReasons: () => ['waiting'] }
     vm.createContext(sb)
     vm.runInContext('var _sendVerdict = new Map(); var _rebuildNext = false;\n' + ringDecl + fn('function ownTx(') + fn('function noteOwnTx(') + fn('function forgetOwnTx(') +
-      fn('function reapplyOwnTxs(') + checks + fn('async function whyWaiting(') +
-      '\nthis.P = { noteOwnTx, reapplyOwnTxs, checkInMempool, whyWaiting, sendVerdict: typeof sendVerdict === \'function\' ? sendVerdict : () => null, ring: () => _ownTxRing, rebuildNext: () => _rebuildNext, setRebuildNext: (v) => { _rebuildNext = v } };', sb)
+      fn('function reapplyOwnTxs(') + checks + fn('async function whyWaiting(') + (has('async function rebuildFromEmpty(') ? fn('async function rebuildFromEmpty(') : '') +
+      '\nthis.P = { noteOwnTx, reapplyOwnTxs, checkInMempool, whyWaiting, sendVerdict: typeof sendVerdict === \'function\' ? sendVerdict : () => null, ring: () => _ownTxRing, rebuildNext: () => _rebuildNext, setRebuildNext: (v) => { _rebuildNext = v },' +
+      ' ownTxChain: typeof ownTxChain === \'function\' ? ownTxChain : () => [], rebuildFromEmpty: typeof rebuildFromEmpty === \'function\' ? rebuildFromEmpty : null };', sb)
     const pg = { d, sb, P: sb.P, phrase, rebuilds: 0 }
     pg.fromEmpty = async () => { pg.rebuilds++; const w = new lwk.Wollet(network, d.signer.wpkhSlip77Descriptor()); const u = await d.client.fullScan(w); if (u) w.applyUpdate(u); sb.wollet = w; pg.P.reapplyOwnTxs() }
     // index.html _syncImpl: the update, the replay, then the read from empty when a coin is counted twice.
@@ -181,6 +192,7 @@ try {
       if (twice.length) await pg.fromEmpty()
     }
     pg.tseq = () => tseqOf(sb.wollet)
+    pg.held = (id) => { try { return sb.wollet.transactions().some((t) => t.txid().toString() === id) } catch { return false } }
     pg.noteThenApply = (pset) => { pg.P.noteOwnTx(pset); try { sb.wollet.applyTransaction(pset.extractTx()) } catch {} }
     pg.build = (atoms, { rate = 2000, to = payeeAddr, coins = null } = {}) => {
       let b = network.txBuilder()
@@ -222,6 +234,16 @@ try {
     S: 'ozone drill grab fiber curtain grace pudding thank cruise elder eight picnic',
     F: 'vessel ladder alter error federal sibling chat ability sun glass valve picture',
     P: 'void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold',
+    V: 'gravity machine north sort system female filter attitude volume fold club stay feature office ecology stable narrow fog',
+    D: 'hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length',
+    L: 'panda eyebrow bullet gorilla call smoke muffin taste mesh discover soft ostrich alcohol speed nation flash devote level hobby quick inner drive ghost inside',
+    G: 'scissors invite lock maple supreme raw rapid void congress muscle digital elegant little brisk hair mango congress clump',
+    E: 'beyond stage sleep clip because twist token leaf atom beauty genius food business side grid unable middle armed observe pair crouch tonight away coconut',
+    K: 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo when',
+    Rf: 'all hour make first leader extend hole alien behind guard gospel lava path output census museum junior mass reopen famous sing advance salt reform',
+    Rs: 'jelly better achieve collect unaware mountain thought cargo oxygen act hood bridge',
+    Rl: 'dignity pass list indicate nasty swamp pool script soccer toe leaf photo multiply desk host tomato cradle drill spread actor shine dismiss champion exotic',
+    Rj: 'afford alter spike radar gate glance object seek swamp infant panel yellow',
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -256,7 +278,8 @@ try {
 
   // Every case's wallet is funded now, after the node's own coins served case I: E's wallet is not loaded again after a restart.
   const fund = (phrase, amounts) => { const w = wallet(phrase); amounts.forEach((a, i) => ecli('-named', 'sendtoaddress', `address=${w.wollet.address(i % 5).address().toUnconfidential().toString()}`, `amount=${a}`, 'fee_asset_label=bitcoin')) }
-  const FUNDS = { x: [5, 5], z: [5, 5], y: [5], r: [5], Q: [5], M: [20], S: Array(12).fill(2), F: [5, 5, 5, 30], P: [5, 5] }
+  const FUNDS = { x: [5, 5], z: [5, 5], y: [5], r: [5], Q: [5], M: [20], S: Array(12).fill(2), F: [5, 5, 5, 30], P: [5, 5],
+    V: [20], D: [20], L: [5, 5, 5], G: [5], E: [5], K: [5], Rf: [5], Rs: [5], Rl: [5], Rj: [5] }
   for (const c of Object.keys(FUNDS)) if (CASES.includes(c)) fund(PH[c], FUNDS[c])
   await mine(1)
 
@@ -345,6 +368,10 @@ try {
     } else {
       ok(q1.inRing && !q1.v, '  the spender is not in a block: nothing forgotten, no verdict')
       ok(q1.line.startsWith('Being replaced by ' + bid.slice(0, 8)), '  History: "Being replaced by <the spender>"')
+      // A scan now holds the spender, in no block: parked, never final, never "will not confirm".
+      await pg.scan(); const qs = await pg.state('after a scan that holds the spender (in no block)', id)
+      ok(qs.inRing && !qs.v && !/will not confirm/.test(qs.line), '  the scan parks it: no verdict while the spender is in no block')
+      ok(qs.tseq === qs.fresh, '  and counts nothing twice (equal to a fresh scan)')
       ecli('generatetoaddress', '1', SINK)
       now += 61_000; await pg.P.checkInMempool(id)
       const q2 = await pg.state('after a block holds the spender', id)
@@ -448,6 +475,273 @@ try {
     for (const words of ['mempool min fee not met, 1062 < 10620', 'too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]']) {
       await policyCase('P', `E answers "${words.split(',')[0]}" (one node's policy) while O holds the send`, async (s) => { await restartE(); P.answer.set(s.toString(), [400, `sendrawtransaction RPC error: {"code":-26,"message":"${words}"}`]) })
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The send a module keeps (a fill, a bond, a funding), beaten in a block at E while O holds it.
+  const beatenInBlock = async (c, atoms = 120_000_000) => {
+    await resetE()
+    const pg = page(PH[c]); await pg.scan()
+    const dev = await device(PH[c])
+    const fin = pg.build(atoms)
+    const s = fin.extractTx()
+    await pg.d.client.broadcastTx(s)
+    const id = s.txid().toString()
+    await until(() => oj('getrawmempool').includes(id), 'O has the send')
+    await disconnect(); await restartE()
+    const x = await beat(dev, [inputsOf(s)[0]], atoms + 10_000_000)
+    const xb = JSON.parse(ecli('generatetoaddress', '1', SINK))[0]
+    return { pg, s, id, hex: s.toString(), x: x.txid().toString(), xb }
+  }
+  // The block that ended it taken back at E; O then mines the send, and E follows O.
+  const takeBackThenOther = async (xb) => {
+    ecli('invalidateblock', xb)
+    note(`E invalidated the block that held the spender; its tip ${ecli('getblockcount')}`)
+  }
+  const otherWay = async () => {
+    ocli('generatetoaddress', '2', SINK_O); await connect()
+    // (Should E not ask O for its headers, O's blocks are handed to E: E follows O's chain either way.)
+    try { await until(() => ecli('getbestblockhash') === ocli('getbestblockhash'), 'E follows O', 20_000) } catch {
+      const top = Number(ocli('getblockcount'))
+      for (let h = Number(ecli('getblockcount')) - 2; h <= top; h++) { let r; try { r = ecli('submitblock', ocli('getblock', ocli('getblockhash', String(h)), '0')) } catch (e) { r = String(e.stderr || e.message).slice(0, 120) } note(`submitblock ${h}: ${r || 'accepted'}`) }
+    }
+    try { await synced() } catch (e) { note(`E ${ecli('getblockcount')} ${ecli('getbestblockhash').slice(0, 8)}, O ${ocli('getblockcount')} ${ocli('getbestblockhash').slice(0, 8)}, peers ${ej('getpeerinfo').length}; E's tips: ${JSON.stringify(ej('getchaintips').map((t) => [t.height, t.status]))}`); throw e }
+  }
+
+  if (CASES.includes('V')) {
+    console.log('\n-- V. E loses ten live sends (O holds them); their chain starts with a send in a block whose outputs are all spent')
+    await resetE()
+    const pg = page(PH.V); await pg.scan()
+    const T = await pg.pay(100_000_000, { to: pg.addr(20) })
+    const tid = T.txid().toString()
+    const tOuts = ej('decoderawtransaction', T.toString()).vout.map((o, n) => ({ n, spk: o.scriptPubKey && o.scriptPubKey.hex })).filter((o) => o.spk).map((o) => `${tid}:${o.n}`)
+    const T2 = await pg.pay(150_000_000, { coins: tOuts })
+    await mine(1)
+    const ids = []
+    for (let i = 0; i < 10; i++) ids.push((await pg.pay(10_000_000)).txid().toString())
+    await until(() => ids.every((x) => oj('getrawmempool').includes(x)), 'O has the ten')
+    await disconnect(); await restartE()
+    await pg.scan()
+    ok(ids.every((x) => !ej('getrawmempool').includes(x)), '  E lost the ten')
+    const before = P.posts.length
+    for (let minute = 0; minute <= 20; minute++) { await Promise.all(ids.map((id) => pg.P.checkInMempool(id))); now += 60_500 }
+    const posts = P.posts.slice(before), per = new Map(); for (const q of posts) per.set(q.id, (per.get(q.id) || 0) + 1)
+    note(`over 20 minutes, checks concurrent: ${posts.length} posts; T ${per.get(tid) || 0}, T2 ${per.get(T2.txid().toString()) || 0}, the ten: ${ids.map((x) => per.get(x) || 0).join(',')}`)
+    ok(!per.get(tid) && !per.get(T2.txid().toString()), '  the two in a block are never posted')
+    ok(ids.every((x) => per.get(x) > 0), '  every lost send is posted again')
+    ok(ids.every((x) => ej('getrawmempool').includes(x)), '  E holds all ten again')
+    const lines = []
+    for (const id of ids) lines.push((await pg.P.whyWaiting({ txid: id, fee: null }))[0])
+    ok(ids.every((id) => !pg.P.sendVerdict(id)) && !lines.some((l) => /missingorspent|Replaced|will not confirm/.test(l)), '  none said over; no line shows a parent\'s answer')
+    await connect()
+  }
+
+  if (CASES.includes('D')) {
+    console.log('\n-- D. twelve pending sends, one chain; the explorer\'s index lags for an hour; History checks them all at once')
+    await resetE()
+    const pg = page(PH.D); await pg.scan()
+    const ids = []
+    for (let i = 0; i < 12; i++) ids.push((await pg.pay(5_000_000)).txid().toString())
+    for (const id of ids) P.lag.add(id)
+    const before = P.posts.length
+    for (let t = 0; t < 60 * 60_000; t += 60_500) { await Promise.all(ids.slice().reverse().map((id) => pg.P.checkInMempool(id))); now += 60_500 }
+    const posts = P.posts.slice(before), per = new Map(); for (const q of posts) per.set(q.id, (per.get(q.id) || 0) + 1)
+    note(`an hour: ${posts.length} posts for 12 sends; per send, oldest first: ${ids.map((x) => per.get(x) || 0).join(',')}`)
+    ok(Math.max(...per.values()) <= 10, '  no send posted more than 10 times in the hour (the cap)')
+    ok(posts.length <= 12 * 10, `  ${posts.length} posts: under 12 x 10`)
+    ok(ids.every((id) => !pg.P.sendVerdict(id)), '  nothing ended')
+    P.lag.clear()
+  }
+
+  if (CASES.includes('L')) {
+    console.log('\n-- L. the explorer lies or fails about the spender')
+    const fake = 'ab'.repeat(32)
+    for (const [what, body, st] of [['spent:true, a txid that does not exist, said confirmed', JSON.stringify({ spent: true, txid: fake, vin: 0, status: { confirmed: true, block_height: 5 } }), 200],
+      ['spent:true, a txid that does not exist, unconfirmed', JSON.stringify({ spent: true, txid: fake, vin: 0, status: { confirmed: false } }), 200],
+      ['spent:true naming this send itself in upper case', null, 200],
+      ['a 503 on outspend', 'unavailable', 503]]) {
+      await resetE()
+      const pg = page(PH.L); await pg.scan()
+      const s = await pg.pay(50_000_000)
+      const id = s.txid().toString()
+      P.lag.add(id)
+      for (const k of inputsOf(s)) { const [t, n] = k.split(':'); P.outspend.set(`/tx/${t}/outspend/${n}`, [st, body || JSON.stringify({ spent: true, txid: id.toUpperCase(), vin: 0, status: { confirmed: true } })]) }
+      const posts0 = P.posts.length
+      await pg.twoMisses(id)
+      for (let k = 0; k < 4; k++) { now += 61_000; await pg.P.checkInMempool(id) }
+      const l1 = await pg.state(what, id)
+      note(`  posts: ${P.posts.length - posts0}`)
+      ok(!l1.v && l1.inRing, '  nothing ends')
+      ok(P.posts.length - posts0 > 0, '  posted again, as any send the explorer does not show')
+      P.outspend.clear(); P.lag.clear()
+    }
+  }
+
+  if (CASES.includes('G')) {
+    console.log('\n-- G. a send ended by a spender in a block; that block taken back; O mines the send')
+    const b = await beatenInBlock('G')
+    const pg = b.pg
+    pg.noteThenApply({ extractTx: () => b.s })
+    await pg.twoMisses(b.id)
+    const g1 = await pg.state('after two misses (the spender in a block at E)', b.id)
+    ok(g1.v && g1.v.by === b.x, '  replaced by the spender, named')
+    await takeBackThenOther(b.xb)
+    await pg.scan(); const g2 = await pg.state('after the reorganisation, a scan', b.id)
+    ok(!g2.v, '  the verdict is withdrawn: its block left the chain')
+    await otherWay()
+    await pg.scan(); const g3 = await pg.state('after O mined the send', b.id)
+    note(`E: the send ${b.id.slice(0, 8)} ${ej('getrawtransaction', b.id, 'true').confirmations || 0} confirmations; the wallet's transactions: ${pg.sb.wollet.transactions().map((t) => t.txid().toString().slice(0, 8) + '@' + t.height()).join(' ')}`)
+    const inWallet = pg.sb.wollet.transactions().find((t) => t.txid().toString() === b.id)
+    ok(inWallet && inWallet.height() != null && g3.tseq === g3.fresh && !g3.v, '  the send is confirmed the other way, in the wallet with a height, counted as a fresh scan counts it')
+  }
+
+  if (CASES.includes('K')) {
+    console.log('\n-- K. another device\'s spend in E\'s mempool parks the send; it leaves E; the send is taken again and mined')
+    await resetE()
+    const pg = page(PH.K); await pg.scan()
+    const dev = await device(PH.K)
+    const s = await pg.pay(120_000_000)
+    const id = s.txid().toString()
+    await until(() => oj('getrawmempool').includes(id), 'O has the send')
+    await disconnect(); await restartE()
+    const x = await beat(dev, [inputsOf(s)[0]], 130_000_000)
+    await pg.twoMisses(id)
+    await pg.scan(); const k1 = await pg.state('parked by the spender in E\'s mempool', id)
+    ok(k1.inRing && !k1.v && /^Being replaced by/.test(k1.line), '  "Being replaced", parked')
+    // E restarts: the spender is gone from it; the send is posted again and taken.
+    await restartE()
+    for (let k = 0; k < 6; k++) { now += 61_000; await pg.P.checkInMempool(id) }
+    const k2 = await pg.state('after E lost the spender and the send was posted again', id)
+    ok(ej('getrawmempool').includes(id) && !k2.v, '  taken again: live, E holds it')
+    await connect(); await mine(1)
+    await pg.scan(); const k3 = await pg.state('after a block', id)
+    ok(ej('getrawtransaction', id, 'true').confirmations >= 1 && k3.tseq === k3.fresh, '  mined; the wallet counts what a fresh scan does')
+    void x
+  }
+
+  if (CASES.includes('E')) {
+    console.log('\n-- E. the read from empty: the wallet as it is meanwhile, and a scan that fails midway')
+    await resetE()
+    const pg = page(PH.E); await pg.scan()
+    const s = await pg.pay(80_000_000)
+    const id = s.txid().toString()
+    await until(() => oj('getrawmempool').includes(id), 'O has the send')
+    await disconnect(); await restartE()
+    const before = pg.tseq()
+    if (!pg.P.rebuildFromEmpty) { ok(false, '  the page has no read from empty to drive') } else {
+      const seen = []
+      const tick = setInterval(() => { try { seen.push(String(tseqOf(pg.sb.wollet)) + '/' + pg.held(id)) } catch { seen.push('throws') } }, 2)
+      await pg.P.rebuildFromEmpty()
+      clearInterval(tick)
+      const uniq = [...new Set(seen)]
+      note(`the wallet meanwhile (tSEQ/holds the pending send): ${uniq.join(' -> ')}`)
+      ok(uniq.every((x) => x === `${before}/true`), '  the pending send counted at every moment; no other figure shown')
+      const realScan = pg.sb.client
+      pg.sb.client = { fullScan: async () => { throw new Error('the explorer failed midway (503)') } }
+      let threw = null; try { await pg.P.rebuildFromEmpty() } catch (e) { threw = String(e?.message || e).slice(0, 50) }
+      pg.sb.client = realScan
+      ok(threw && pg.tseq() === before && pg.held(id), `  a read whose scan fails changes nothing (${threw})`)
+    }
+    await connect()
+  }
+
+  // The four states a block ends, each taken back by a reorganisation, live again, then confirmed the other way.
+  const mods = REF ? modRoot : root
+  if (CASES.includes('Rf')) {
+    console.log('\n-- Rf. a FILL returned by a block; that block taken back: Sent again; then confirmed the other way')
+    const { createEngine } = await import(pathToFileURL(join(mods, 'user-trade.js')).href)
+    const { makeUserOnchain } = await import(pathToFileURL(join(mods, 'user-onchain.js')).href)
+    const b = await beatenInBlock('Rf')
+    const store = { m: {}, getItem (k) { return this.m[k] ?? null }, setItem (k, v) { this.m[k] = v } }
+    const onchain = makeUserOnchain({ esploraFetch: (path, o) => fetch(URL_ + path, o) })
+    const engine = createEngine({ leaves: { command () { return [] } }, fetchJson: async () => ({}), makers: () => [], relayBook: async () => [], store, now: () => now,
+      admitted: () => ({ pairs: { chains: {} } }), onchain, tag: () => 'regtest' })
+    store.setItem('swk.usertrade.regtest', JSON.stringify([{ id: 'f1', source: 'onchain-fill', state: 'sent', txid: b.id, fillHex: b.hex, at: now, sentAt: now, ticket: {} }]))
+    const key = Object.keys(store.m)[0]
+    const rec = () => (engine.records()[0] || JSON.parse(store.m[key])[0])
+    await engine.advance(rec())
+    note(`after the block: ${rec().state}, ended by ${rec().endedBy ? rec().endedBy.by.slice(0, 8) : 'none'}`)
+    ok(rec().state === 'returned' && rec().endedBy && rec().endedBy.by === b.x, '  returned, the spender in a block recorded')
+    await takeBackThenOther(b.xb)
+    await engine.resume()
+    ok(rec().state === 'sent', `  that block taken back: Sent again (${rec().state})`)
+    await otherWay()
+    await engine.advance(rec())
+    ok(rec().state === 'settled', `  confirmed the other way: Settled (${rec().state})`)
+  }
+
+  if (CASES.includes('Rs')) {
+    console.log('\n-- Rs. a stake ended by a block; that block taken back: on the list again; then confirmed the other way')
+    const b = await beatenInBlock('Rs')
+    const store = {}
+    const one = (sig) => { const i = html.indexOf(sig); return i < 0 ? '' : html.slice(i, html.indexOf('\n', i) + 1) }
+    const opt = (sig) => (html.includes(sig) ? fn(sig) : '')
+    const src = 'const _existsAt = new Map(); const MISS_GAP_MS = 60000;\n' + one('function existsDue(') + one('const STAKES_ENDED =') + opt('function endStake(') +
+      opt('async function rederiveEndedStakes(') + fn('async function refreshStakes(') + '\nthis.refresh = refreshStakes;'
+    const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, console: { warn () {}, log () {} }, Date: class extends Date { static now () { return now } },
+      localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v) } }, STAKES: 'stakes', STAKE_CSV: 1, STAKE_PERIOD_LABEL: 'x',
+      stakeRecords: { STAKE_CSVS: [], findStakes: async () => [], unbondingSupported: () => false }, stakeCtx: () => ({}), tipHeight: async () => 0,
+      STAKE_STATES: new Map(), renderStake () {}, renderBalance () {}, renderPools () {}, askIfIdle: async () => {}, ESPLORA: URL_, repostAnswer: own.repostAnswer, spentElsewhere: own.spentElsewhere,
+      inBlockNow: own.inBlockNow, ENDED_KEEP_BLOCKS: own.ENDED_KEEP_BLOCKS, ownTxChain: () => [], lwk: {}, txInputs: own.txInputs,
+      fetch: (u, o) => fetch(String(u).startsWith('/api/') ? URL_ + String(u).slice(4) : u, o) }
+    vm.createContext(sb); vm.runInContext(src, sb)
+    store.stakes = JSON.stringify([{ txid: b.id, hex: b.hex, time: 0 }])
+    await sb.refresh()
+    const listed = () => JSON.parse(store.stakes || '[]').some((x) => x.txid === b.id)
+    ok(!listed(), '  ended by the block: off the list')
+    await takeBackThenOther(b.xb)
+    now += 61_000; await sb.refresh()
+    ok(listed(), '  that block taken back: on the list again')
+    await otherWay()
+    now += 61_000; await sb.refresh()
+    const st = JSON.parse(store.stakes || '[]').find((x) => x.txid === b.id)
+    ok(st && st.confirmed === true, '  confirmed the other way: listed, confirmed')
+  }
+
+  if (CASES.includes('Rl')) {
+    console.log('\n-- Rl. a channel funding ended by a block; that block taken back: pending again; then confirmed the other way')
+    const b = await beatenInBlock('Rl')
+    const store = { ln: JSON.stringify({ chain: 'seq', txid: b.id, hex: b.hex }) }
+    const opt = (sig) => (html.includes(sig) ? fn(sig) : '')
+    const src = fn('async function lnRebroadcastFunding(') + opt('async function lnRederiveFunding(') + '\nthis.go = async () => { if (typeof lnRederiveFunding === "function") await lnRederiveFunding(); await lnRebroadcastFunding() };'
+    const sb = { Map, Set, JSON, Math, Number, String, Promise, console: { warn () {}, info () {}, log () {} }, $: () => null, LN_FUNDING_KEY: 'ln', T4_API: '/t4', ESPLORA: URL_,
+      localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v) }, removeItem: (k) => { delete store[k] } },
+      lnPendingFunding: () => (store.ln ? JSON.parse(store.ln) : null), lnClearFunding: () => { delete store.ln },
+      repostAnswer: own.repostAnswer, spentElsewhere: own.spentElsewhere, inBlockNow: own.inBlockNow, ENDED_KEEP_BLOCKS: own.ENDED_KEEP_BLOCKS, txInputs: own.txInputs, btcTxInputs: own.btcTxInputs, fetch }
+    vm.createContext(sb); vm.runInContext(src, sb)
+    await sb.go()
+    ok(!store.ln, '  ended by the block: no longer pending')
+    await takeBackThenOther(b.xb)
+    await sb.go()
+    ok(store.ln && JSON.parse(store.ln).txid === b.id, '  that block taken back: pending again, its bytes back')
+    await otherWay()
+    await sb.go()
+    ok(!store.ln && ej('getrawtransaction', b.id, 'true').confirmations >= 1, '  confirmed the other way: in a block, cleared')
+  }
+
+  if (CASES.includes('Rj')) {
+    console.log('\n-- Rj. a join whose record is in a block; that block taken back: live again; then confirmed the other way')
+    const SR = await import(pathToFileURL(join(mods, 'stake-records.js')).href)
+    await resetE()
+    const pg = page(PH.Rj); await pg.scan()
+    const auth = await pg.pay(60_000_000, { to: pg.addr(30) })
+    const create = await pg.pay(30_000_000)
+    await until(() => oj('getrawmempool').includes(create.txid().toString()), 'O has both')
+    await disconnect(); await restartE()
+    for (const t of [auth, create]) { try { ecli('sendrawtransaction', t.toString()) } catch {} }
+    const cb = JSON.parse(ecli('generatetoaddress', '1', SINK))[0]
+    const store = { m: {}, getItem (k) { return this.m[k] ?? null }, setItem (k, v) { this.m[k] = v }, removeItem (k) { delete this.m[k] } }
+    const ctx = { store, esplora: (path) => fetch(URL_ + path), broadcast: async (hex) => { const r = await fetch(URL_ + '/tx', { method: 'POST', body: hex }); const t = await r.text(); if (!r.ok) throw new Error(t); return t },
+      tipHeight: async () => Number(ecli('getblockcount')), stakerPublicKey: () => '02' + '11'.repeat(32), now: () => now }
+    store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ authHex: auth.toString(), authTxid: auth.txid().toString(), createHex: create.toString(), createTxid: create.txid().toString(), time: 0 }))
+    const r1 = await SR.resumeJoin(ctx)
+    ok(r1 === 'confirmed' && JSON.parse(store.getItem(SR.PENDING_JOIN_KEY) || 'null'), `  its record in a block: ${r1}, the stored join kept`)
+    ecli('invalidateblock', cb)
+    const r2 = await SR.resumeJoin(ctx)
+    ok(r2 === 'waiting' || r2 === 'rebroadcast', `  that block taken back: live again (${r2})`)
+    await otherWay()
+    const r3 = await SR.resumeJoin(ctx)
+    ok(r3 === 'confirmed', `  confirmed the other way (${r3})`)
   }
 } catch (e) { failures++; console.log('FAIL (aborted): ' + (e?.stack ?? e)) }
 finally { await cleanup() }

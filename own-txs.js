@@ -81,15 +81,18 @@ export function heldInputs (wollet, txid) {
   try { const t = wollet.transactions().find((x) => x.txid().toString() === txid); return t ? walletInputs(t) : null } catch { return null }
 }
 
-// Which sends of the ring leave it, read against what the wallet holds, before anything is applied
-// again. -> { ids, held, gone: Map(txid -> { why, by, final }) }. An entry already in a block stays.
-// - 'beaten' (final): a coin of it is spent by another transaction the wallet holds that is in a
-//   block, or that is not a send of the ring (another device's): fact (2). `by` names that spender.
-// - 'replaced' (not final): of two sends of the ring that spend a coin in common, the later one (a
-//   speed-up that replaces, a new version of the payment) is applied; the earlier leaves the replay
-//   so that both are not counted, and waits for a block to say which one counts.
-// - 'parent': a send the wallet does not hold that spends an output of one that left (a speed-up
-//   child), and so on; final when that one's leaving is. `by` names it.
+// What the replay does with each of its sends, read against what the wallet holds, before anything
+// is applied again. -> { ids, held, verdicts: Map(txid -> { why, by, final }) }. A send in a block is
+// left alone. Final means a fact: another transaction the wallet holds IN A BLOCK (it has a height)
+// spends one of its coins. Without that, a send is only parked: kept, its bytes in the replay, not
+// applied (so no coin counts twice), and posted again like any waiting send.
+// - 'beaten': a coin of it is spent by another transaction the wallet holds that is not one of the
+//   replay's own sends; final when that spender is in a block, else parked. `by` names the spender.
+// - 'replaced': of two sends of the replay that spend a coin in common, the later one (a speed-up that
+//   replaces, a new version of the payment) is applied; the earlier is parked until a block holds
+//   one of them (in a block, the later one beats the earlier: 'beaten', final).
+// - 'parent': a send the wallet does not hold that spends an output of one that is final or parked,
+//   and so on; final when that one is. `by` names it.
 // The coins a send spends are its `ins`, read from its bytes (insOf) and kept on the entry.
 function judge (wollet, ring, toTx, insOf) {
   let held = null
@@ -97,67 +100,82 @@ function judge (wollet, ring, toTx, insOf) {
   const confirmed = new Set()
   try {
     const txs = wollet.transactions()
-    held = new Set(txs.map((t) => t.txid().toString()))
+    held = new Set(txs.map((t) => t.txid().toString().toLowerCase()))
     for (const t of txs) {
-      const id = t.txid().toString()
+      const id = t.txid().toString().toLowerCase()
       try { if (t.height() != null) confirmed.add(id) } catch {}
       for (const k of walletInputs(t)) { if (!spentBy.has(k)) spentBy.set(k, new Set()); spentBy.get(k).add(id) }
     }
   } catch {}
-  const ids = ring.map((e) => { try { return toTx(e.hex).txid().toString() } catch { return null } })
+  const ids = ring.map((e) => { try { return toTx(e.hex).txid().toString().toLowerCase() } catch { return null } })
   const ringIds = new Set(ids.filter(Boolean))
   // (Its bytes say which coins it spends; failing that, the wallet does, while it holds it.)
   ring.forEach((e, i) => { if (!e.ins || !e.ins.length) { const ins = insOf(e.hex) || (ids[i] && held && held.has(ids[i]) ? heldInputs(wollet, ids[i]) : null); if (ins && ins.length) e.ins = ins } })
-  const gone = new Map()
+  const verdicts = new Map()
   for (let i = 0; i < ring.length; i++) {
     if (!ids[i] || confirmed.has(ids[i])) continue
     let by = null
     for (const k of ring[i].ins || []) {
-      for (const x of spentBy.get(k) || []) if (x !== ids[i] && (confirmed.has(x) || !ringIds.has(x))) { by = x; break }
-      if (by) break
+      for (const x of spentBy.get(k) || []) {
+        if (x === ids[i]) continue
+        // In a block: final, whoever made it. Not in a block: another device's spend parks it.
+        if (confirmed.has(x)) { by = { x, final: true }; break }
+        // (A send a node took again after it was parked is not parked again on the same view: only a
+        // spender in a block ends it.)
+        if (!ringIds.has(x) && !by && !ring[i].revived) by = { x, final: false }
+      }
+      if (by && by.final) break
     }
-    if (by) { gone.set(ids[i], { why: 'beaten', by, final: true }); continue }
+    if (by) { verdicts.set(ids[i], { why: 'beaten', by: by.x, final: by.final }); continue }
     const mine = new Set(ring[i].ins || [])
     const later = ring.findIndex((f, j) => j > i && ids[j] && ids[j] !== ids[i] && !confirmed.has(ids[j]) && (f.ins || []).some((k) => mine.has(k)))
-    if (later >= 0) gone.set(ids[i], { why: 'replaced', by: ids[later], final: false })
+    if (later >= 0) verdicts.set(ids[i], { why: 'replaced', by: ids[later], final: false })
   }
   for (let grew = true; grew;) {
     grew = false
     for (let i = 0; i < ring.length; i++) {
-      if (!ids[i] || gone.has(ids[i]) || confirmed.has(ids[i]) || (held && held.has(ids[i]))) continue
-      const k = (ring[i].ins || []).find((x) => gone.has(x.split(':')[0]))
-      if (k) { const p = k.split(':')[0]; gone.set(ids[i], { why: 'parent', by: p, final: gone.get(p).final }); grew = true }
+      if (!ids[i] || verdicts.has(ids[i]) || confirmed.has(ids[i]) || (held && held.has(ids[i]))) continue
+      const k = (ring[i].ins || []).find((x) => verdicts.has(x.split(':')[0].toLowerCase()))
+      if (k) { const p = k.split(':')[0].toLowerCase(); verdicts.set(ids[i], { why: 'parent', by: p, final: verdicts.get(p).final }); grew = true }
     }
   }
-  return { ids, held, gone }
+  return { ids, held, verdicts }
 }
 
-// Removes in place the sends of the ring that leave it (judge above says which and why) and answers
-// them as [{ txid, by, why, final }]. An entry that cannot be read is left; it never throws.
+// Reads the replay against the wallet (judge above): a send that is final leaves the replay; a send
+// that is not is marked parked (`entry.parked = { why, by }`: kept, not applied); every other send's
+// mark is cleared. Answers [{ txid, by, why, final }] for each send final or parked. An entry that
+// cannot be read is left; it never throws.
 export function dropBeaten (wollet, ring, toTx, { insOf = txInputs } = {}) {
   try {
-    const { ids, gone } = judge(wollet, ring, toTx, insOf)
+    const { ids, verdicts } = judge(wollet, ring, toTx, insOf)
     const out = []
-    for (let i = ring.length - 1; i >= 0; i--) if (ids[i] && gone.has(ids[i])) { out.unshift({ txid: ids[i], ...gone.get(ids[i]) }); ring.splice(i, 1) }
+    for (let i = ring.length - 1; i >= 0; i--) {
+      const v = ids[i] && verdicts.get(ids[i])
+      if (!v) { if (ring[i].parked) delete ring[i].parked; continue }
+      out.unshift({ txid: ids[i], ...v })
+      if (v.final) ring.splice(i, 1)
+      else ring[i].parked = { why: v.why, by: v.by }
+    }
     return out
   } catch { return [] }
 }
 
-// ring: [{ hex, at, ins }]; pruned in place of entries older than maxAgeMs. Every send that leaves
-// the replay goes first (dropBeaten); only then is every send the wallet does not hold applied
-// again. toTx(hex) -> a kit Transaction. Answers the txids applied; `dropped` (when given) collects
-// { txid, by, why, final } for each send that left.
+// ring: [{ hex, at, ins, parked?, revived? }]; pruned in place of entries older than maxAgeMs. dropBeaten first;
+// then every send the wallet does not hold and that is not parked is applied again. toTx(hex) -> a kit
+// Transaction. Answers the txids applied; `dropped` (when given) collects dropBeaten's answer.
 export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_TX_MAX_AGE_MS, { insOf = txInputs, dropped = [] } = {}) {
   const cutoff = now - maxAgeMs
   for (let i = ring.length - 1; i >= 0; i--) if (ring[i].at < cutoff) ring.splice(i, 1)
   if (!ring.length) return []
   dropped.push(...dropBeaten(wollet, ring, toTx, { insOf }))
   let held = null
-  try { held = new Set(wollet.transactions().map((t) => t.txid().toString())) } catch {}
+  try { held = new Set(wollet.transactions().map((t) => t.txid().toString().toLowerCase())) } catch {}
   const applied = []
   for (const e of ring) {
+    if (e.parked) continue
     let tx, id
-    try { tx = toTx(e.hex); id = tx.txid().toString() } catch { continue }
+    try { tx = toTx(e.hex); id = tx.txid().toString().toLowerCase() } catch { continue }
     if (held && held.has(id)) continue
     try { wollet.applyTransaction(tx); applied.push(id) } catch {}
   }
@@ -203,14 +221,33 @@ export function repostAnswer (status, text) {
 // Fact (2) as the explorer gives it: another transaction that spends one of the coins `ins`
 // ("txid:vout") of the transaction `txid`. read(path) -> the explorer's parsed JSON for `path` (null
 // when there is none; a request that fails throws). The explorer answers /tx/<id>/outspend/<n> with
-// {"spent":false} for an output of any id at all, so only `spent: true` naming another txid counts.
-// -> { by, final } (final once that spender is in a block; before, it is only being replaced), or
-// null when no coin of it is spent by another transaction.
+// {"spent":false} for an output of any id at all, so only `spent: true` naming another txid (compared
+// without regard to case) counts, and only once the explorer shows that spender itself (GET
+// /tx/<spender>): a spender it cannot show is no fact at all. -> { by, final, height } (final when
+// that spender is in a block; before, the send is only being replaced), or null.
 export async function spentElsewhere (read, txid, ins) {
+  const me = String(txid).toLowerCase()
   for (const k of ins || []) {
     const [id, n] = String(k).split(':')
     const sp = await read(`/tx/${id}/outspend/${n}`)
-    if (sp && sp.spent === true && sp.txid && String(sp.txid) !== String(txid)) return { by: String(sp.txid), final: !!(sp.status && sp.status.confirmed === true) }
+    if (!(sp && sp.spent === true && sp.txid)) continue
+    const by = String(sp.txid).toLowerCase()
+    if (by === me) continue
+    const t = await read(`/tx/${by}`)
+    if (!t || !t.status) continue
+    return { by, final: t.status.confirmed === true, height: t.status.confirmed === true ? Number(t.status.block_height) : null }
   }
   return null
+}
+
+// How long a state ended by a block (a send, a fill, a stake, a funding, a join) keeps its record and
+// its bytes after that block, in blocks: while they are kept, the ending is read again from the chain
+// at each read, and a block a Bitcoin reorganisation took back makes the state live again.
+export const ENDED_KEEP_BLOCKS = 10_080
+
+// Whether a transaction is in a block now, read from the explorer: read(path) as for spentElsewhere.
+// -> { in: true, height } or { in: false } (not shown, or not in a block); a failed read throws.
+export async function inBlockNow (read, txid) {
+  const t = await read(`/tx/${String(txid).toLowerCase()}`)
+  return t && t.status && t.status.confirmed === true ? { in: true, height: Number(t.status.block_height) } : { in: false }
 }

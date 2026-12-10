@@ -27,6 +27,7 @@
 
 import { buildTx, psetOf, readTx } from './restricted-trade.js'
 import { explorerScriptHash } from './explorer-script-hash.js'
+import { spentElsewhere, inBlockNow } from './own-txs.js'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 const key = (c) => `${c.txid}:${c.vout}`
@@ -140,22 +141,29 @@ export function makeRestrictedHost (ctx) {
     releaseAll () { held.clear(); only = null },
     // A transaction's state on the chain, from the transaction itself (the explorer's /status
     // answers {"confirmed":false} for any id): 'confirmed' once in a block, 'pending' while the
-    // explorer holds it unconfirmed; when the explorer does not know it (404), 'gone' once a block
-    // holds another transaction spending one of `ins` (its coins, as "txid:vout"), else 'unknown'.
-    // A 5xx or no answer is 'unreadable': nothing is concluded.
-    async status (txid, ins) {
+    // explorer holds it unconfirmed; when the explorer does not know it (404), 'gone' once the
+    // explorer shows another transaction, in a block, spending one of `ins` (its coins, as
+    // "txid:vout"; own-txs.js spentElsewhere), else 'unknown'. `out` is told that spender. A 5xx or
+    // no answer is 'unreadable': nothing is concluded.
+    async status (txid, ins, out) {
+      // A 404 reads as nothing; any other failure throws (nothing is concluded).
+      const read = async (path) => { try { return await ctx.esplora(path) } catch (e) { if (/HTTP 404\b/.test(String(e && e.message))) return null; throw e } }
       let t
-      try { t = await ctx.esplora(`/tx/${txid}`) } catch (e) {
-        if (!/HTTP 404\b/.test(String(e && e.message))) return 'unreadable'
-        for (const k of ins || []) {
-          const [id, v] = String(k).split(':')
-          let sp
-          try { sp = await ctx.esplora(`/tx/${id}/outspend/${v}`) } catch { return 'unreadable' }
-          if (sp && sp.spent === true && sp.txid && sp.txid !== txid && sp.status && sp.status.confirmed === true) return 'gone'
-        }
+      try { t = await read(`/tx/${txid}`) } catch { return 'unreadable' }
+      if (!t) {
+        let sp
+        try { sp = await spentElsewhere(read, txid, ins) } catch { return 'unreadable' }
+        if (sp && sp.final) { if (out) { out.by = sp.by; out.height = sp.height } return 'gone' }
         return 'unknown'
       }
-      return !(t && t.status) ? 'unreadable' : t.status.confirmed ? 'confirmed' : 'pending'
+      return !t.status ? 'unreadable' : t.status.confirmed ? 'confirmed' : 'pending'
+    },
+    // Whether the transaction that ended a trade is still in a block, with the chain's tip: { in, height, tip }.
+    async ended (by) {
+      const read = async (path) => { try { return await ctx.esplora(path) } catch (e) { if (/HTTP 404\b/.test(String(e && e.message))) return null; throw e } }
+      const b = await inBlockNow(read, by)
+      const bs = await ctx.esplora('/blocks')
+      return { ...b, tip: Array.isArray(bs) && bs[0] ? Number(bs[0].height) : null }
     },
     readTx,
   }

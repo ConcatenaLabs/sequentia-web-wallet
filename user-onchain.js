@@ -10,7 +10,7 @@
 //        feerate -> the reference fee rate in sat/kvB, rateScale -> the rates' scale }
 import { makeCovenantHooks } from './covenant-fill-host.js'
 import { settleFill } from './covenant-order.js'
-import { repostAnswer, txInputs, spentElsewhere } from './own-txs.js'
+import { repostAnswer, txInputs, spentElsewhere, inBlockNow } from './own-txs.js'
 
 // What one FILL weighs, for its fee: the same estimate the developer composer's take uses.
 export const EST_FILL_VSIZE = 1500n
@@ -63,14 +63,18 @@ export function makeUserOnchain (ctx) {
       if (built && built.txid) { txid = String(built.txid); if (onTxid) { try { onTxid(txid, built.rawHex ? String(built.rawHex) : null) } catch {} } }
       return built
     }
-    // A FILL the node refuses moved nothing: the trade is a refusal, not a step that did not
-    // answer (an order another taker filled first is the usual one). A FILL the node already
-    // holds was broadcast.
+    // A FILL the node already holds was broadcast. One the node refuses is not a failure of the
+    // trade either: no answer to a post ends anything (a coin spent, a parent that node lacks and its
+    // own fee floor read alike). Its txid and bytes are kept (onTxid above), so the trade waits as sent
+    // and is posted again (status) until a block holds it, or holds another transaction spending its
+    // coins: another taker's fill, or the maker taking the order back at its timeout; or the person
+    // pays with those coins elsewhere. Only a FILL never built moved nothing for certain.
     const broadcast = hooks.broadcast
     hooks.broadcast = async (rawHex) => {
       try { return await broadcast(rawHex) } catch (e) {
         const v = broadcastAnswer(e, txid)
         if (v.txid) return v.txid
+        if (v.error && v.error.kind === 'refused' && txid) return txid
         throw v.error
       }
     }
@@ -84,7 +88,8 @@ export function makeUserOnchain (ctx) {
   // given, it is posted again, which only revives it: taken, it is 'pending'. It is 'gone' only on a
   // fact: a block holds another transaction spending one of its coins (another taker took the order
   // first). Otherwise it is 'unknown', and a 5xx or no answer is 'unreadable': nothing is concluded.
-  async function status (txid, hex) {
+  // `out` (when given) is told the spender that made it 'gone': { by, height }.
+  async function status (txid, hex, out) {
     let res
     try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unreadable' }
     if (res && res.status === 404) {
@@ -94,6 +99,7 @@ export function makeUserOnchain (ctx) {
         if (repostAnswer(p.status, await p.text().catch(() => '')).kind === 'live') return 'pending'
         const read = async (path) => { const r = await ctx.esploraFetch(path); if (r.status === 404) return null; if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() }
         const sp = await spentElsewhere(read, txid, txInputs(hex))
+        if (sp && sp.final && out) { out.by = sp.by; out.height = sp.height }
         return sp && sp.final ? 'gone' : 'unknown'
       } catch { return 'unreadable' }
     }
@@ -103,5 +109,13 @@ export function makeUserOnchain (ctx) {
     return t.status.confirmed ? 'final' : 'pending'
   }
 
-  return { balance: (asset) => ctx.balance(asset), fee, take, status }
+  // Whether the transaction that ended a FILL is still in a block (a Bitcoin reorganisation can take
+  // that block back), with the chain's tip: { in, height, tip }. A failed read throws.
+  async function ended (by) {
+    const read = async (path) => { const r = await ctx.esploraFetch(path); if (r.status === 404) return null; if (!r.ok) throw new Error('HTTP ' + r.status); return path.startsWith('/blocks/tip') ? r.text() : r.json() }
+    const b = await inBlockNow(read, by)
+    return { ...b, tip: Number(await read('/blocks/tip/height')) }
+  }
+
+  return { balance: (asset) => ctx.balance(asset), fee, take, status, ended }
 }

@@ -26,7 +26,8 @@ function standIn ({ onchainX = 2000000n, feeAsset = X, feeAtoms = 50n } = {}) {
       balance: (a) => (a === X ? onchainX : 0n),
       fee: () => ({ asset: feeAsset, atoms: feeAtoms }),
       take: async (matched, { onTxid }) => { s.taken.push(matched); onTxid('f1'.repeat(32)); return { txid: 'f1'.repeat(32) } },
-      status: () => s.status,
+      status: (txid, hex, out) => { if (s.status === 'gone' && out) { out.by = 'b'.repeat(64); out.height = 100 } return s.status },
+      ended: async () => { if (s.ended === 'throw') throw new Error('HTTP 502'); return s.ended },
     },
   })
   return s
@@ -113,7 +114,10 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
     esploraFetch: async (path, o) => {
       if (o && o.method === 'POST') { posted.push(o.body); const [status, text] = post[o.body]; if (status === 'throw') throw new TypeError('Failed to fetch'); return { ok: status < 300, status, text: async () => text } }
       // The order's coin: spent in a block by another taker, or by one still in the mempool.
-      if (/\/outspend\//.test(path)) { const v = path.includes(SPENT_COIN) ? { spent: true, txid: 'f'.repeat(64), status: { confirmed: true } } : path.includes(REPLACING_COIN) ? { spent: true, txid: 'f'.repeat(64), status: { confirmed: false } } : { spent: false }; return { ok: true, status: 200, json: async () => v } }
+      if (/\/outspend\//.test(path)) { const v = path.includes(SPENT_COIN) ? { spent: true, txid: 'f'.repeat(64), status: { confirmed: true } } : path.includes(REPLACING_COIN) ? { spent: true, txid: 'e'.repeat(64), status: { confirmed: true } } : { spent: false }; return { ok: true, status: 200, json: async () => v } }
+      // The spenders themselves: one in a block, one only in the mempool (whatever the outspend said).
+      if (path === '/tx/' + 'f'.repeat(64)) return { ok: true, status: 200, json: async () => ({ txid: 'f'.repeat(64), status: { confirmed: true, block_height: 9 } }) }
+      if (path === '/tx/' + 'e'.repeat(64)) return { ok: true, status: 200, json: async () => ({ txid: 'e'.repeat(64), status: { confirmed: false } }) }
       const [, , id, sub] = path.split('/')
       if (id === 'down') return { ok: false, status: 502, json: async () => null }
       if (sub === 'status') return { ok: true, status: 200, json: async () => answers[id] || { confirmed: false } }
@@ -167,4 +171,32 @@ test('an esplora that fails for itself is not the node refusing the FILL', async
   const e = new Error('broadcast failed: Block height out of range')
   assert.equal(broadcastAnswer(e, 'ab').error, e, 'left unknown, followed on the chain')
   assert.equal(broadcastAnswer(new Error('broadcast failed: sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met"}'), 'ab').error.kind, 'refused')
+})
+
+test('a FILL returned by a block reopens when that block leaves the chain, and is read again until ten thousand blocks pass', async () => {
+  const s = standIn()
+  const q = await s.engine.quote({ payAsset: X, receiveAsset: Y, amount: '400050' })
+  await s.engine.confirm(q.choice, q.ticket)
+  s.status = 'gone'
+  let r = await s.engine.advance(s.engine.records()[0])
+  assert.equal(r.state, 'returned'); assert.deepEqual(r.endedBy, { by: 'b'.repeat(64), height: 100 })
+  // Still in a block: stays returned; a failed read changes nothing.
+  s.ended = { in: true, height: 100, tip: 150 }
+  await s.engine.resume(); assert.equal(s.engine.records()[0].state, 'returned')
+  s.ended = 'throw'
+  await s.engine.resume(); assert.equal(s.engine.records()[0].state, 'returned')
+  // A Bitcoin reorganisation took that block back: live again, its FILL posted again.
+  s.ended = { in: false }; s.status = 'pending'
+  await s.engine.resume()
+  r = s.engine.records()[0]
+  assert.equal(r.state, 'sent'); assert.equal(r.endedBy, undefined)
+  // Ended again, and ten thousand blocks pass over that block: kept for good.
+  s.status = 'gone'; r = await s.engine.advance(r)
+  assert.equal(r.state, 'returned')
+  s.ended = { in: true, height: 100, tip: 100 + 10_081 }
+  await s.engine.resume()
+  r = s.engine.records()[0]
+  assert.equal(r.state, 'returned'); assert.equal(r.endedBy, undefined, 'no longer read again')
+  s.ended = { in: false }
+  await s.engine.resume(); assert.equal(s.engine.records()[0].state, 'returned')
 })

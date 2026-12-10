@@ -75,24 +75,30 @@ test('one transaction that cannot be read does not stop the others', () => {
   assert.deepEqual(reapplyUnseen(w, [{ hex: 'bad', at: 5 }, { hex: 'b', at: 5 }], toTx, 10), ['b'])
 })
 
-test('the replay drops a send at once when a scan shows a coin of it spent by another transaction', () => {
+test('the replay parks a send whose coin another device spends in the mempool, and drops it once that spender is in a block', () => {
   const op = (k) => ({ txid: () => ({ toString: () => k.split(':')[0] }), vout: () => Number(k.split(':')[1]) })
-  const wtx = (id, ins) => ({ txid: () => ({ toString: () => id }), inputs: () => ins.map((k) => ({ get: () => ({ outpoint: () => op(k) }) })) })
+  const wtx = (id, ins, h) => ({ txid: () => ({ toString: () => id }), height: () => h, inputs: () => ins.map((k) => ({ get: () => ({ outpoint: () => op(k) }) })) })
   const applied = []
   const mk = (held) => ({ transactions: () => held, applyTransaction: (t) => applied.push(t.txid().toString()) })
   const tx = (id) => ({ txid: () => ({ toString: () => id }) })
   assert.deepEqual(OWN.walletInputs(wtx('send', ['c:0', 'c:1'])), ['c:0', 'c:1'])
-  // Sent and held: its coins are recorded from the wallet.
   const ring = [{ hex: 'send', at: 10 }, { hex: 'other', at: 10, ins: ['d:0'] }]
   reapplyUnseen(mk([wtx('send', ['c:0'])]), ring, tx, 20)
-  assert.deepEqual(ring[0].ins, ['c:0'])
-  // A scan that no longer returns it, and shows c:0 spent by another transaction: dropped, not applied.
-  reapplyUnseen(mk([wtx('beater', ['c:0'])]), ring, tx, 30)
-  assert.deepEqual(ring.map((e) => e.hex), ['other'], 'the beaten send left the replay')
-  assert.deepEqual(applied, ['other', 'other'], 'never the beaten send: only the send nothing else spent, applied again by each scan')
-  // One whose coins nothing else spends is applied again, as before.
+  assert.deepEqual(ring[0].ins, ['c:0'], 'its coins recorded from the wallet')
+  // Another device's spend of c:0, in no block: parked (kept, not applied), not final.
+  const dropped = []
+  reapplyUnseen(mk([wtx('beater', ['c:0'])]), ring, tx, 30, undefined, { dropped })
+  assert.deepEqual(ring.map((e) => e.hex), ['send', 'other'], 'kept')
+  assert.deepEqual(ring[0].parked, { why: 'beaten', by: 'beater' })
+  assert.deepEqual(dropped, [{ txid: 'send', why: 'beaten', by: 'beater', final: false }])
+  assert.deepEqual(applied, ['other', 'other'], 'never applied while parked')
+  // The spender gone (the scan no longer holds it): the send is applied again.
   reapplyUnseen(mk([]), ring, tx, 40)
-  assert.deepEqual(applied, ['other', 'other', 'other'])
+  assert.equal(ring[0].parked, undefined)
+  assert.deepEqual(applied.slice(-2).sort(), ['other', 'send'])
+  // The spender in a block: final, out of the replay.
+  reapplyUnseen(mk([wtx('beater', ['c:0'], 9)]), ring, tx, 50)
+  assert.deepEqual(ring.map((e) => e.hex), ['other'])
 })
 
 // ---------------------------------------------------------------- the coins a send spends, before it is held
@@ -121,7 +127,7 @@ test('a send noted before the wallet holds it, beaten before any scan returned i
   // Noted first, as the Send card and Speed up do: the wallet does not hold it, its coins come from its bytes.
   const ring = [{ hex: 'send', at: 10 }]
   const dropped = []
-  const w = wallet([wtx('beater', ['c:0'], 5)]) // the scan shows c:0 spent by another transaction
+  const w = wallet([wtx('beater', ['c:0'], 5)]) // the scan shows c:0 spent by another transaction, in a block
   const applied = reapplyUnseen(w, ring, kitTx, 20, undefined, { insOf: ins({ send: ['c:0', 'c:1'] }), dropped })
   assert.deepEqual(applied, [])
   assert.deepEqual(w.applied, [], 'not applied')
@@ -130,47 +136,49 @@ test('a send noted before the wallet holds it, beaten before any scan returned i
 })
 
 test('every order of arrival of a send A, a send B that spends its change, and a new version R of A', () => {
-  const insOf = ins({ A: ['c:0'], B: ['A:1'], R: ['c:0', 'c:2'] })
-  const run = (held, ringOrder = ['A', 'B', 'R']) => {
+  const insOf = ins({ a: ['c:0'], b: ['a:1'], r: ['c:0', 'c:2'] })
+  const run = (held, ringOrder = ['a', 'b', 'r']) => {
     const ring = ringOrder.map((h, i) => ({ hex: h, at: 10 + i }))
     const dropped = []
     const w = wallet(held)
     reapplyUnseen(w, ring, kitTx, 50, undefined, { insOf, dropped })
-    return { left: ring.map((e) => e.hex), dropped: Object.fromEntries(dropped.map((d) => [d.txid, `${d.why}${d.final ? '!' : ''} by ${d.by}`])), applied: w.applied }
+    return { left: ring.map((e) => e.hex + (e.parked ? '~' : '')), dropped: Object.fromEntries(dropped.map((d) => [d.txid, `${d.why}${d.final ? '!' : ''} by ${d.by}`])), applied: w.applied }
   }
-  // Nothing in a block, all held (the page applied each): R counts, A waits out of the replay; B is held, so it stays.
-  let r = run([wtx('A', ['c:0']), wtx('B', ['A:1']), wtx('R', ['c:0', 'c:2'])])
-  assert.deepEqual(r.left, ['B', 'R']); assert.deepEqual(r.dropped, { A: 'replaced by R' })
-  // Nothing in a block, the wallet holds none of them (a scan took them away): R is applied; B, its
-  // parent out of the replay, leaves too, and neither is final.
+  // Nothing in a block, all held: R counts, A is parked (being replaced by R) until a block decides; B is held.
+  let r = run([wtx('a', ['c:0']), wtx('b', ['a:1']), wtx('r', ['c:0', 'c:2'])])
+  assert.deepEqual(r.left, ['a~', 'b', 'r']); assert.deepEqual(r.dropped, { a: 'replaced by r' })
+  // Nothing in a block, the wallet holds none (a scan took them away): R applied; A and B kept, parked.
   r = run([])
-  assert.deepEqual(r.left, ['R']); assert.deepEqual(r.dropped, { A: 'replaced by R', B: 'parent by A' }); assert.deepEqual(r.applied, ['R'])
-  // A is in a block: R leaves by fact (2), named; B stays and waits.
-  r = run([wtx('A', ['c:0'], 7), wtx('B', ['A:1']), wtx('R', ['c:0', 'c:2'])])
-  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' })
-  r = run([wtx('A', ['c:0'], 7)])
-  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' }); assert.deepEqual(r.applied, ['B'])
-  // R is in a block: A leaves by fact (2), named; B leaves with A's change gone, in its own words.
-  r = run([wtx('R', ['c:0', 'c:2'], 7)])
-  assert.deepEqual(r.left, ['R']); assert.deepEqual(r.dropped, { A: 'beaten! by R', B: 'parent! by A' })
-  // The same in the other order of noting (R before B).
-  r = run([wtx('R', ['c:0', 'c:2'], 7)], ['A', 'R', 'B'])
-  assert.deepEqual(r.left, ['R']); assert.deepEqual(r.dropped, { A: 'beaten! by R', B: 'parent! by A' })
-  r = run([wtx('A', ['c:0'], 7)], ['A', 'R', 'B'])
-  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' })
-  // B in a block too (with A): nothing of it leaves.
-  r = run([wtx('A', ['c:0'], 7), wtx('B', ['A:1'], 7)])
-  assert.deepEqual(r.left, ['A', 'B']); assert.deepEqual(r.dropped, { R: 'beaten! by A' })
+  assert.deepEqual(r.left, ['a~', 'b~', 'r']); assert.deepEqual(r.dropped, { a: 'replaced by r', b: 'parent by a' }); assert.deepEqual(r.applied, ['r'])
+  // A is in a block: R ends by fact (2), named; B stays and waits.
+  r = run([wtx('a', ['c:0'], 7), wtx('b', ['a:1']), wtx('r', ['c:0', 'c:2'])])
+  assert.deepEqual(r.left, ['a', 'b']); assert.deepEqual(r.dropped, { r: 'beaten! by a' })
+  r = run([wtx('a', ['c:0'], 7)])
+  assert.deepEqual(r.left, ['a', 'b']); assert.deepEqual(r.dropped, { r: 'beaten! by a' }); assert.deepEqual(r.applied, ['b'])
+  // R is in a block: A ends by fact (2), named; B ends with A's change gone, in its own words.
+  r = run([wtx('r', ['c:0', 'c:2'], 7)])
+  assert.deepEqual(r.left, ['r']); assert.deepEqual(r.dropped, { a: 'beaten! by r', b: 'parent! by a' })
+  r = run([wtx('r', ['c:0', 'c:2'], 7)], ['a', 'r', 'b'])
+  assert.deepEqual(r.left, ['r']); assert.deepEqual(r.dropped, { a: 'beaten! by r', b: 'parent! by a' })
+  r = run([wtx('a', ['c:0'], 7)], ['a', 'r', 'b'])
+  assert.deepEqual(r.left, ['a', 'b']); assert.deepEqual(r.dropped, { r: 'beaten! by a' })
+  r = run([wtx('a', ['c:0'], 7), wtx('b', ['a:1'], 7)])
+  assert.deepEqual(r.left, ['a', 'b']); assert.deepEqual(r.dropped, { r: 'beaten! by a' })
 })
 
-test('a speed-up child of a beaten send leaves the replay with it, even when its row is never drawn', () => {
-  const ring = [{ hex: 'parent', at: 10 }, { hex: 'child', at: 11 }, { hex: 'grandchild', at: 12 }, { hex: 'other', at: 13 }]
-  const dropped = []
-  const w = wallet([wtx('beater', ['c:0'], undefined)])
-  reapplyUnseen(w, ring, kitTx, 20, undefined, { insOf: ins({ parent: ['c:0'], child: ['parent:1'], grandchild: ['child:0'], other: ['d:0'] }), dropped })
-  assert.deepEqual(ring.map((e) => e.hex), ['other'])
-  assert.deepEqual(dropped.map((d) => d.why), ['beaten', 'parent', 'parent'])
+test('a speed-up child of a beaten send leaves the replay with it, even when its row is never drawn; parked with it while the beater is in no block', () => {
+  const insOf = ins({ parent: ['c:0'], child: ['parent:1'], grandchild: ['child:0'], other: ['d:0'] })
+  let ring = [{ hex: 'parent', at: 10 }, { hex: 'child', at: 11 }, { hex: 'grandchild', at: 12 }, { hex: 'other', at: 13 }]
+  let dropped = []
+  let w = wallet([wtx('beater', ['c:0'], undefined)])
+  reapplyUnseen(w, ring, kitTx, 20, undefined, { insOf, dropped })
+  assert.deepEqual(ring.map((e) => e.hex + (e.parked ? '~' : '')), ['parent~', 'child~', 'grandchild~', 'other'], 'parked, kept')
   assert.deepEqual(w.applied, ['other'])
+  dropped = []
+  w = wallet([wtx('beater', ['c:0'], 9)])
+  reapplyUnseen(w, ring, kitTx, 30, undefined, { insOf, dropped })
+  assert.deepEqual(ring.map((e) => e.hex), ['other'])
+  assert.deepEqual(dropped.map((d) => d.why + (d.final ? '!' : '')), ['beaten!', 'parent!', 'parent!'])
 })
 
 test('an empty replay reads nothing of the wallet', () => {
@@ -207,13 +215,16 @@ test('no answer to a send posted again ends it: every answer a node of this fami
   assert.deepEqual(Object.keys(OWN).filter((x) => /refused|verdict/i.test(x)), [], 'no verdict is exported')
 })
 
-test('the explorer names another transaction spending a coin: being replaced until that one is in a block', async () => {
-  const answers = { '/tx/c/outspend/0': { spent: false }, '/tx/d/outspend/1': { spent: true, txid: 'me', status: { confirmed: false } },
-    '/tx/e/outspend/2': { spent: true, txid: 'other', status: { confirmed: false } }, '/tx/f/outspend/3': { spent: true, txid: 'other2', status: { confirmed: true, block_height: 9 } } }
+test('the explorer\'s spender counts only once the explorer shows it: being replaced until it is in a block; ids compared without case', async () => {
+  const answers = { '/tx/c/outspend/0': { spent: false }, '/tx/d/outspend/1': { spent: true, txid: 'ME', status: { confirmed: true } },
+    '/tx/e/outspend/2': { spent: true, txid: 'other', status: { confirmed: true } }, '/tx/other': { txid: 'other', status: { confirmed: false } },
+    '/tx/f/outspend/3': { spent: true, txid: 'other2', status: { confirmed: false } }, '/tx/other2': { txid: 'other2', status: { confirmed: true, block_height: 9 } },
+    '/tx/g/outspend/4': { spent: true, txid: 'ghost', status: { confirmed: true } } }
   const read = async (p) => answers[p] ?? null
-  assert.equal(await OWN.spentElsewhere(read, 'me', ['c:0', 'd:1']), null, 'unspent, or spent by this send itself: nothing')
-  assert.deepEqual(await OWN.spentElsewhere(read, 'me', ['c:0', 'e:2']), { by: 'other', final: false })
-  assert.deepEqual(await OWN.spentElsewhere(read, 'me', ['f:3']), { by: 'other2', final: true })
+  assert.equal(await OWN.spentElsewhere(read, 'me', ['c:0', 'd:1']), null, 'unspent, or spent by this send itself in another case: nothing')
+  assert.deepEqual(await OWN.spentElsewhere(read, 'me', ['e:2']), { by: 'other', final: false, height: null }, 'the outspend says confirmed, the spender itself is not: being replaced')
+  assert.deepEqual(await OWN.spentElsewhere(read, 'me', ['f:3']), { by: 'other2', final: true, height: 9 })
+  assert.equal(await OWN.spentElsewhere(read, 'me', ['g:4']), null, 'a spender the explorer cannot show is no fact at all')
   await assert.rejects(OWN.spentElsewhere(async () => { throw new Error('HTTP 502') }, 'me', ['c:0']), /502/, 'a failed read decides nothing: it throws')
 })
 

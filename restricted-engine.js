@@ -170,10 +170,11 @@ export async function restrictedConfirm (R, choice, rec, put) {
 // it, so the wallet holds no bytes to post again; absence at the explorer, a 5xx or no answer end
 // nothing, and the trade waits.
 export async function restrictedAdvance (R, rec, put, { now = Date.now } = {}) {
-  const st = rec.txid ? await Promise.resolve(R.status(rec.txid, rec.ins)).catch(() => 'unreadable') : 'unknown'
+  const by = {}
+  const st = rec.txid ? await Promise.resolve(R.status(rec.txid, rec.ins, by)).catch(() => 'unreadable') : 'unknown'
   rec.chainState = st
   delete rec.missingSince
   if (st === 'confirmed') { rec.state = 'settled'; rec.settledAt = now() }
-  else if (st === 'gone') { rec.state = 'returned'; rec.error = 'another transaction spent its coins' }
+  else if (st === 'gone') { rec.state = 'returned'; rec.error = 'another transaction spent its coins'; if (by.by) rec.endedBy = { by: by.by, height: by.height } }
   return put(rec)
 }

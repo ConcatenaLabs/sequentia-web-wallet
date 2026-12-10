@@ -57,7 +57,7 @@
 //   now()               optional clock
 
 import { explorerScriptHash } from './explorer-script-hash.js';
-import { txInputs, spentElsewhere } from './own-txs.js';
+import { txInputs, spentElsewhere, inBlockNow, ENDED_KEEP_BLOCKS } from './own-txs.js';
 
 export const PENDING_JOIN_KEY = 'swk.sequentia.pendingDelegation';
 
@@ -350,19 +350,38 @@ export async function prepareJoin(ctx, target){
 // that coin where nothing looks.
 export async function commitJoin(ctx, p){
   writeStore(ctx, PENDING_JOIN_KEY, { signer: p.signer, authHex: p.authHex, authTxid: p.authTxid,
-                                      createHex: p.createHex, createTxid: p.createTxid, time: now(ctx) });
+                                      createHex: p.createHex, createTxid: p.createTxid, time: now(ctx),
+                                      ...(p.recordAtoms != null && p.createFee != null ? { atoms: String(BigInt(p.recordAtoms) + BigInt(p.createFee)) } : {}) });
   const authTxid = await ctx.broadcast(p.authHex);
   const createTxid = await ctx.broadcast(p.createHex);
   return { authTxid, createTxid };
 }
 
-// Finish or retire the join this browser has in flight. Returns what it did.
+// Finish or retire the join this browser has in flight. Returns what it did. A join ends only on a
+// block: its record in one ('confirmed'), or another transaction in one spending a coin of its payment
+// ('abandoned'). Either ending keeps the stored record and bytes, with `endedBy`, and is read again at
+// each call: while ENDED_KEEP_BLOCKS have not passed over that block, a block a Bitcoin reorganisation
+// took back makes the join live again (posted again from its bytes); past them the record goes.
 export async function resumeJoin(ctx){
   const p = readStore(ctx, PENDING_JOIN_KEY, null);
   if (!p) return 'none';
+  const read = (path) => json(ctx, path);
+  if (p.endedBy){
+    const b = await inBlockNow(read, p.endedBy.by);
+    if (b.in){
+      const tip = ctx.tipHeight ? Number(await ctx.tipHeight()) : null;
+      if (tip != null && tip - (p.endedBy.height ?? b.height) > ENDED_KEEP_BLOCKS) writeStore(ctx, PENDING_JOIN_KEY, null);
+      return p.endedBy.why === 'confirmed' ? 'confirmed' : 'abandoned';
+    }
+    delete p.endedBy;
+    writeStore(ctx, PENDING_JOIN_KEY, p);   // that block left the chain: live again
+  }
   // Whether the network has each, from the transaction itself (its /status answers for any id).
   const created = await json(ctx, `/tx/${p.createTxid}`);
-  if (created && created.status && created.status.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
+  if (created && created.status && created.status.confirmed){
+    writeStore(ctx, PENDING_JOIN_KEY, { ...p, endedBy: { by: p.createTxid, height: Number(created.status.block_height), why: 'confirmed' } });
+    return 'confirmed';
+  }
   if (created) return 'waiting';                   // in the mempool
   const authed = await json(ctx, `/tx/${p.authTxid}`);
   try {
@@ -373,16 +392,23 @@ export async function resumeJoin(ctx){
     // "Already in the mempool" or "in the chain": it is there (the explorer has not shown it yet). No
     // other answer ends it, nor deletes its stored bytes: a node's refusal is no proof (a coin spent,
     // a parent that node lacks and a transaction already in a block read alike). Only a block that
-    // holds another transaction spending one of the payment's coins does: then neither can ever be
-    // mined, and nothing was lost. Otherwise it is tried again next time.
+    // holds another transaction spending one of the payment's coins does (read as such: the explorer
+    // shows that transaction in a block). Otherwise it is tried again next time.
     const m = String((e && e.message) || e);
     if (/already in (?:the )?(?:block ?chain|mempool|utxo set)|txn-already-(?:in-mempool|known)/i.test(m)) return 'waiting';
     if (!authed && p.authHex){
-      const sp = await spentElsewhere((path) => json(ctx, path), p.authTxid, txInputs(p.authHex));
-      if (sp && sp.final){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
+      const sp = await spentElsewhere(read, p.authTxid, txInputs(p.authHex));
+      if (sp && sp.final){ writeStore(ctx, PENDING_JOIN_KEY, { ...p, endedBy: { by: sp.by, height: sp.height, why: 'beaten' } }); return 'abandoned'; }
     }
     throw e;
   }
+}
+
+// The join this browser has in flight, while nothing has ended it: { atoms } (what its payment moves to
+// the staking address, outside the balance this wallet scans, until a block holds the join), or null.
+export function joinInFlight(ctx){
+  const p = readStore(ctx, PENDING_JOIN_KEY, null);
+  return p && !p.endedBy ? { atoms: p.atoms != null ? BigInt(p.atoms) : null, txid: p.createTxid } : null;
 }
 
 // ---------------------------------------------------------------- moving and leaving

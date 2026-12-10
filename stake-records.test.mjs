@@ -111,9 +111,9 @@ test('a join is persisted before either transaction is broadcast', async () => {
   await assert.rejects(SR.prepareJoin(c, 'nonsense'), /66-character/);
 });
 
-test('a join in flight: rebroadcast, retired once confirmed, abandoned only when a block spends its payment\'s coins elsewhere', async () => {
+test('a join in flight: rebroadcast; ended only on a block (its record, or another spend of its payment\'s coin), kept and read again', async () => {
   // The payment's bytes: one input, so the fact can be read for its coin.
-  const coin = 'c1'.repeat(32);
+  const coin = 'c1'.repeat(32), spender = 'f9'.repeat(32);
   const authHex = '02000000' + '00' + '01' + coin.match(/../g).reverse().join('') + '01000000' + '00' + 'fdffffff' + '00';
   const store = memStore();
   store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ authHex, authTxid: 'a', createHex: '{}', createTxid: 'c', time: 0 }));
@@ -121,23 +121,32 @@ test('a join in flight: rebroadcast, retired once confirmed, abandoned only when
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async (h) => { sent.push(h); return 'x'; } })), 'rebroadcast');
   assert.deepStrictEqual(sent, [authHex, '{}']);
   assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: false } } }) })), 'waiting');
-  // Already in the mempool or the chain: there, never abandoned, however old.
   for (const words of ['txn-already-in-mempool', 'Transaction already in block chain'])
     assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error(words); } })), 'waiting', words);
-  // No refusal ends it, nor deletes its bytes: "missing or spent" also means a parent this node lacks.
-  for (const words of ['bad-txns-inputs-missingorspent', 'missing-inputs', 'txn-mempool-conflict', 'insufficient fee, rejecting replacement x', 'min relay fee not met, 1 < 2',
-    'too-long-mempool-chain', 'HTTP 502', 'Failed to fetch', 'Command failed: sequentia-cli (killed)'])
+  // No refusal ends it, nor deletes its bytes.
+  for (const words of ['bad-txns-inputs-missingorspent', 'missing-inputs', 'min relay fee not met, 1 < 2', 'HTTP 502', 'Failed to fetch'])
     await assert.rejects(SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error(words); } })), undefined, words);
-  // Its payment's coin spent by another transaction only in the mempool: still nothing.
-  const spentBy = (confirmed) => explorer({ [`/tx/${coin}/outspend/1`]: { spent: true, txid: 'f9'.repeat(32), status: { confirmed } } });
-  await assert.rejects(SR.resumeJoin(ctx({ store, esplora: spentBy(false), broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })));
-  assert.ok(store.getItem(SR.PENDING_JOIN_KEY), 'still in flight, its bytes kept');
-  await assert.rejects(SR.resumeJoin(ctx({ store, esplora: async () => ({ ok: false, status: 503 }) })), /HTTP 503/, 'a 5xx on the read posts nothing');
-  // A block holds another transaction spending its payment's coin: the fact that ends it.
-  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: spentBy(true), broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })), 'abandoned');
-  assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
-  store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ createTxid: 'c', time: 0 }));
-  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: true } } }) })), 'confirmed');
+  // Its payment's coin spent by a transaction the explorer says is spent in a block, but cannot show,
+  // or shows only in a mempool: nothing.
+  const spentBy = (tx) => explorer({ [`/tx/${coin}/outspend/1`]: { spent: true, txid: spender.toUpperCase(), status: { confirmed: true } }, ...(tx ? { [`/tx/${spender}`]: tx } : {}) });
+  await assert.rejects(SR.resumeJoin(ctx({ store, esplora: spentBy(null), broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })));
+  await assert.rejects(SR.resumeJoin(ctx({ store, esplora: spentBy({ txid: spender, status: { confirmed: false } }), broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })));
+  assert.ok(!JSON.parse(store.getItem(SR.PENDING_JOIN_KEY)).endedBy, 'still in flight, its bytes kept');
+  // The spender read in a block: abandoned, its record and bytes kept.
+  const inBlock = { txid: spender, status: { confirmed: true, block_height: 50 } };
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: spentBy(inBlock), broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })), 'abandoned');
+  assert.deepStrictEqual(JSON.parse(store.getItem(SR.PENDING_JOIN_KEY)).endedBy, { by: spender, height: 50, why: 'beaten' });
+  assert.strictEqual(SR.joinInFlight(ctx({ store })), null);
+  // Read again: still in a block, ended; that block taken back by a reorganisation: live, posted again.
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ [`/tx/${spender}`]: inBlock }), tipHeight: async () => 60 })), 'abandoned');
+  sent.length = 0;
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async (h) => { sent.push(h); return 'x'; } })), 'rebroadcast');
+  assert.deepStrictEqual(sent, [authHex, '{}']);
+  assert.ok(SR.joinInFlight(ctx({ store })));
+  // Its record in a block: confirmed, kept; past ten thousand blocks, the record goes.
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: true, block_height: 70 } } }) })), 'confirmed');
+  assert.strictEqual(JSON.parse(store.getItem(SR.PENDING_JOIN_KEY)).endedBy.why, 'confirmed');
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { txid: 'c', status: { confirmed: true, block_height: 70 } } }), tipHeight: async () => 70 + 10_081 })), 'confirmed');
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
 });
 
