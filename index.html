@@ -1602,7 +1602,7 @@
           <p>Each one checks, just before you sign, that the stuck transaction has not confirmed in the meantime.</p>
         </details>
         <details id="faq-dropped"><summary>What do "Replaced" and "Being replaced" mean?</summary>
-          <p>A payment ends in one of two ways: a block holds it, or a block holds another transaction that spends the same coins. <b>Replaced by</b> names that other transaction: a payment from another device of this wallet, or a new version of the same payment. Until a block holds one of them, the row says <b>Being replaced</b>: the wallet keeps this one, does not count its coins twice, and a block decides which one counts. If a Bitcoin reorganisation takes that block back, the payment is live again.</p>
+          <p>A payment ends in one of two ways: a block holds it, or a block holds another transaction that spends the same coins. <b>Replaced by</b> names that other transaction: a payment from another device of this wallet, or a new version of the same payment. Until a block holds one of them, the row says <b>Being replaced</b>: the wallet keeps this one and keeps sending it, does not count its coins twice, and a block decides which one counts. If a Bitcoin reorganisation takes that block back, the payment is live again.</p>
           <p>When the explorer does not show a payment (its server restarted, or the payment fell out of one mempool), this page sends it again by itself for an hour after you made it, and shows what the explorer answered; whatever that answer, the payment is still on its way. After that hour, or once the page has been reloaded, the wallet no longer has a copy to send: a block can still take the payment in, and its coins count as yours again once the explorer has shown for a while that it is not there. Do not send it again by another way while it may still confirm: both could.</p>
         </details>
         <details id="faq-blinded"><summary>What is a blinded address, and can I bring those coins back to my usual address?</summary>
@@ -6526,9 +6526,9 @@ async function lnFundDirectSeq({ address, script, amount, asset, complete, onBro
 }
 // A funding transaction stored but maybe never broadcast (the tab closed in between): posted again
 // when the explorer does not know it (404 on /tx/<id>; its /status answers for any id), and cleared
-// once the explorer shows it. Its stored bytes are given up only when a block holds another
-// transaction spending one of its coins: then it can never be mined. No answer to the post, and no
-// 5xx, ends it; the next open tries again.
+// once the explorer shows it. Its stored bytes are set apart (lnRederiveFunding) only when a block holds
+// another transaction spending one of its coins. No answer to the post, and no 5xx, ends it; the next
+// check tries again (lnFundingCheck).
 async function lnRebroadcastFunding(){
   const f = lnPendingFunding();
   // A funding that waits says so, once, under the Lightning card: what it waits for.
@@ -6539,7 +6539,7 @@ async function lnRebroadcastFunding(){
     const r = await fetch(api+'/tx/'+f.txid);
     if(r.ok){ lnClearFunding(f.txid); note(''); return; }
     if(r.status!==404) return;
-    note('A channel funding is waiting: the explorer does not show it yet. The wallet sends it again each time it opens, until a block holds it or another transaction spends its coins.');
+    note('A channel funding is waiting: the explorer does not show it yet. The wallet sends it again, less often as time passes, until a block holds it or a block holds another transaction spending its coins.');
     const b = await fetch(api+'/tx', { method:'POST', body: f.hex });
     if(repostAnswer(b.status, await b.text().catch(()=>'')).kind==='live'){ console.info('[ln] channel funding '+f.txid+' broadcast again'); return; }
     const ins = f.chain==='btc' ? btcTxInputs(f.hex) : txInputs(f.hex);
@@ -6552,7 +6552,19 @@ async function lnRebroadcastFunding(){
     }
   }catch(e){ console.warn('[ln] channel funding rebroadcast (retried on the next open):', e?.message??e); }
 }
-// A funding ended by a block is read again at each open and on the reorganisation path: while that
+// The balance screen's funding note, read again after each sync: an ended funding re-derived, a waiting
+// one posted again, on the sends' back-off (1, 2, 4, 8, then every 10 minutes); the explorer showing
+// it ends the wait. That back-off alone posts at most nine times in an hour, under POST_CAP_PER_HOUR.
+const _lnFundCheck = { next: 0, n: 0, txid: null };
+function lnFundingCheck(){
+  const f = lnPendingFunding(), id = f ? f.txid : null;
+  if(id !== _lnFundCheck.txid){ _lnFundCheck.txid = id; _lnFundCheck.next = 0; _lnFundCheck.n = 0; }
+  if(Date.now() < _lnFundCheck.next) return;
+  _lnFundCheck.next = Date.now() + POST_BACKOFF_MIN[Math.min(_lnFundCheck.n, POST_BACKOFF_MIN.length-1)] * 60_000;
+  _lnFundCheck.n++;
+  lnRederiveFunding().then(() => lnRebroadcastFunding()).catch(() => {});
+}
+// A funding ended by a block is read again at each open, after each sync (lnFundingCheck) and on the reorganisation path: while that
 // block is in the chain it stays ended, and once ENDED_KEEP_BLOCKS have passed over it the record goes;
 // a block a Bitcoin reorganisation took back makes it pending again (posted again from its bytes),
 // unless another funding is pending by then. A failed read changes nothing.
@@ -8320,6 +8332,7 @@ async function _syncImpl(){
     addrIndex = shownReceiveIndex(addrIndex, unifiedNextUnused()); keepRecvIndex(addrIndex);
     renderBalance(); renderHistory(); renderReceive(); refreshStakes(); refreshDelegationHeld(); populateFeeAssets(); refreshRecipientAssets();
     checkReplay();   // the replay's sends the wallet does not hold: posted again, or read as ended, like a History row
+    lnFundingCheck();   // a channel funding that waits, or one a block ended: read again, on the same back-off
     // Default mode: coins new on the chain go into the tree by themselves (leaves.js boardArrivals).
     try{ const k=JSON.stringify(balObj(), (_, v)=> typeof v==='bigint' ? String(v) : v); if(k!==_onchainSeen){ _onchainSeen=k; if(leavesApi) leavesApi.boardSoon(); } }catch{}
     // Default mode: BTC confirmed at the wallet's address goes into the Bitcoin ark by itself.
@@ -11882,7 +11895,8 @@ async function checkInMempool(txid){
   m.posts++;
   _postRound = (async () => {
     // Fact (2) at the explorer first, on the same back-off: a spender in a block ends it; one that is
-    // not parks it (not applied, not posted) until a block holds one of them, or the spender is gone.
+    // not parks it (not applied) until a block holds one of them. A parked send is still posted below:
+    // a post that is taken means the spender has gone, and revives it.
     try{
       const sp = await explorerSpender(txid, chain[chain.length-1].ins);
       if(sp && sp.final){ endByFact(txid, sp.by); return; }
@@ -11890,7 +11904,6 @@ async function checkInMempool(txid){
       const e = ringEntry(txid);
       if(e && sp) e.parked = { why:'beaten', by:sp.by };
     }catch{}
-    if(m.replacing) return;
     // Every transaction of its chain the wallet does not know in a block, parents first, once a round,
     // whatever a parent answers. What it answered is the send's OWN answer.
     let own = null;
@@ -12465,6 +12478,8 @@ async function rederiveEndedStakes(){
     localStorage.setItem(STAKES, JSON.stringify([...cur.filter(c=>!back.some(b=>b.txid===c.txid)), ...back]));
   }
 }
+// Each bond the explorer does not show: when it may be posted again ({ next, n }).
+const _stakePost = new Map();
 async function refreshStakes(){
   try{ await rederiveEndedStakes(); }catch{}
   // Stakes this browser does not remember (a restore, another browser) are read from the chain.
@@ -12489,10 +12504,14 @@ async function refreshStakes(){
       const due = existsDue(s.txid);
       const r=await fetch(due ? `/api/tx/${s.txid}` : `/api/tx/${s.txid}/status`);
       if(due && r.status===404){
-        // Not shown: posted again from its bytes, which only revives it. It leaves the list only once a
-        // block holds another transaction spending one of its coins.
+        // Not shown: posted again from its bytes, which only revives it, on the sends' back-off (1, 2, 4,
+        // 8, then every 10 minutes; the explorer showing it starts that over). It leaves the list only
+        // once a block holds another transaction spending one of its coins.
         const hex = s.hex || (ownTxChain(s.txid).pop() || {}).hex;
-        if(hex){ try{
+        const b = _stakePost.get(s.txid) || { next: 0, n: 0 };
+        const postNow = Date.now() >= b.next;
+        if(postNow){ b.next = Date.now() + POST_BACKOFF_MIN[Math.min(b.n, POST_BACKOFF_MIN.length-1)] * 60_000; b.n++; _stakePost.set(s.txid, b); }
+        if(hex && postNow){ try{
           const p=await fetch(ESPLORA+'/tx', { method:'POST', body:hex });
           if(repostAnswer(p.status, await p.text().catch(()=>'')).kind!=='live'){
             const sp = await spentElsewhere(async (path) => { const q = await fetch(ESPLORA+path); if(q.status===404) return null; if(!q.ok) throw new Error('HTTP '+q.status); return q.json(); }, s.txid, txInputs(hex));
@@ -12501,7 +12520,7 @@ async function refreshStakes(){
         }catch{} }
         s.confirmed=false; s.unseen=true; keep.push(s); continue;
       }
-      if(r.ok){ const j=await r.json(); const st = due ? (j && j.status) : j; s.confirmed=!!(st && st.confirmed); if(due) delete s.unseen; }
+      if(r.ok){ const j=await r.json(); const st = due ? (j && j.status) : j; s.confirmed=!!(st && st.confirmed); if(due){ delete s.unseen; _stakePost.delete(s.txid); } }
       if(s.confirmed && tip>0 && stakeRecords.unbondingSupported(lwk)){
         try{
           const state = await stakeRecords.stakeState(ctx, s, tip);

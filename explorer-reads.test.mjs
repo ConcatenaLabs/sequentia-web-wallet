@@ -87,7 +87,7 @@ test('no answer to the post ends a send: whatever the node says, it stays in the
   assert.deepEqual(at, [1, 2, 4, 8, 16, 26, 36, 46, 56], 'posted at minutes 1, then 1, 2, 4, 8, and every 10 later: under the cap of 10 an hour')
 })
 
-test('another device\'s spend, named by the explorer: being replaced (parked, not posted) until the explorer SHOWS it in a block; a spender it cannot show, or this send itself in another case, is nothing', async () => {
+test('another device\'s spend, named by the explorer: being replaced (parked, posted on the back-off, revived when a post is taken) until the explorer SHOWS it in a block; a spender it cannot show, or this send itself in another case, is nothing', async () => {
   const ring = () => [{ hex: 'tx:' + A, at: 1, ins: [F + ':0'] }, { hex: 'tx:' + B, at: 2, ins: [A + ':1'] }]
   const spends = { [F + ':0']: { spent: true, txid: X, status: { confirmed: true } } }
   // The explorer cannot show X: no fact; the send is posted as any.
@@ -98,14 +98,19 @@ test('another device\'s spend, named by the explorer: being replaced (parked, no
   t = await sendChecks({ ring: ring(), spends: { [F + ':0']: { spent: true, txid: A.toUpperCase(), status: { confirmed: true } } }, known: { [A.toUpperCase()]: { status: { confirmed: true } } } })
   await t.twice(A)
   assert.equal(t.sb.verdict(A), null)
-  // X shown, in no block (whatever the outspend said): being replaced, parked, not posted.
+  // X shown, in no block (whatever the outspend said): being replaced, parked, and posted like any
+  // waiting send; a refusal leaves it parked.
   const known = { [X]: { status: { confirmed: false } } }
-  t = await sendChecks({ ring: ring(), spends, known, post: () => [400, 'bad-txns-inputs-missingorspent'] })
+  t = await sendChecks({ ring: ring(), spends, known, post: () => [400, 'txn-mempool-conflict'] })
   await t.twice(A)
-  assert.equal(t.posted.length, 0, 'being replaced: not posted again')
+  assert.deepEqual(plain(t.posted), ['tx:' + A], 'being replaced: still posted, on the back-off')
   assert.equal(t.sb.verdict(A), null); assert.equal(t.sb.miss(A).replacing, X)
   assert.deepEqual(plain(t.sb.ring[0].parked), { why: 'beaten', by: X })
   assert.equal(t.sb.ring.length, 2, 'nothing forgotten before a block')
+  // A post that is taken (the spender has gone from that node): revived, applied again.
+  { const t2 = await sendChecks({ ring: ring(), spends, known: { [X]: { status: { confirmed: false } } }, post: () => [200, A] })
+    await t2.twice(A)
+    assert.equal(t2.sb.ring[0].parked, undefined, 'taken: no longer parked'); assert.equal(t2.sb.verdict(A), null) }
   // The outspend is read again on the same back-off, not every minute.
   const reads = t.asked().filter((p) => /outspend/.test(p)).length
   t.tick(61_000); await t.sb.check(A)
@@ -223,8 +228,9 @@ test('the stake list keeps a bond the explorer does not show, whatever the node 
   const { repostAnswer, spentElsewhere, inBlockNow, ENDED_KEEP_BLOCKS } = await import('./own-txs.js')
   const one = (sig) => { const i = html.indexOf(sig); return html.slice(i, html.indexOf('\n', i) + 1) }
   const src = 'const _existsAt = new Map(); const MISS_GAP_MS = 60000;\n' + one('function existsDue(') + one('const STAKES_ENDED =') + fn('function endStake(') +
-    fn('async function rederiveEndedStakes(') + fn('async function refreshStakes(') + '\nthis.refresh = refreshStakes;'
+    one('const POST_BACKOFF_MIN =') + one('const _stakePost =') + fn('async function rederiveEndedStakes(') + fn('async function refreshStakes(') + '\nthis.refresh = refreshStakes;'
   const store = {}
+  let now = 1_000_000
   const B1 = '1'.repeat(64), B2 = '2'.repeat(64), B3 = '3'.repeat(64), B4 = '4'.repeat(64), S2 = '8'.repeat(64), S4 = '9'.repeat(64)
   const answers = { [B2]: [400, 'bad-txns-inputs-missingorspent'], [B3]: [502, ''], [B4]: [400, 'min relay fee not met, 1 < 2'] }
   const spender = { [S2]: { confirmed: false }, [S4]: { confirmed: true, block_height: 9 } }
@@ -234,7 +240,7 @@ test('the stake list keeps a bond the explorer does not show, whatever the node 
     localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v } }, STAKES: 'stakes', STAKE_CSV: 1, STAKE_PERIOD_LABEL: 'x',
     stakeRecords: { STAKE_CSVS: [], findStakes: async () => [], unbondingSupported: () => false }, stakeCtx: () => ({}), tipHeight: async () => 10,
     STAKE_STATES: new Map(), renderStake () {}, renderBalance () {}, ESPLORA: '/api', repostAnswer, spentElsewhere, inBlockNow, ENDED_KEEP_BLOCKS, ownTxChain: () => [], lwk: {},
-    txInputs: (hex) => [hex.slice(3) + ':0'], Date, console: { warn () {}, log () {} },
+    txInputs: (hex) => [hex.slice(3) + ':0'], Date: class extends Date { static now () { return now } }, console: { warn () {}, log () {} },
     fetch: async (url, o) => {
       if (o && o.method === 'POST') { posted.push(o.body); const [status, text] = answers[o.body.slice(3)] || [200, 'ok']; return { ok: status < 300, status, text: async () => text } }
       if (url === '/api/blocks/tip/height') return { ok: true, status: 200, text: async () => '20' }
@@ -261,6 +267,13 @@ test('the stake list keeps a bond the explorer does not show, whatever the node 
   left = JSON.parse(store.stakes)
   assert.ok(left.some((s) => s.txid === B4 && !s.endedBy), 'back on the list')
   assert.deepEqual(JSON.parse(store['stakes.ended']), [])
+  // The re-post goes on the sends' back-off: B1 was posted once above, so a refresh every minute for an
+  // hour posts it at minutes 0, 2, 6, 14, 24, 34, 44, 54 of it, never more than ten times.
+  posted.length = 0
+  const atB1 = []
+  for (let m = 0; m < 60; m++) { now = 10_000_000 + m * 60_000 + 1; const c = posted.filter((h) => h === 'hx:' + B1).length; await sb.refresh(); if (posted.filter((h) => h === 'hx:' + B1).length > c) atB1.push(m) }
+  assert.ok(atB1.length <= 10 && atB1.length >= 8, 'B1 posted ' + atB1.length + ' times in an hour: ' + atB1.join(','))
+  assert.deepEqual(atB1.map((m, i) => i ? m - atB1[i - 1] : m), [0, 2, 4, 8, 10, 10, 10, 10], 'waiting 2, 4, 8 minutes (1 was used above), then 10')
   void existsReset
 })
 
@@ -350,4 +363,16 @@ test('a channel funding a block ended is kept with its bytes; read again, it is 
   status = { confirmed: true, block_height: 9 }; tip = String(9 + 10_081)
   await sb.go()
   assert.equal(store['ln.ended'], undefined); assert.equal(store.ln, undefined)
+})
+
+test('the funding is read again after each sync on the sends\' back-off: 1, 2, 4, 8, then every 10 minutes; a new funding starts over', async () => {
+  const one = (sig) => { const i = html.indexOf(sig); return html.slice(i, html.indexOf('\n', i) + 1) }
+  let now = 0, calls = 0, pending = { txid: 'a' }
+  const sb = run(one('const POST_BACKOFF_MIN =') + one('const _lnFundCheck =') + fn('function lnFundingCheck(') + '\nthis.go = lnFundingCheck;', {
+    Date: { now: () => now }, lnPendingFunding: () => pending, lnRederiveFunding: async () => { calls++ }, lnRebroadcastFunding: async () => {} })
+  const at = []
+  for (let m = 0; m < 60; m++) { now = m * 60_000 + 1; const c = calls; sb.go(); if (calls > c) at.push(m) }
+  assert.deepEqual(at, [0, 1, 3, 7, 15, 25, 35, 45, 55], 'never more than ten an hour')
+  pending = { txid: 'b' }; const c = calls; sb.go()
+  assert.equal(calls, c + 1, 'another funding: read at once')
 })

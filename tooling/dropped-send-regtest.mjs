@@ -280,7 +280,9 @@ try {
   const fund = (phrase, amounts) => { const w = wallet(phrase); amounts.forEach((a, i) => ecli('-named', 'sendtoaddress', `address=${w.wollet.address(i % 5).address().toUnconfidential().toString()}`, `amount=${a}`, 'fee_asset_label=bitcoin')) }
   const FUNDS = { x: [5, 5], z: [5, 5], y: [5], r: [5], Q: [5], M: [20], S: Array(12).fill(2), F: [5, 5, 5, 30], P: [5, 5],
     V: [20], D: [20], L: [5, 5, 5], G: [5], E: [5], K: [5], Rf: [5], Rs: [5], Rl: [5], Rj: [5] }
-  for (const c of Object.keys(FUNDS)) if (CASES.includes(c)) fund(PH[c], FUNDS[c])
+  // (A block every few cases: the node's wallet chains at most 25 sends on unconfirmed change.)
+  let funded = 0
+  for (const c of Object.keys(FUNDS)) if (CASES.includes(c)) { fund(PH[c], FUNDS[c]); funded += FUNDS[c].length; if (funded >= 10) { await mine(1); funded = 0 } }
   await mine(1)
 
   // ---------------------------------------------------------------------------------------------
@@ -361,7 +363,8 @@ try {
     const posts0 = P.posts.length
     await pg.twoMisses(id)
     const q1 = await pg.state('after two misses a minute apart', id)
-    ok(P.posts.length === posts0, '  not posted again: the explorer names another transaction spending its coin')
+    if (inBlock) ok(P.posts.length === posts0, '  not posted again: a block holds another transaction spending its coin')
+    else ok(P.posts.slice(posts0).every((q) => q.id === id) && P.posts.length > posts0 && !ej('getrawmempool').includes(id), `  posted again on the back-off (${P.posts.length - posts0}), refused by E, which holds the spender: parked`)
     if (inBlock) {
       ok(!q1.inRing && q1.v && q1.v.kind === 'beaten' && q1.v.by === bid, '  a block holds the spender: out of the replay, the spender named')
       ok(q1.line.startsWith('Replaced by ' + bid.slice(0, 8)), '  History: "Replaced by <the spender>"')
@@ -465,7 +468,8 @@ try {
     ocli('generatetoaddress', '1', SINK); await synced()
     ecli('generatetoaddress', '1', SINK); await synced()
     const paid = (await received()) - paid0
-    ok(ej('getrawtransaction', id, 'true').confirmations >= 1 && paid === 150_000_000n, '  O mined it; the payee paid once')
+    const conf = ej('getrawtransaction', id, 'true').confirmations || 0
+    ok(conf >= 1 && paid === 150_000_000n, `  O mined it; the payee paid once (${conf} confirmations; the payee received ${paid})`)
     ok(![f0, f1, f2].some((x) => x.v || over.test(x.line)), '  History never says it is over')
     await pg.scan(); const f3 = await pg.state('after the blocks', id)
     ok(f3.tseq === f3.fresh, '  the wallet counts what a fresh scan does')
