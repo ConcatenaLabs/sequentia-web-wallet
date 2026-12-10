@@ -226,7 +226,9 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   stuck transaction pays, as a multiple of the network's minimum rate, suggests a rate in the
   chosen asset's own units, and says what the rescue comes to; it checks again before signing
   that the transaction is still unconfirmed. Each row's details say why an unconfirmed
-  transaction is waiting, and a transaction the network dropped is marked so.
+  transaction is waiting. A payment whose coins another transaction is spending says so and
+  names it ("Replaced by" it once that one is in a block), and the balance counts only one of the
+  two.
 - **Report a problem**, at the top of Help: what happened, an optional Emissio account code to be
   credited, and the address only when ticked. The report carries the page's version (when this
   copy was published, from its Last-Modified header, also shown in the footer), the mode and
@@ -856,7 +858,7 @@ server does not answer eligibility, the Trade tab trades as it does without rest
 | `wait-reason.js` | Why an unconfirmed transaction is still waiting, from the explorer's `/feeinfo` and `/congestion`: a fee asset some nodes refuse, a rate under the mempool floor or under what a full next block takes, or nothing holding it back. Shown in a History row's details. |
 | `node-reject.js` | What a node's refusal of a transaction means, and a shortfall the wallet kit reports in atoms and ids (`shortfallText`) said in the asset's units: its reject code (`bad-txns-inputs-missingorspent`, `dust`, `min relay fee not met`…) as a sentence that says nothing was sent and what to do. `prettyErr` in `index.html` asks it first. |
 | `tip-watch.js` | Keeps the open wallet up to date: it reads both chains' tips every 30 s while the page is visible, and on becoming visible, and syncs when either has a new block, so a payment received shows without Refresh. |
-| `own-txs.js` | The page's own broadcasts of the last hour, put back into the wallet after a scan that has not returned them yet, and only then: the kit's `applyTransaction`, given a transaction the wallet already holds, would make spendable again a change output that the leaf wallet, another device or a covenant has spent since. |
+| `own-txs.js` | The page's own broadcasts of the last hour, put back into the wallet after a scan that has not returned them yet. `replayPlan` decides which, from what the wallet holds now and the broadcasts' own bytes only: never one the wallet holds (the kit's `applyTransaction` would make spendable again a change output spent since), never one whose coin another transaction the wallet holds spends, in a block or not, nor one built on such a broadcast; of two that spend a coin in common, the later. `doubleCounted` finds a coin the kit counts as unspent although a transaction the wallet holds spends it, and the page then reads the wallet again from empty. |
 | `ln-invoice-watch.js` | Watches an invoice the Receive card made until the hosted node lists it as paid (`/node/history`), so the card can say "Received". |
 | `ln-history.js` | The History's Lightning payments as rows: every payment the wallet's hosted nodes settled (`/node/history`), one row per payment hash, so a swap's two legs are one row with both amounts, the leg that settled on-chain named by the swap note the wallet keeps on its node. |
 | `bolt11.js` | What the wallet reads from a Lightning invoice: its network, amount, payment hash, final CLTV and, on Sequentia, the asset it is paid in (field `a`, which a Sequentia invoice must carry). Copied into the browser extension's `vendor/`. |
