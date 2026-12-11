@@ -115,3 +115,59 @@ test('a send whose coins cannot be read from its bytes is applied, as before; id
   assert.deepEqual(why(replayPlan([H('x', ['c0:0'])], [E('a', null)])), [['a', 'apply', null, null]])
   assert.deepEqual(why(replayPlan([H('x', ['C0:0'])], [E('a', ['c0:0'])])), [['a', 'spent', 'x', null]])
 })
+
+test('a later send left out only because its parent is not applied does not leave out the earlier send it shares a coin with', () => {
+  // x (held) spends p's coin p0; l spends c0 and p's output; a spends c0. l is out (its parent p is),
+  // so a is the one applied.
+  const entries = [E('a', ['c0:0']), E('p', ['p0:0']), E('l', ['c0:0', 'p:1'])]
+  assert.deepEqual(why(replayPlan([H('x', ['p0:0'])], entries)), [['a', 'apply', null, null], ['p', 'spent', 'x', null], ['l', 'parent', 'p', null]])
+  // The mirror: p applied, so l is applied and a, the earlier one sharing c0, is left out.
+  assert.deepEqual(why(replayPlan([], entries)), [['a', 'replay', 'l', null], ['p', 'apply', null, null], ['l', 'apply', null, null]])
+})
+
+test('a child of a send left out by a later own send is left out with it, to the end of the chain', () => {
+  const entries = [E('a', ['c0:0']), E('b', ['a:1']), E('c', ['b:0']), E('fast', ['c0:0'])]
+  assert.deepEqual(why(replayPlan([], entries)), [['a', 'replay', 'fast', null], ['b', 'parent', 'a', null], ['c', 'parent', 'b', null], ['fast', 'apply', null, null]])
+})
+
+// doubleCounted and doubleCountCauses, on a wallet shaped as the kit's: transactions with the wallet's
+// coins they spend (inputs()), and the unspent coins (utxos()).
+import { doubleCounted, doubleCountCauses } from './own-txs.js'
+const kitWallet = (txs, unspent) => ({
+  transactions: () => txs.map(([id, ins]) => ({ txid: () => ({ toString: () => id }), height: () => null,
+    inputs: () => ins.map((k) => ({ get: () => ({ outpoint: () => ({ txid: () => ({ toString: () => k.split(':')[0] }), vout: () => Number(k.split(':')[1]) }) }) })) })),
+  utxos: () => unspent.map((k) => ({ outpoint: () => ({ txid: () => ({ toString: () => k.split(':')[0] }), vout: () => Number(k.split(':')[1]) }) })),
+})
+test('doubleCounted: a coin counted unspent that a held transaction spends; nothing else', () => {
+  assert.deepEqual(doubleCounted(kitWallet([['x', ['c0:0']]], ['c0:0', 'x:0'])), ['c0:0'])
+  assert.deepEqual(doubleCounted(kitWallet([['x', ['c0:0']]], ['x:0'])), [])
+  assert.deepEqual(doubleCounted(kitWallet([], ['c0:0'])), [])
+  assert.deepEqual(doubleCounted({ transactions () { throw new Error('kit') } }), [], 'a wallet that cannot be read: nothing said')
+})
+test('doubleCountCauses: the coin with every held transaction and every replay send that spends it; a new spender is a new cause', () => {
+  const w = kitWallet([['x', ['c0:0']]], ['c0:0'])
+  const ring = [{ hex: 'a' }], toTx = (h) => ({ txid: () => ({ toString: () => h }) })
+  assert.deepEqual(doubleCountCauses(w, [], toTx), ['c0:0|x'])
+  // The replay's send `a` (its bytes cannot be read here: no coins) adds nothing; a send that spends c0 does.
+  assert.deepEqual(doubleCountCauses(w, ring, toTx), ['c0:0|x'])
+  assert.deepEqual(doubleCountCauses(kitWallet([['x', ['c0:0']], ['y', ['c0:0']]], ['c0:0']), [], toTx), ['c0:0|x,y'])
+  assert.deepEqual(doubleCountCauses(kitWallet([['x', ['c0:0']]], ['x:0']), ring, toTx), [])
+})
+
+// The reader against the node: real transactions from a regtest chain (tooling/replay-regtest.mjs,
+// case FX), each with the node's own decoderawtransaction beside it as the expected value.
+import { readFileSync } from 'node:fs'
+import { txInputs, readTxBytes } from './own-txs.js'
+const realTxs = JSON.parse(readFileSync(new URL('./test-fixtures/replay-txs.json', import.meta.url), 'utf8'))
+test('txInputs and readTxBytes read real transactions as the node decodes them: an ordinary send, an issuance, a reissuance, a confidential send, a multi-asset send, a fee in another asset', () => {
+  assert.deepEqual(realTxs.map((t) => t.name), ['an ordinary send', 'an issuance', 'a reissuance', 'a confidential send', 'a multi-asset send', 'a fee in another asset'])
+  for (const t of realTxs) {
+    assert.deepEqual(txInputs(t.hex), t.vin, t.name + ': the coins it spends')
+    const outs = readTxBytes(t.hex).outs.map((o) => ({ asset: o.asset, value: o.value == null ? null : String(o.value), script: o.script }))
+    assert.deepEqual(outs, t.vout, t.name + ': its outputs')
+  }
+  // The issuance and the reissuance carry Sequentia's denomination byte after their amounts: read
+  // without it, what follows the input is read wrong.
+  assert.ok(realTxs.filter((t) => /issuance/.test(t.name)).every((t) => txInputs(t.hex).length === t.vin.length))
+  assert.equal(txInputs('00'), null, 'bytes that cannot be read: null')
+})

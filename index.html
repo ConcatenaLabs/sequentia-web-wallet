@@ -1945,7 +1945,7 @@ import { composerState, setComposerRail, canonicalPair } from './swap.js';
 import { mountPageApi } from './wallet-api.js';
 import { mountContracts } from './contracts.js';
 import { watchTips } from './tip-watch.js';
-import { reapplyUnseen, replayNow, doubleCounted } from './own-txs.js';
+import { reapplyUnseen, replayNow, doubleCountCauses, readTxBytes } from './own-txs.js';
 import { watchInvoicePaid } from './ln-invoice-watch.js';
 
 const ESPLORA = location.origin + '/api';
@@ -8178,9 +8178,13 @@ async function rebuildFromEmpty(){
   _cacheRestored = false; _cachePersisted = false;
   wollet = w;
 }
-// The coins a read from empty was made for. A coin still counted twice right after a read from empty
-// is not read for again until a scan finds no coin counted twice: at most one read from empty for a
-// coin, never one at every sync.
+// The one value this page keeps from one sync to the next about what the wallet counts: the causes a
+// COMPLETE read from empty did not cure (own-txs.js doubleCountCauses: a coin counted twice, with
+// what spends it now). Nothing enters it before a read from empty has finished and the new wallet
+// has been checked; a read that throws enters nothing. A cause in it is not read for again (the read
+// would give the same wallet); any other cause is: a new spender of the same coin, the wallet's own
+// or another's, is another cause. Emptied by a sync that finds no coin counted twice. It decides only
+// whether a read from empty runs, never what the wallet counts.
 const _rebuiltFor = new Set();
 function sync(){
   if (_syncInFlight) return _syncInFlight;
@@ -8209,14 +8213,20 @@ async function _syncImpl(){
         if(update && update.refused) throw update.refused;
         if(update){ wollet.applyUpdate(update); try { reapplyOwnTxs(); } catch {} }   // re-apply own broadcasts the scan may predate
         // SWK #118: when a scan takes away a transaction (a send another one replaced), the kit counts
-        // its coins as unspent again even when a transaction the wallet holds spends them. Such a coin
-        // makes the wallet be read again from empty, once for that coin.
-        const twice = update ? doubleCounted(wollet) : [];
-        if(twice.some((k) => !_rebuiltFor.has(k))){
-          console.warn('[sync] coins counted unspent that the wallet spends, reading the wallet again from empty:', twice);
-          for(const k of twice) _rebuiltFor.add(k);
-          await rebuildFromEmpty();
-        } else if(update && !twice.length) _rebuiltFor.clear();
+        // its coins as unspent again even when a transaction the wallet holds spends them. Checked at
+        // every sync, an update or not (a wallet the page cached with such a coin is read again at its
+        // first sync); a cause no complete read from empty has left behind makes the wallet be read again.
+        const causes = doubleCountCauses(wollet, _ownTxRing, (hex) => new Transaction(hex));
+        if(causes.some((c) => !_rebuiltFor.has(c))){
+          console.warn('[sync] coins counted unspent that the wallet spends, reading the wallet again from empty:', causes);
+          try{
+            await rebuildFromEmpty();
+            for(const c of doubleCountCauses(wollet, _ownTxRing, (hex) => new Transaction(hex))) _rebuiltFor.add(c);
+          }catch(e){
+            if(isStaleTipError(e)) throw e;
+            console.warn('[sync] the read from empty did not finish; the next sync tries again:', e?.message??e);
+          }
+        } else if(!causes.length) _rebuiltFor.clear();
       }catch(e){
         // The chain went back below what the wallet saw (reorg.js): rebuilt from empty, never stuck.
         if(!isStaleTipError(e)) throw e;
@@ -10279,7 +10289,7 @@ async function reviewBroadcast(pset, title, onDone, feeAssetHex, review, beforeS
           fee: fee ? { hex:fee.hex, atoms:String(fee.atoms) } : null }); }
       _spendsPending++;
       _spendsRecorded = Promise.all([_spendsRecorded,
-        queued('send › record the spend', () => { try { wollet.applyTransaction(ownTx(finalized)); } catch {} })
+        queued('send › record the spend', () => { try { reapplyOwnTxs(); } catch {} })   // through replayPlan, as after any scan
           .finally(() => { _spendsPending--; try{ renderBalance(); renderHistory(); }catch{} })]).catch(()=>{});   // spend-tracking: see seqLeg.fund
       endConfirm();
       if(plain){
@@ -11530,8 +11540,8 @@ function renderHistory(){
     list.appendChild(item);
   }
   for(const q of unapplied.slice().reverse()){
-    const p = _pendingSends.find(x => x.txid===q.id) || null;
-    const self = p && !p.out.length;
+    const p = replayRowAmounts((rv.entries.find(e => e.id===q.id) || {}).hex);
+    const self = !!p && p.self;
     const item=el('div','item');
     item.appendChild(el('span','badge dir '+(self?'b-iss':'b-out'), self?'SELF':'OUT'));
     const mid=el('div','grow');
@@ -11542,7 +11552,7 @@ function renderHistory(){
       ? (parentOf && parentOf.by ? 'Another transaction is spending the coins of '+String(q.by).slice(0,8)+'…, which this payment spends: '+String(parentOf.by).slice(0,8)+'…' : 'Another transaction is spending the coins of '+String(q.by).slice(0,8)+'…, which this payment spends')
       : spendingWords(q.by, q.why==='spent' ? q.byHeight : null, ownKind(q))));
     item.appendChild(mid);
-    if(p) item.appendChild(histAmounts(p.out.map(o=>({ hex:o.hex, atoms:o.atoms, out:true })), p.fee ? [p.fee] : [], { out:true }));
+    if(p) item.appendChild(histAmounts(p.out.filter(o=>o.atoms!=null).map(o=>({ hex:o.hex, atoms:o.atoms, out:true })), p.fee ? [p.fee] : [], { out:true }));
     tagRow(item, 0, p ? [...p.out.map(o=>o.hex), p.fee && p.fee.hex] : []);
     list.appendChild(item);
   }
@@ -11693,6 +11703,22 @@ function instantItem(r){
   else item.appendChild(histAmounts(legs, fees, { out: r.kind!=='in' }));
   tagRow(item, r.at || 0, [...legs.map(l=>l.hex), ...fees.map(f=>f.hex)]);
   return item;
+}
+// What a send of the replay moves, read from its own bytes, for its row in History when it is not
+// applied: the wallet's own outputs are those a wallet with the same keys recognises when given this
+// transaction alone, or whose script the wallet already holds; every other output with a script is
+// paid out (its asset and value when they are in the clear); the output without one is the fee.
+// -> { self, out: [{ hex, atoms }], fee } or null when the bytes cannot be read.
+function replayRowAmounts(hex){
+  const t = readTxBytes(hex); if(!t) return null;
+  const mine = new Set();
+  try{ const w = new Wollet(network, wollet.descriptor()); w.applyTransaction(new Transaction(hex)); for(const u of w.utxos()) mine.add(u.outpoint().vout()); }catch{}
+  const known = new Set(); try{ for(const u of wollet.txos()) known.add(String(u.scriptPubkey().toString()).toLowerCase()); }catch{}
+  const out = t.outs.filter((o, i) => o.script && !mine.has(i) && !known.has(o.script.toLowerCase()));
+  const sum = new Map(); for(const o of out) if(o.asset && o.value != null) sum.set(o.asset, (sum.get(o.asset) || 0n) + o.value);
+  const fee = t.outs.find(o => !o.script);
+  return { self: out.length===0, out: [...sum].map(([hex, v]) => ({ hex, atoms: String(v) })).concat(out.some(o => !o.asset || o.value == null) ? [{ hex: null, atoms: null }] : []),
+           fee: fee && fee.asset && fee.value != null ? { hex: fee.asset, atoms: String(fee.value) } : null };
 }
 // A payment another transaction spends the coins of, in the present tense, from what the wallet holds
 // now: `by` that transaction, `height` its block or null, `own` 'faster' or 'earlier' when it is one
@@ -12124,7 +12150,7 @@ async function autoSpeedSeq(rows){
         const finalized = wollet.finalize(signer.sign(pset));
         const child = (await broadcastClient.broadcast(finalized)).toString();
         noteOwnTx(finalized); noteTxKind(child, { kind:'speedup', of:id });
-        queued('speed up › record the spend', () => { try { wollet.applyTransaction(ownTx(finalized)); } catch {} }).catch(()=>{});
+        queued('speed up › record the spend', () => { try { reapplyOwnTxs(); } catch {} }).catch(()=>{});   // through replayPlan, as after any scan
         console.log('[speed up]', id, 'by', child, 'at', target, 'reference atoms a vB for the pair');
       }catch(err){ console.warn('[speed up]', id, err?.message??err); }
       markRaised(book, id, tip);
