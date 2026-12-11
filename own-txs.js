@@ -20,34 +20,49 @@
 // the wallet holds now and the broadcasts' bytes, at every sync, with nothing remembered between.
 export const OWN_TX_MAX_AGE_MS = 60 * 60_000
 
-// The coins a transaction spends, as "txid:vout", read from its own bytes (an Elements transaction:
-// the kit's Transaction lists no inputs). Null when the bytes cannot be read.
-export function txInputs (hex) {
+// A transaction read from its own bytes (an Elements transaction: the kit's Transaction lists neither
+// its inputs nor its outputs). -> { ins, outs }: `ins` the coins it spends, as "txid:vout"; `outs`
+// [{ asset, value, script }]: the asset id and the value when they are in the clear (else null), and
+// the output's script in hex ('' for the fee output). Null when the bytes cannot be read.
+export function readTxBytes (hex) {
   try {
     const b = String(hex)
     let p = 8 // version
     const byte = () => { const v = parseInt(b.substr(p, 2), 16); if (Number.isNaN(v)) throw new Error('short'); p += 2; return v }
-    const skip = (n) => { if (p + 2 * n > b.length) throw new Error('short'); p += 2 * n }
+    const take = (n) => { if (p + 2 * n > b.length) throw new Error('short'); const s = b.substr(p, 2 * n); p += 2 * n; return s }
     const varint = () => { const f = byte(); if (f < 0xfd) return f; let n = 0; const len = f === 0xfd ? 2 : f === 0xfe ? 4 : 8; for (let i = 0; i < len; i++) n += byte() * 2 ** (8 * i); return n }
-    const value = () => { const f = byte(); if (f === 0) return; if (f === 1) return skip(8); if (f === 8 || f === 9) return skip(32); throw new Error('value') }
+    const value = () => { const f = byte(); if (f === 0) return null; if (f === 1) return BigInt('0x' + take(8)); if (f === 8 || f === 9) { take(32); return null } throw new Error('value') }
     p += 2 // the witness flag
     const n = varint()
     if (n < 1 || n > 10000) return null
-    const out = []
+    const ins = []
     for (let i = 0; i < n; i++) {
-      const id = b.substr(p, 64); skip(32)
+      const id = take(32)
       if (!/^[0-9a-f]{64}$/i.test(id)) return null
       let vout = 0; for (let k = 0; k < 4; k++) vout += byte() * 2 ** (8 * k)
-      skip(varint()) // scriptSig
-      skip(4) // sequence
+      take(varint()) // scriptSig
+      take(4) // sequence
       if (vout === 0xffffffff) continue // a coinbase spends nothing
       // An issuance: blinding nonce, entropy, amount, inflation keys, and Sequentia's denomination byte.
-      if (vout & 0x80000000) { skip(64); value(); value(); skip(1) }
-      out.push(id.match(/../g).reverse().join('').toLowerCase() + ':' + (vout & 0x3fffffff))
+      if (vout & 0x80000000) { take(64); value(); value(); take(1) }
+      ins.push(id.match(/../g).reverse().join('').toLowerCase() + ':' + (vout & 0x3fffffff))
     }
-    return out
+    const m = varint()
+    if (m > 10000) return null
+    const outs = []
+    for (let i = 0; i < m; i++) {
+      const af = byte(); const a = take(32)
+      if (af !== 1 && af !== 10 && af !== 11) throw new Error('asset')
+      const v = value()
+      const nf = byte(); if (nf === 2 || nf === 3) take(32); else if (nf !== 0) throw new Error('nonce')
+      const script = take(varint())
+      outs.push({ asset: af === 1 ? a.match(/../g).reverse().join('') : null, value: v, script })
+    }
+    return { ins, outs }
   } catch { return null }
 }
+// The coins a transaction spends, as "txid:vout" (readTxBytes). Null when the bytes cannot be read.
+export function txInputs (hex) { const t = readTxBytes(hex); return t ? t.ins : null }
 
 // The wallet's own coins a transaction the wallet holds spends, as "txid:vout" (its inputs that are
 // this wallet's; the kit lists no other). Empty when it cannot say.
@@ -99,28 +114,44 @@ export function replayPlan (held, entries) {
     const by = others.find((h) => h.height != null) || others[0]
     return { id: e.id, apply: false, why: 'spent', by: by.id, byHeight: by.height ?? null }
   })
-  // Of two sends of the replay that spend a coin in common, the later one is applied.
-  const claimed = new Map()
-  for (let j = entries.length - 1; j >= 0; j--) {
-    if (!plan[j].apply) continue
-    const ins = (entries[j].ins || []).map(lc)
-    const by = ins.map((c) => claimed.get(c)).find(Boolean)
-    if (by) { plan[j] = { id: entries[j].id, apply: false, why: 'replay', by }; continue }
-    for (const c of ins) claimed.set(c, entries[j].id)
+  // Between the replay's own sends, two rules, read together to a fixed point: of two that spend a
+  // coin in common, the later one that is applied wins ('replay'); and one that spends an output of a
+  // send not applied now is not applied either ('parent'). Each round computes both from the last
+  // round's answer; they stop when a round changes nothing. Should they not settle (no ordinary
+  // wallet reaches that), every send either round left out stays out: not applying never counts a
+  // coin twice.
+  const base = plan.slice()
+  const ids = entries.map((e) => lc(e.id))
+  const parentOf = (i, out) => (entries[i].ins || []).map((c) => lc(c).split(':')[0]).find((t) => out.has(t))
+  let cur = base.slice(), prev = null
+  for (let round = 0; round <= entries.length + 1; round++) {
+    const next = base.slice()
+    // 'parent', given the sends the last round left out, closed over itself.
+    const out = new Set(cur.map((p, i) => (!p.apply && p.why !== 'held') ? ids[i] : null).filter(Boolean))
+    for (let changed = true; changed;) {
+      changed = false
+      next.forEach((p, i) => {
+        if (!p.apply) return
+        const t = parentOf(i, out)
+        if (t) { next[i] = { id: entries[i].id, apply: false, why: 'parent', by: entries[ids.indexOf(t)].id }; out.add(ids[i]); changed = true }
+      })
+    }
+    // 'replay', among the sends still applied: the latest that spends a coin claims it.
+    const claimed = new Map()
+    for (let j = entries.length - 1; j >= 0; j--) {
+      if (!next[j].apply) continue
+      const ins = (entries[j].ins || []).map(lc)
+      const by = ins.map((c) => claimed.get(c)).find(Boolean)
+      if (by) { next[j] = { id: entries[j].id, apply: false, why: 'replay', by }; continue }
+      for (const c of ins) claimed.set(c, entries[j].id)
+    }
+    const same = next.every((p, i) => p.apply === cur[i].apply && p.why === cur[i].why)
+    prev = cur; cur = next
+    if (same) return cur
   }
-  // A send that spends an output of one not applied now is not applied either, and so on.
-  const notApplied = () => new Set(plan.filter((p) => !p.apply && p.why !== 'held').map((p) => lc(p.id)))
-  for (let changed = true; changed;) {
-    changed = false
-    const out = notApplied()
-    entries.forEach((e, i) => {
-      if (!plan[i].apply) return
-      const parent = (e.ins || []).map((c) => lc(c).split(':')[0]).find((t) => out.has(t))
-      if (parent) { plan[i] = { id: e.id, apply: false, why: 'parent', by: entries.find((x) => lc(x.id) === parent).id }; changed = true }
-    })
-  }
-  return plan
+  return cur.map((p, i) => (p.apply && !prev[i].apply) ? prev[i] : p)
 }
+
 
 // The replay read against the wallet: { entries, plan } (entries: { id, ins, hex }). The ring is
 // pruned in place of entries older than maxAgeMs; an entry whose bytes the kit cannot read is left out.
@@ -154,4 +185,17 @@ export function doubleCounted (wollet) {
     if (!spent.size) return []
     return wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => spent.has(k))
   } catch { return [] }
+}
+
+// The coins the wallet counts twice (doubleCounted), each with what spends it now, as one string:
+// "coin|ids", the ids (sorted) of the transactions the wallet holds and of the replay's sends that
+// spend that coin. The page reads the wallet again from empty for a cause no complete read from empty
+// has left behind (index.html, the sync): a new spender of the same coin is a new cause.
+export function doubleCountCauses (wollet, ring = [], toTx = null) {
+  const twice = doubleCounted(wollet)
+  if (!twice.length) return []
+  const held = heldView(wollet)
+  const sends = []
+  for (const e of ring) { try { sends.push({ id: toTx(e.hex).txid().toString(), ins: txInputs(e.hex) || [] }) } catch {} }
+  return twice.map((k) => k + '|' + [...new Set([...held.filter((h) => h.ins.includes(k)).map((h) => h.id), ...sends.filter((s) => s.ins.includes(k)).map((s) => s.id)])].sort().join(','))
 }
