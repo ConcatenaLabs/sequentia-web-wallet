@@ -50,3 +50,34 @@ test('the row is drawn from these amounts: SELF or OUT, and the amounts shown', 
   assert.match(draw, /histAmounts\(p\.out\.filter\(o=>o\.atoms!=null\)/)
   assert.doesNotMatch(draw, /_pendingSends/)
 })
+
+const run = (src, ctx) => { const sb = { Map, Set, String, ...ctx }; vm.createContext(sb); vm.runInContext(src, sb); return sb }
+const fn1 = (sig) => { const i = html.indexOf(sig); return html.slice(i, html.indexOf('\n}\n', i) + 3) }
+
+test('a chain of three under a spent send: the row names the send at the root and the transaction that spends its coins', () => {
+  const sb = run(fn1('function parentWords(') + '\nthis.words = parentWords;', {})
+  const X = 'x'.repeat(64), A = 'a'.repeat(64), B = 'b'.repeat(64), C = 'c'.repeat(64)
+  const plan = [{ id: A, why: 'spent', by: X, byHeight: null }, { id: B, why: 'parent', by: A }, { id: C, why: 'parent', by: B }]
+  assert.equal(sb.words(plan[2], plan), 'Another transaction is spending the coins of aaaaaaaa…, on which this payment is built: xxxxxxxx…')
+  assert.equal(sb.words(plan[1], plan), 'Another transaction is spending the coins of aaaaaaaa…, on which this payment is built: xxxxxxxx…')
+  plan[0].byHeight = 7
+  assert.equal(sb.words(plan[2], plan), 'Replaced by xxxxxxxx… in a block: it spent the coins of aaaaaaaa…, on which this payment is built')
+})
+
+test('the wallet\'s own payment is named by what it is: its fee bump faster, a replacement new, else later or earlier', () => {
+  const sb = run(fn1('function ownKindOf(') + '\nthis.kind = ownKindOf;', {})
+  const at = new Map([['a', 0], ['b', 1], ['c', 2]])
+  assert.equal(sb.kind('a', 'b', at, { b: { kind: 'bump', of: 'a' } }), 'faster')
+  assert.equal(sb.kind('a', 'b', at, { b: { kind: 'replace', of: 'a' } }), 'new')
+  assert.equal(sb.kind('a', 'c', at, {}), 'later')
+  assert.equal(sb.kind('c', 'a', at, {}), 'earlier')
+  assert.equal(sb.kind('a', 'x', at, {}), null, 'not one of the page\'s sends')
+})
+
+test('the balance leaves a pending send the replay does not apply out of its pending figure, as History does', () => {
+  const sb = run(fn1('function notAppliedNow(') + '\nthis.na = notAppliedNow;', { _scannedOnce: true,
+    replayView: () => ({ plan: [{ id: 'a', why: 'spent' }, { id: 'b', why: 'held' }, { id: 'c', why: 'apply' }, { id: 'd', why: 'parent' }, { id: 'e', why: 'replay' }] }) })
+  assert.deepEqual([...sb.na()].sort(), ['a', 'd', 'e'])
+  const bal = fn1('function renderBalance(')
+  assert.match(bal, /const na=notAppliedNow\(\), pend=livePending\(\)\.filter\(p => !na\.has\(p\.txid\)\);/)
+})

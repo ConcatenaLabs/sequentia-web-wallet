@@ -182,11 +182,12 @@ try {
     vm.createContext(sb)
     const opt = (sig) => (has(sig) ? fn(sig) : '')
     vm.runInContext(line1('const _ownTxRing') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') +
-      opt('function spendingWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
+      opt('function spendingWords(') + opt('function ownKindOf(') + opt('function parentWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
       'async function __afterScan(update){\n' + syncBlock + '\n}\n' +
       'this.P = { noteOwnTx, reapplyOwnTxs, whyWaiting, __afterScan, rebuildAfterReorg, ring: () => _ownTxRing, rebuiltFor: () => (typeof _rebuiltFor === "undefined" ? null : [..._rebuiltFor]),' +
       ' checkInMempool: typeof checkInMempool === "function" ? checkInMempool : null, leftMempool: typeof leftMempool === "function" ? leftMempool : null,' +
-      ' replayView: typeof replayView === "function" ? replayView : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null };', sb)
+      ' replayView: typeof replayView === "function" ? replayView : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null,' +
+      ' ownKindOf: typeof ownKindOf === "function" ? ownKindOf : null, parentWords: typeof parentWords === "function" ? parentWords : null };', sb)
     const pg = { d, sb, P: sb.P, phrase, payee, warns, syncs: 0, log: [], sent: new Set() }
     pg.bal = (a) => balOf(sb.wollet, a)
     pg.held = (id) => { try { return sb.wollet.transactions().some((t) => t.txid().toString() === id) } catch { return false } }
@@ -218,8 +219,9 @@ try {
       if (!q) return 'NO ROW'
       if (q.why === 'apply' || q.why === 'held') return 'NO ROW (planned ' + q.why + ' but not held)'
       const at = new Map(rv.entries.map((e, i) => [e.id, i]))
-      const kind = !at.has(q.by) ? null : at.get(q.by) > at.get(q.id) ? 'faster' : 'earlier'
-      if (q.why === 'parent') { const po = rv.plan.find((x) => x.id === q.by); return 'Another transaction is spending the coins of ' + q.by.slice(0, 8) + '…, which this payment spends' + (po && po.by ? ': ' + String(po.by).slice(0, 8) + '…' : '') }
+      // The page's own words where it has them (the harness keeps no record of kinds: later or earlier).
+      const kind = pg.P.ownKindOf ? pg.P.ownKindOf(q.id, q.by, at, {}) : !at.has(q.by) ? null : at.get(q.by) > at.get(q.id) ? 'faster' : 'earlier'
+      if (q.why === 'parent') { if (pg.P.parentWords) return pg.P.parentWords(q, rv.plan); const po = rv.plan.find((x) => x.id === q.by); return 'Another transaction is spending the coins of ' + q.by.slice(0, 8) + '…, which this payment spends' + (po && po.by ? ': ' + String(po.by).slice(0, 8) + '…' : '') }
       return pg.P.spendingWords(q.by, q.why === 'spent' ? q.byHeight : null, kind)
     }
     // The Send card's order: note, then record the spend in the wallet's queue: through the replay
@@ -314,6 +316,13 @@ try {
     return tx
   }
   const resetE = async () => { await restartE(); await connect(); await synced() }
+  // O holds a send: relayed from E, or, should relay be slow, handed to O from E's copy.
+  const oHas = async (id, what) => {
+    try { await until(() => oj('getrawmempool').includes(id), what, 30_000) } catch {
+      try { ocli('sendrawtransaction', ecli('getrawtransaction', id)) } catch {}
+      await until(() => oj('getrawmempool').includes(id), what + ' (handed over)')
+    }
+  }
   const inputsOf = (tx) => nodeIns(tx.toString())
   const say = /dropped|refused|will not confirm|send (it|the payment) again|spendable again/i
   const fund = async (w, amounts, a = 'bitcoin') => { for (const [i, amt] of amounts.entries()) { ecli('-named', 'sendtoaddress', `address=${w.address(i % 18).address().toUnconfidential().toString()}`, `amount=${amt}`, `assetlabel=${a}`, 'fee_asset_label=bitcoin'); if (i % 10 === 9) await mine(1) } await mine(1) }
@@ -323,7 +332,7 @@ try {
     const pg = page(c.ph, c.payee); await pg.sync()
     const dev = await device(c.ph)
     const A = await pg.pay(atoms); const a = A.txid().toString()
-    await until(() => oj('getrawmempool').includes(a), 'O has the send')
+    await oHas(a, 'O has the send')
     await disconnect(); await restartE()
     const X = await beat(dev, [inputsOf(A)[0]], atoms + 10_000_000)
     return { pg, A, a, X, x: X.txid().toString(), dev }
@@ -355,7 +364,7 @@ try {
       const paid0 = balOf(await scanned(c.payee.phrase))
       const pg = page(c.ph, c.payee); await pg.sync()
       const A = await pg.pay(100_000_000); const a = A.txid().toString()
-      await until(() => oj('getrawmempool').includes(a), 'O has the send')
+      await oHas(a, 'O has the send')
       if (outcome === 'b') await disconnect()
       await pg.sync(); await check(pg, 'the send', [['A', a]])
       const r0 = pg.rebuilds()
@@ -408,7 +417,7 @@ try {
     const A = await pg.pay(100_000_000); const a = A.txid().toString()
     await pg.sync()
     const Bt = await pg.bump(a, 8000); const b = Bt.txid().toString()
-    await until(() => oj('getrawmempool').includes(b), 'O has the bump')
+    await oHas(b, 'O has the bump')
     await pg.sync(); await check(pg, 'a sync after the bump', [['A', a], ['B', b]])
     await disconnect(); await restartE()
     ok(!ej('getrawmempool').includes(a) && !ej('getrawmempool').includes(b), '  E holds neither')
@@ -448,7 +457,7 @@ try {
     const Bt = await pg.pay(50_000_000); const b = Bt.txid().toString()
     const Ct = await pg.pay(30_000_000); const cc = Ct.txid().toString()
     ok(inputsOf(Bt).some((k) => k.startsWith(a)) && inputsOf(Ct).some((k) => k.startsWith(b)), '  B spends A\'s change, C spends B\'s')
-    await until(() => oj('getrawmempool').includes(cc), 'O has all three')
+    await oHas(cc, 'O has all three')
     await disconnect(); await restartE()
     const X = await beat(dev, [inputsOf(A)[0]], 110_000_000); const x = X.txid().toString()
     const ids = [['A', a], ['B', b], ['C', cc]]
@@ -472,7 +481,7 @@ try {
     const c = await newCase(); await resetE()
     const pg = page(c.ph, c.payee); await pg.sync()
     const A = await pg.pay(100_000_000); const a = A.txid().toString()
-    await until(() => oj('getrawmempool').includes(a), 'O has A')
+    await oHas(a, 'O has A')
     await disconnect(); await restartE()
     const dev = await device(c.ph)
     const b = network.txBuilder().setWalletUtxos([new lwk.OutPoint(inputsOf(A)[0])]).addExplicitRecipient(new lwk.Address(c.payee.addr), 70_000_000n, asset).feeRate(3000)
@@ -543,7 +552,7 @@ try {
     ok(JSON.stringify(fb2) === JSON.stringify(inputsOf(Rt)), `  txInputs of the reissuance = the node's (${JSON.stringify(fb2)})`)
     await until(() => oj('getrawmempool').length === 0, 'O empty')
     await pg.send(re); const r = Rt.txid().toString()
-    await until(() => oj('getrawmempool').includes(r), 'O has the reissuance')
+    await oHas(r, 'O has the reissuance')
     await disconnect(); await restartE()
     const devd = await device(c.ph)
     const pin = inputsOf(Rt).find((k) => devd.wollet.utxos().some((u) => { const q = u.outpoint(); return q.txid().toString() + ':' + q.vout() === k && u.unblinded().asset().toString() === policy }))
@@ -623,7 +632,7 @@ try {
     const dev = await device(c.ph)
     const A = await pg.pay(100_000_000); const a = A.txid().toString()
     const Bt = await pg.pay(50_000_000); const b = Bt.txid().toString()
-    await until(() => oj('getrawmempool').includes(b), 'O has both')
+    await oHas(b, 'O has both')
     await disconnect(); await restartE()
     const X = await beat(dev, [inputsOf(A)[0]], 130_000_000); const x = X.txid().toString()
     await pg.sync(); await check(pg, 'X at E', [['A', a], ['B', b]])
@@ -777,7 +786,7 @@ try {
     const pg = page(c.ph, c.payee); await pg.sync()
     const dev = await device(c.ph)
     const A = await pg.pay(450_000_000); const a = A.txid().toString(); const ins = inputsOf(A)
-    await until(() => oj('getrawmempool').includes(a), 'O has the send')
+    await oHas(a, 'O has the send')
     await disconnect(); await restartE()
     const X1 = await beat(dev, [ins[0]], 200_000_000); const X2 = await beat(dev, [ins[1]], 200_000_000)
     const x2 = X2.txid().toString()

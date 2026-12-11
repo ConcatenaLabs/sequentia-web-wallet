@@ -171,3 +171,15 @@ test('txInputs and readTxBytes read real transactions as the node decodes them: 
   assert.ok(realTxs.filter((t) => /issuance/.test(t.name)).every((t) => txInputs(t.hex).length === t.vin.length))
   assert.equal(txInputs('00'), null, 'bytes that cannot be read: null')
 })
+
+test('more orders: a send nothing conflicts with is applied whatever order the others come in; a copy of a send decides nothing', () => {
+  // X holds c0: A is spent by it, B (on A's change, and c1) follows A out, so C (c1) is applied.
+  assert.deepEqual(why(replayPlan([H('x', ['c0:0'])], [E('a', ['c0:0']), E('c', ['c1:0']), E('b', ['a:1', 'c1:0'])])),
+    [['a', 'spent', 'x', null], ['c', 'apply', null, null], ['b', 'parent', 'a', null]])
+  // R, the latest, takes c0 from P; D (on P's change, and c1) follows P out; so E (c1) is applied.
+  assert.deepEqual(why(replayPlan([], [E('p', ['c0:0']), E('e', ['c1:0']), E('d', ['p:1', 'c1:0']), E('r', ['c0:0'])])),
+    [['p', 'replay', 'r', null], ['e', 'apply', null, null], ['d', 'parent', 'p', null], ['r', 'apply', null, null]])
+  // The same send noted twice: the second entry is a copy, and the send and its child are applied.
+  assert.deepEqual(why(replayPlan([], [E('a', ['c0:0']), E('a', ['c0:0']), E('b', ['a:1'])])),
+    [['a', 'apply', null, null], ['a', 'copy', 'a', null], ['b', 'apply', null, null]])
+})
