@@ -1600,10 +1600,6 @@
           </ul>
           <p>Each one checks, just before you sign, that the stuck transaction has not confirmed in the meantime.</p>
         </details>
-        <details id="faq-replaced"><summary>What do "Another transaction is spending the same coins" and "Replaced by" mean?</summary>
-          <p>A payment and another transaction spend the same coins: a payment made from another device with this wallet, or your own faster version of the same payment. Only one of them can go into a block. While neither is in a block, the row says <b>Another transaction is spending the same coins</b>, or <b>Your faster payment</b> (or <b>Your earlier payment</b>) <b>is spending the same coins</b> for one of your own, and names it. From the next sync the balance counts only one of them: the one the wallet's last read of the explorer shows. Once a block holds the other one, the row says <b>Replaced by</b> it, <i>in a block</i>. The balance follows the blocks: if the other one is gone without going into a block, or a Bitcoin reorganisation takes its block back, this payment counts again once the explorer shows it, or before that while this page still holds its copy (for an hour after it was made, until the page is reloaded).</p>
-          <p>A payment the explorer does not show stays <b>Waiting for a block</b>: the explorer can be behind, or the server it reads from can have lost a payment that others still hold, and a block can still take it in. Do not make the same payment again another way while the first may still go into a block: both could.</p>
-        </details>
         <details id="faq-blinded"><summary>What is a blinded address, and can I bring those coins back to my usual address?</summary>
           <p>Every address of this wallet has two forms. The usual one, starting tb1, receives in the clear: anyone can see on the explorer how much of which asset arrived. The blinded one, starting tsqb1, hides the amount and the asset from everyone but you. Both belong to this wallet and to the same recovery phrase.</p>
           <p>Coins received at a blinded address count in your balance, spend like any other and come back with your recovery phrase. An explorer shows that a payment happened, not how much or of what. Transactions that carry hidden amounts are a little larger, because each hidden amount comes with a proof, so they cost a slightly higher network fee.</p>
@@ -1617,6 +1613,10 @@
       <!-- History's status words link here (statusHelp): what each means, in default mode's words. -->
       <div class="card faq" id="faqHistory">
         <label class="lbl">Your payments in History</label>
+        <details id="faq-replaced"><summary>What do "Another transaction is spending the same coins" and "Replaced by" mean?</summary>
+          <p>A payment and another transaction spend the same coins: a payment made from another device with this wallet, or another payment of your own (a fee bump, a replacement). Only one of them can go into a block. While neither is in a block, the row says <b>Another transaction is spending the same coins</b>, or, for one of your own payments, <b>Your faster payment</b> (its fee bump), <b>Your new payment</b> (a replacement), <b>Your later payment</b> or <b>Your earlier payment</b> <b>is spending the same coins</b>, and names it. A payment built on one of these says whose coins are being spent. From the next sync the balance counts only one of them: the one the explorer shows, or, of two of your own that it shows neither of, the later one. Once a block holds the other one, the row says <b>Replaced by</b> it, <i>in a block</i>. The balance follows the blocks: if the other one is gone without going into a block, or a Bitcoin reorganisation takes its block back, this payment counts again once the explorer shows it, or before that while this page still holds its copy (for an hour after it was made, until the page is reloaded).</p>
+          <p>A payment the explorer does not show stays <b>Waiting for a block</b>: the explorer can be behind, or the server it reads from can have lost a payment that others still hold, and a block can still take it in. Do not make the same payment again another way while the first may still go into a block: both could.</p>
+        </details>
         <details id="faq-st-arriving"><summary>What does Arriving mean?</summary>
           <p>A payment to you that is on its way into your balance. Most payments count the moment they arrive. A larger one, or one sent to your address, counts once it is final, usually in about a minute; the line under it says how long.</p>
           <p>Nothing is needed from you: it joins your balance by itself.</p>
@@ -4131,7 +4131,7 @@ const STATUS_HELP = {
   [DEFAULT_WORDS.rowNotMade]: 'faq-st-not-sent',
   [DEFAULT_WORDS.rowNotArrived]: 'faq-st-not-sent',
   'Taking longer than usual': 'faq-st-slow',
-  'Another transaction is spending': 'faq-replaced', 'Your faster payment': 'faq-replaced', 'Your earlier payment': 'faq-replaced', 'Replaced by': 'faq-replaced',
+  'Another transaction is spending': 'faq-replaced', 'Your faster payment': 'faq-replaced', 'Your new payment': 'faq-replaced', 'Your later payment': 'faq-replaced', 'Your earlier payment': 'faq-replaced', 'Replaced by': 'faq-replaced',
   'Goes through': 'faq-st-trade', 'Settled': 'faq-st-trade', 'Returned': 'faq-st-trade',
   'Undone': 'faq-st-trade', 'Trade undone': 'faq-st-trade',
 };
@@ -4389,6 +4389,7 @@ function noteOwnTx(finalized){
     const tx = ownTx(finalized);
     const hex = tx && tx.toString ? String(tx.toString()) : null;
     if (!hex || !/^[0-9a-f]+$/i.test(hex)) return;
+    if (_ownTxRing.some(e => e.hex === hex)) return;   // noted already
     _ownTxRing.push({ hex, at: Date.now() });
     while (_ownTxRing.length > 32) _ownTxRing.shift();
   } catch {}
@@ -8448,7 +8449,7 @@ function renderBalance(){
   if(!_scannedOnce && _snap){ if(_snap.seq) b=_snap.seq; if(_snap.btc!=null) btcBal=BigInt(_snap.btc); }
   // A send already broadcast but not yet recorded by the wollet comes off the balance it was paid
   // from now, not when a running scan lets the record through.
-  const pend=livePending();
+  const na=notAppliedNow(), pend=livePending().filter(p => !na.has(p.txid));
   if(pend.length){
     b={...b};
     for(const pd of pend) for(const o of [...pd.out, ...(pd.fee?[pd.fee]:[])]){
@@ -11507,7 +11508,7 @@ function renderHistory(){
   // (own-txs.js replayPlan): one row each, drawn from the replay's copy, with what the wallet holds now.
   const rv = live ? replayView() : { entries: [], plan: [] };
   const ringAt = new Map(rv.entries.map((e, i)=>[e.id, i]));
-  const ownKind = (q) => !ringAt.has(q.by) ? null : ringAt.get(q.by) > ringAt.get(q.id) ? 'faster' : 'earlier';
+  const ownKind = (q) => ownKindOf(q.id, q.by, ringAt, txKinds());
   const unapplied = rv.plan.filter(q => q.why==='spent' || q.why==='replay' || q.why==='parent');
   const pending=livePending().filter(p => !unapplied.some(q => q.id===p.txid));
   _histCounts.seq=rows.length+pending.length+instant.length+arrRows.length+unapplied.length; arrangeHistory();
@@ -11547,10 +11548,7 @@ function renderHistory(){
     const mid=el('div','grow');
     { const _d=el('div'); _d.appendChild(txLink('/explorer/tx/'+q.id, q.id.slice(0,20)+'…')); mid.appendChild(_d); }
     mid.appendChild(el('div','sub unconf','unconfirmed'));
-    const parentOf = q.why==='parent' ? rv.plan.find(x => x.id===q.by) : null;
-    mid.appendChild(statusHelp('kind', q.why==='parent'
-      ? (parentOf && parentOf.by ? 'Another transaction is spending the coins of '+String(q.by).slice(0,8)+'…, which this payment spends: '+String(parentOf.by).slice(0,8)+'…' : 'Another transaction is spending the coins of '+String(q.by).slice(0,8)+'…, which this payment spends')
-      : spendingWords(q.by, q.why==='spent' ? q.byHeight : null, ownKind(q))));
+    mid.appendChild(statusHelp('kind', q.why==='parent' ? parentWords(q, rv.plan) : spendingWords(q.by, q.why==='spent' ? q.byHeight : null, ownKind(q))));
     item.appendChild(mid);
     if(p) item.appendChild(histAmounts(p.out.filter(o=>o.atoms!=null).map(o=>({ hex:o.hex, atoms:o.atoms, out:true })), p.fee ? [p.fee] : [], { out:true }));
     tagRow(item, 0, p ? [...p.out.map(o=>o.hex), p.fee && p.fee.hex] : []);
@@ -11601,7 +11599,7 @@ function renderHistory(){
     if(k && k.kind==='speedup') mid.appendChild(el('div','kind','Speeds up '+short(k.of)));
     else if(k && k.kind==='bump') mid.appendChild(el('div','kind','Same payment as '+short(k.of)+', at a higher fee'));
     else if(k && k.kind==='replace') mid.appendChild(el('div','kind','Replaces '+short(k.of)));
-    if(replaced) mid.appendChild(statusHelp('kind', spendingWords(replacedBy.get(txid), byId.get(replacedBy.get(txid))?.height || null, 'faster')));
+    if(replaced) mid.appendChild(statusHelp('kind', spendingWords(replacedBy.get(txid), byId.get(replacedBy.get(txid))?.height || null, kinds[replacedBy.get(txid)].kind==='bump' ? 'faster' : 'new')));
     // Rescues act on the live wollet, so they are offered only once this session has synced.
     let tipNow = 0; try{ tipNow = wollet.tip().height(); }catch{}
     const fresh = _sentAtTip.has(txid) && tipNow <= _sentAtTip.get(txid);
@@ -11720,10 +11718,35 @@ function replayRowAmounts(hex){
   return { self: out.length===0, out: [...sum].map(([hex, v]) => ({ hex, atoms: String(v) })).concat(out.some(o => !o.asset || o.value == null) ? [{ hex: null, atoms: null }] : []),
            fee: fee && fee.asset && fee.value != null ? { hex: fee.asset, atoms: String(fee.value) } : null };
 }
+// Which of the page's own payments `by` is to its payment `id`: 'faster' when it is that payment's fee
+// bump, 'new' when it replaces it (Replace), else 'later' or 'earlier' in the order they were sent
+// (ringAt: each send of the replay's place in it); null when `by` is not one of the page's sends.
+function ownKindOf(id, by, ringAt, kinds){
+  const k = kinds && kinds[by];
+  if(k && k.of===id && k.kind==='bump') return 'faster';
+  if(k && k.of===id && k.kind==='replace') return 'new';
+  if(!ringAt.has(by) || !ringAt.has(id)) return null;
+  return ringAt.get(by) > ringAt.get(id) ? 'later' : 'earlier';
+}
+// The words for a send left out because a send it is built on is (own-txs.js replayPlan 'parent'): the
+// send at the root of the chain, however long, and the transaction that spends its coins.
+function parentWords(q, plan){
+  const s = (x)=>String(x).slice(0,8)+'…';
+  let root = q; const seen = new Set();
+  while(root && root.why==='parent' && !seen.has(root.id)){ seen.add(root.id); root = plan.find(x => x.id===root.by); }
+  if(!root || !root.by || root.why==='parent') return 'Another transaction is spending the coins of '+s(q.by)+', on which this payment is built';
+  if(root.why==='spent' && root.byHeight) return 'Replaced by '+s(root.by)+' in a block: it spent the coins of '+s(root.id)+', on which this payment is built';
+  return 'Another transaction is spending the coins of '+s(root.id)+', on which this payment is built: '+s(root.by);
+}
+// The sends noted as pending that the replay does not apply now (another transaction spends their
+// coins): the balance leaves them out of its pending figure, as History draws them apart.
+function notAppliedNow(){
+  if(!_scannedOnce) return new Set();
+  try{ return new Set(replayView().plan.filter(q => q.why==='spent' || q.why==='replay' || q.why==='parent').map(q => q.id)); }catch{ return new Set(); }
+}
 // A payment another transaction spends the coins of, in the present tense, from what the wallet holds
-// now: `by` that transaction, `height` its block or null, `own` 'faster' or 'earlier' when it is one
-// of the wallet's own payments sent after or before this one (a faster version of it, or the one it
-// was to replace), else null.
+// now: `by` that transaction, `height` its block or null, `own` ('faster', 'new', 'later' or
+// 'earlier': ownKindOf) when it is one of the wallet's own payments, else null.
 function spendingWords(by, height, own){
   const s = String(by).slice(0,8)+'…', mine = own ? 'your '+own+' payment ' : '';
   if(height) return 'Replaced by '+mine+s+' in a block';

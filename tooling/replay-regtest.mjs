@@ -182,11 +182,12 @@ try {
     vm.createContext(sb)
     const opt = (sig) => (has(sig) ? fn(sig) : '')
     vm.runInContext(line1('const _ownTxRing') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') +
-      opt('function spendingWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
+      opt('function spendingWords(') + opt('function ownKindOf(') + opt('function parentWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
       'async function __afterScan(update){\n' + syncBlock + '\n}\n' +
       'this.P = { noteOwnTx, reapplyOwnTxs, whyWaiting, __afterScan, rebuildAfterReorg, ring: () => _ownTxRing, rebuiltFor: () => (typeof _rebuiltFor === "undefined" ? null : [..._rebuiltFor]),' +
       ' checkInMempool: typeof checkInMempool === "function" ? checkInMempool : null, leftMempool: typeof leftMempool === "function" ? leftMempool : null,' +
-      ' replayView: typeof replayView === "function" ? replayView : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null };', sb)
+      ' replayView: typeof replayView === "function" ? replayView : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null,' +
+      ' ownKindOf: typeof ownKindOf === "function" ? ownKindOf : null, parentWords: typeof parentWords === "function" ? parentWords : null };', sb)
     const pg = { d, sb, P: sb.P, phrase, payee, warns, syncs: 0, log: [], sent: new Set() }
     pg.bal = (a) => balOf(sb.wollet, a)
     pg.held = (id) => { try { return sb.wollet.transactions().some((t) => t.txid().toString() === id) } catch { return false } }
@@ -218,8 +219,9 @@ try {
       if (!q) return 'NO ROW'
       if (q.why === 'apply' || q.why === 'held') return 'NO ROW (planned ' + q.why + ' but not held)'
       const at = new Map(rv.entries.map((e, i) => [e.id, i]))
-      const kind = !at.has(q.by) ? null : at.get(q.by) > at.get(q.id) ? 'faster' : 'earlier'
-      if (q.why === 'parent') { const po = rv.plan.find((x) => x.id === q.by); return 'Another transaction is spending the coins of ' + q.by.slice(0, 8) + '…, which this payment spends' + (po && po.by ? ': ' + String(po.by).slice(0, 8) + '…' : '') }
+      // The page's own words where it has them (the harness keeps no record of kinds: later or earlier).
+      const kind = pg.P.ownKindOf ? pg.P.ownKindOf(q.id, q.by, at, {}) : !at.has(q.by) ? null : at.get(q.by) > at.get(q.id) ? 'faster' : 'earlier'
+      if (q.why === 'parent') { if (pg.P.parentWords) return pg.P.parentWords(q, rv.plan); const po = rv.plan.find((x) => x.id === q.by); return 'Another transaction is spending the coins of ' + q.by.slice(0, 8) + '…, which this payment spends' + (po && po.by ? ': ' + String(po.by).slice(0, 8) + '…' : '') }
       return pg.P.spendingWords(q.by, q.why === 'spent' ? q.byHeight : null, kind)
     }
     // The Send card's order: note, then record the spend in the wallet's queue: through the replay

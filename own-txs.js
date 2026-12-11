@@ -99,14 +99,18 @@ export function heldView (wollet) {
 //            the same payment): not applied. `by` names it.
 //   'parent' it spends an output of a send of the replay that is not applied now: not applied
 //            either. `by` names that send.
+//   'copy'   the same send as an earlier entry: decided once, there.
 //   'apply'  applied. A send whose coins cannot be read from its bytes is applied, as before.
 export function replayPlan (held, entries) {
   const lc = (s) => String(s).toLowerCase()
   const heldIds = new Set(held.map((h) => lc(h.id)))
   const spenders = new Map() // coin -> the transactions the wallet holds that spend it
   for (const h of held) for (const c of h.ins || []) { const k = lc(c); if (!spenders.has(k)) spenders.set(k, []); spenders.get(k).push(h) }
-  const plan = entries.map((e) => {
+  const firstAt = new Map()
+  entries.forEach((e, i) => { if (!firstAt.has(lc(e.id))) firstAt.set(lc(e.id), i) })
+  const plan = entries.map((e, i) => {
     const id = lc(e.id)
+    if (firstAt.get(id) !== i) return { id: e.id, apply: false, why: 'copy', by: e.id }
     if (heldIds.has(id)) return { id: e.id, apply: false, why: 'held' }
     // Every input is read: a spender in a block, when one is, is the one named.
     const others = (e.ins || []).flatMap((c) => (spenders.get(lc(c)) || []).filter((h) => lc(h.id) !== id))
@@ -127,7 +131,7 @@ export function replayPlan (held, entries) {
   for (let round = 0; round <= entries.length + 1; round++) {
     const next = base.slice()
     // 'parent', given the sends the last round left out, closed over itself.
-    const out = new Set(cur.map((p, i) => (!p.apply && p.why !== 'held') ? ids[i] : null).filter(Boolean))
+    const out = new Set(cur.map((p, i) => (!p.apply && p.why !== 'held' && p.why !== 'copy') ? ids[i] : null).filter(Boolean))
     for (let changed = true; changed;) {
       changed = false
       next.forEach((p, i) => {

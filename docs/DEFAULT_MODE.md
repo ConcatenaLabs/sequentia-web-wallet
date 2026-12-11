@@ -1004,8 +1004,9 @@ What it shows beyond the Market and Trade sections above:
   "-<pay> <TICKER>" and "+<get> <TICKER>", then "fee <amount> <TICKER>" when there was one.
 - A payment's row has its description (or "Received" / "Sent"), its time and its amount as +/-.
 - A status word at the start of a row's line (**Arriving**, **Coming back**, **Sending**, "Pending",
-  "Not sent", "Did not arrive", "Taking longer than usual", "Another transaction is spending the same
-  coins", "Your faster payment", "Your earlier payment", "Replaced by", and a trade's
+  "Not sent", "Did not arrive", "Taking longer than usual", "Another transaction is spending",
+  "Your faster payment", "Your new payment", "Your later payment", "Your earlier payment",
+  "Replaced by", and a trade's
   "Goes through", "Settled", "Returned", "Undone") is a link to its answer in Help, under "Your
   payments in History", which says what it means and what, if anything, the person does about it,
   in these same words.
