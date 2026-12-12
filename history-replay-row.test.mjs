@@ -55,7 +55,7 @@ test('the paints read the plan and the rows computed once: a second read compute
   assert.match(html, /_replayCache = null;   \/\/ what the paints read is computed again once, after this sync/)
   assert.match(fn1('function noteOwnTx('), /_replayCache = null;\n\}/)
   assert.match(html, /wollet = w; _replayCache = null;/)
-  // No paint walks the wallet's transactions: History and the balance read the cache.
+  // No paint computes the plan or makes a wallet object: History and the balance read the cache.
   const hist = html.slice(html.indexOf('  const rc = live ? replayCached()'), html.indexOf('  // A speed-up is drawn right under the transaction it speeds up'))
   assert.doesNotMatch(hist, /replayView\(|replayNow\(|new Wollet\(|txos\(\)/)
   assert.match(fn1('function notAppliedNow('), /return replayCached\(\)\.ids;/)
