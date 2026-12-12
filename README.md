@@ -17,11 +17,11 @@ JavaScript ES modules, no framework, no bundler) around SWK's `lwk_wasm` WebAsse
 ## Where this fits in Sequentia
 
 Sequentia is a Bitcoin sidechain for asset tokenization and disintermediated exchanges, built as a
-fork of Blockstream Elements 23.3.3. The pieces this wallet talks to:
+fork of Blockstream Elements. The pieces this wallet talks to:
 
 | Repo | One-liner |
 |---|---|
-| [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node, Sequentia Core (`sequentiad`, a fork of Elements 23.3.3): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
+| [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node, Sequentia Core (`sequentiad`, a fork of Elements): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
 | [`SWK`](https://github.com/ConcatenaLabs/SWK) | Sequentia Wallet Kit: a fork of Blockstream LWK: Rust wallet library, CLI, and WASM bindings for building Sequentia (and Bitcoin testnet4) wallets. |
 | [`seqdex`](https://github.com/ConcatenaLabs/seqdex) | SeqDEX: non-custodial atomic-swap DEX: P2P order book (seqob), same-chain swaps, and cross-chain BTC↔asset swaps made safe by Bitcoin anchoring. |
 | [`seqln`](https://github.com/ConcatenaLabs/seqln) | SeqLN: a Core Lightning fork that runs on Sequentia and Bitcoin from the same binary: asset channels, any-asset payments, pure-Lightning swaps. |
@@ -56,8 +56,8 @@ Protocol-level documentation (anchoring, proof of stake, the open fee market) li
   script it holds no order for, and takes the order back when it can rebuild its terms, from the
   market's prices when it was placed or from what you say you asked for in return
 - Cross-chain BTC↔asset HTLC swaps, taker and in-browser maker, with resume-after-reload safety
-- BTC on a Bitcoin ark in default mode: native bitcoin held in Bark's wallet of the same phrase
-  on the ark the page names (the testnet's own Bark server on testnet4), paid in seconds between
+- BTC on a Bitcoin ark in default mode: native bitcoin held, under the same phrase, in the wallet of
+  [Bark](https://gitlab.com/ark-bitcoin/bark), the Ark implementation by Second, on the ark the page names (the testnet's own Bark server on testnet4), paid in seconds between
   wallets, over Lightning to any invoice and out to any Bitcoin address, and the BTC side of
   trades. Every limit of the ark is its server's own, read from its `info` at each open and each
   sync, never written into the page: a board carries at most the server's largest coin
@@ -90,7 +90,7 @@ Protocol-level documentation (anchoring, proof of stake, the open fee market) li
   signatures (a challenge or a document hash)
 - Classic signed messages over a wallet address key, in the format `verifymessage` accepts,
   and, from the same Sign tab, a message signed with the staking key, which is how a site
-  that reads your stake -- Levo -- signs you in: paste its message, sign, paste the signature back
+  that reads your stake (Levo) signs you in: paste its message, sign, paste the signature back
 - QR scanning for addresses (live camera on https, photo upload elsewhere)
 - A mode setting, kept for each wallet: user mode (one figure per asset, and the wallet
   chooses how value moves) by default, in which the wallet holds its Sequentia assets in the
@@ -103,8 +103,8 @@ Protocol-level documentation (anchoring, proof of stake, the open fee market) li
 Experimental, and said so in the app:
 
 - The **Instant (Lightning)** trade rails. The client code is complete and enabled on the live
-  page, but it depends on a hosted SeqLN LSP demo backend with an interim shared bearer token.
-  See [Lightning](#lightning-experimental) below for an honest description.
+  page, but it depends on a hosted SeqLN LSP demo backend with a shared bearer token;
+  the [Lightning](#lightning-experimental) section below explains what that means.
 - Resting **BTC limit orders** that must outlive the tab. Bitcoin has no covenants, so a
   resting on-chain-BTC order either stays a native-BTC HTLC served by your own browser while
   the tab is open, or (the default, "keep resting while offline") is pegged into SBTC through
@@ -170,8 +170,8 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   Sequentia is transparent by default and confidentiality is opt-in (**Show blinded address** in
   developer mode, the **Confidential** switch under the receive code in default mode).
   **Show xpub** (developer mode) reveals the
-  account key for a watch-only import — one key for both chains, since they share the
-  `m/84'/1'/0'` account — as the extended public key
+  account key for a watch-only import (one key for both chains, since they share the
+  `m/84'/1'/0'` account) as the extended public key
   (`[fingerprint/84h/1h/0h]tpub...`) or as an importable descriptor pair, receive and change,
   in either the `wpkh(...)` form that matches this wallet's addresses or the legacy `pkh(...)`
   form that `verifymessage` uses. A separate panel appears for OpenAMP restricted-asset
@@ -242,7 +242,7 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   never stand in for a spend authorization; and a classic message signed with the key behind
   one of the wallet's own addresses, which proves that address is yours to anyone with a node.
   The classic one is the "Bitcoin Signed Message" format, so `verifymessage` checks it on
-  Sequentia and on Bitcoin alike — against the legacy form of the address, the only form that
+  Sequentia and on Bitcoin alike, against the legacy form of the address, the only form that
   RPC accepts.
 - **Settings**: the mode, backend endpoints, network, the policy asset id, reveal-phrase,
   and remove-wallet.
@@ -1168,13 +1168,13 @@ context from `index.html`).
   browser. Transactions are signed locally; servers see only signed transactions, sealed swap
   messages, or (for Lightning) individual signature requests approved by the on-device signer.
 - **The phrase is stored in plaintext `localStorage`** so the wallet reopens without re-typing
-  it. There is no passphrase encryption yet. Anyone with access to your browser profile can
+  it. There is no passphrase encryption. Anyone with access to your browser profile can
   read it. Do not use this wallet pattern for real value; this is testnet proof-of-concept
   software.
 - The swap handshakes are end-to-end encrypted (ECDH + AES-256-GCM) so the relay cannot read
   or tamper with them, and offer signatures are verified client-side against the maker key in
   the signed offer, not against anything the relay claims.
-- The Lightning demo backend uses an interim shared bearer token; treat the Lightning rails as
+- The Lightning demo backend uses a shared bearer token; treat the Lightning rails as
   a demo. Custody still does not depend on that token (the hosted nodes are keyless).
 - No warranty. Testnet only.
 
