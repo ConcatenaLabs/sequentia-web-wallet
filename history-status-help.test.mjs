@@ -26,7 +26,7 @@ test('the rows show their status words through statusHelp', () => {
   for (const site of [
     "statusHelp(null, a.kind==='coming_back' ? DEFAULT_WORDS.rowComingBack : DEFAULT_WORDS.rowArriving)",
     "statusHelp('sub unconf', DEFAULT_WORDS.rowArriving+' · '+DEFAULT_WORDS.arrivingSoon)",
-    "statusHelp('kind','Dropped by the network",
+    "statusHelp('kind', spendingWords(replacedBy.get(txid)",
     'mid.appendChild(statusHelp(null, head));',
     'else statusInto(d, t);',
   ]) assert.ok(html.includes(site), site);
