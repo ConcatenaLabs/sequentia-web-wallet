@@ -23,8 +23,9 @@
 //  - a send that should be applied, is not, and a node still holds in its mempool is FORGOTTEN.
 // After every sync the oracle is checked. Each case has a wallet and a payee of its own.
 //
-//   SEQUENTIA_BIN=<dir> node tooling/replay-regtest.mjs <workdir>
-//   PAGE_REF=<commit> runs the page's code of that commit (main: origin/main); PAGE_DIR, PKG_DIR,
+//   SEQUENTIA_BIN=<dir> PKG_DIR=<kit package dir> node tooling/replay-regtest.mjs <workdir>
+//   The first line printed names the package (both files' sha256) and the node's version.
+//   PAGE_REF=<commit> runs the page's code of that commit (main: origin/main); PAGE_DIR,
 //   SHIM point elsewhere; CASES=a,b,... (see the default list; COST runs when named,
 //   COST_TXS sets COST's wallet size); PORT_BASE (29100): nine ports.
 //   FIXTURE=<file> (case FX) writes real transactions with the node's decode of each.
@@ -34,15 +35,23 @@ import { pathToFileURL, fileURLToPath } from 'node:url'
 import { spawn, execFileSync } from 'node:child_process'
 import http from 'node:http'
 import vm from 'node:vm'
+import { createHash } from 'node:crypto'
 
 const BIN = process.env.SEQUENTIA_BIN
-if (!BIN || !process.argv[2]) { console.log('skipped: set SEQUENTIA_BIN and give a work directory'); process.exit(0) }
+if (!BIN || !process.argv[2]) { console.log('skipped: set SEQUENTIA_BIN and PKG_DIR and give a work directory'); process.exit(0) }
+// The kit package is named, never assumed: the page runs on a released one.
+if (!process.env.PKG_DIR) { console.log('PKG_DIR is required: the kit package (lwk_wasm.js and lwk_wasm_bg.wasm) to run on'); process.exit(2) }
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const workdir = process.argv[2]
 mkdirSync(workdir, { recursive: true })
 let PAGE = resolve(process.env.PAGE_DIR || ROOT)
 if (process.env.PAGE_REF) { PAGE = join(workdir, 'page-' + process.env.PAGE_REF.replace(/[^0-9A-Za-z]/g, '')); mkdirSync(PAGE, { recursive: true }); execFileSync('sh', ['-c', `git -C '${ROOT}' archive '${process.env.PAGE_REF}' | tar -x -C '${PAGE}'`]) }
-const PKG = resolve(process.env.PKG_DIR || join(ROOT, 'pkg'))
+const PKG = resolve(process.env.PKG_DIR)
+{
+  const sha = (f) => createHash('sha256').update(readFileSync(join(PKG, f))).digest('hex')
+  const ver = String(execFileSync(join(BIN, 'sequentiad'), ['-version'])).split('\n')[0].trim()
+  console.log(`kit ${PKG}: lwk_wasm_bg.wasm sha256 ${sha('lwk_wasm_bg.wasm')}, lwk_wasm.js sha256 ${sha('lwk_wasm.js')}; node ${ver}`)
+}
 // Main's page, for case FL: MAIN_DIR, else origin/main unpacked here.
 let MAIN_DIR = process.env.MAIN_DIR || null
 const { startEsploraShim } = await import(pathToFileURL(resolve(process.env.SHIM || join(ROOT, 'tooling/esplora-shim.mjs'))).href)
@@ -186,7 +195,7 @@ try {
     vm.createContext(sb)
     const opt = (sig) => (has(sig) ? fn(sig) : '')
     const opt1 = (sig) => (has(sig) ? line1(sig) : '')
-    vm.runInContext(line1('const _ownTxRing') + opt1('const _replayChange') + opt1('let _replayCache') + opt('function keepChange(') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') + opt('function replayCached(') + opt('function notAppliedNow(') + opt('function replayRowAmounts(') +
+    vm.runInContext(line1('const _ownTxRing') + opt1('const _replayChange') + opt1('let _replayCache') + opt('function keepChange(') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') + opt('async function spenderGone(') + opt('function replayCached(') + opt('function notAppliedNow(') + opt('function replayRowAmounts(') +
       opt('function spendingWords(') + opt('function ownKindOf(') + opt('function parentWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
       'async function __afterScan(update){\n' + syncBlock + '\n}\n' +
       'this.P = { noteOwnTx, reapplyOwnTxs, whyWaiting, __afterScan, rebuildAfterReorg, ring: () => _ownTxRing, rebuiltFor: () => (typeof _rebuiltFor === "undefined" ? null : [..._rebuiltFor]),' +
@@ -683,12 +692,14 @@ try {
   }
 
 
-  // GAP: past its derivation gap a wallet object made afresh from the descriptor does not recognise
-  // a self-send's outputs. History's row for a send the replay does not apply takes its figures from
-  // the wallet's own net change for it (index.html noteOwnTx: the signed set's details), which must
-  // be what the wallet itself counts for that send once it holds it.
+  // GAP: a self-send past the wallet's derivation gap (addresses 1 to 30 used, the self-send to 31).
+  // History's row for a send the replay leaves out takes its figures from the wallet's own net change
+  // for it, as the page keeps it (index.html noteOwnTx: the signed set's details where the kit reads
+  // them; keepChange and the replay's apply: applyTransaction's answer). Whatever path the kit allows,
+  // the row must be the wallet's own count of the send once held, or say it is not known: never
+  // another direction or amount. A wallet object made afresh recognises none of its outputs.
   if (CASES.has('GAP')) {
-    console.log('\n-- GAP. sends to the wallet\'s own addresses 1 to 30, then a self-send to 31: the row\'s figures come from the wallet\'s own recognition')
+    console.log('\n-- GAP. sends to the wallet\'s own addresses 1 to 30, then a self-send to 31: the row\'s figures, by the page\'s own path')
     const c = await newCase([50]); await resetE()
     const pg = page(c.ph, c.payee); await pg.sync()
     const at = (k) => pg.sb.wollet.address(k).address().toUnconfidential().toString()
@@ -697,22 +708,22 @@ try {
       if (k % 10 === 0) { await mine(1); await pg.sync() }
     }
     await mine(1); await pg.sync()
-    const self = at(31)
     note(`the wallet's next address index after them: ${pg.sb.wollet.address(null).index()}; the self-send pays index 31`)
-    const fin = pg.build(2_000_000, { to: self }); const S = fin.extractTx(); const hex = S.toString()
-    const signed = pg.sb.wollet.psetDetails(fin).balance().balances().toJSON()
+    const fin = pg.build(2_000_000, { to: at(31) }); const S = fin.extractTx(); const hex = S.toString(); const sid = S.txid().toString()
+    let details = null
+    try { details = pg.sb.wollet.psetDetails(fin).balance().balances().toJSON() } catch (e) { details = 'refused: ' + String(e.message || e).slice(0, 60) }
     const fresh = new lwk.Wollet(network, pg.d.signer.wpkhSlip77Descriptor())
     fresh.applyTransaction(new lwk.Transaction(hex))
-    note(`a fresh wallet object recognises ${fresh.utxos().length} of its ${ej('decoderawtransaction', hex).vout.length} outputs`)
+    note(`the kit's signed-set details: ${JSON.stringify(details)}; a fresh wallet object recognises ${fresh.utxos().length} of the ${ej('decoderawtransaction', hex).vout.length} outputs`)
     await pg.send(fin); await pg.sync()
-    const held = pg.sb.wollet.transactions().find((t) => t.txid().toString() === S.txid().toString())
+    const held = pg.sb.wollet.transactions().find((t) => t.txid().toString() === sid)
     const counted = held ? held.balance().toJSON() : null
-    note(`the signed set's change ${JSON.stringify(signed)}; the wallet's own count once held ${JSON.stringify(counted)}`)
-    ok(counted && JSON.stringify(signed) === JSON.stringify(counted), '  the row\'s figures are what the wallet counts for the send once it holds it')
-    const kept = pg.P.replayChange && pg.P.replayChange.get(S.txid().toString())
-    ok(kept && JSON.stringify(kept) === JSON.stringify(signed), '  the page kept that change when it noted the send')
-    const row = own.rowFigures(hex, signed)
-    ok(row.readable && row.known && row.self && row.out.length === 0, '  the row: a payment to the wallet itself, only the fee leaves it')
+    const kept = pg.P.replayChange ? pg.P.replayChange.get(sid) || null : null
+    const row = own.rowFigures(hex, kept)
+    note(`the page kept ${JSON.stringify(kept)}; the wallet's own count once held ${JSON.stringify(counted)}; the row ${JSON.stringify(row)}`)
+    ok(!row.known || JSON.stringify(kept) === JSON.stringify(counted), '  what the page keeps for the row is the wallet\'s own count of the send, or nothing')
+    ok(row.readable && (!row.known || (row.self && row.out.length === 0 && row.in.length === 0)), '  the row: a payment to the wallet itself, or "not known here"; never OUT or IN')
+    if (row.known) ok(row.fee && row.fee.atoms === String(-BigInt(Object.values(counted)[0])), '  its fee is the fee the wallet paid')
   }
 
   // COST: what the replay costs each paint of the balance and of History on a wallet holding

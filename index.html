@@ -4393,10 +4393,16 @@ function noteOwnTx(finalized){
     if (_ownTxRing.some(e => e.hex === hex)) return;   // noted already
     _ownTxRing.push({ hex, at: Date.now() });
     while (_ownTxRing.length > 32) _ownTxRing.shift();
-    // The wallet's own net change for it, from the signed set (a send built here): what its row in
-    // History shows should the replay not apply it.
+    // The wallet's own net change for it: what its row in History shows should the replay not apply
+    // it. From the signed set (a send built here) where the kit reads it (it refuses a set with an
+    // output in the clear); else from the wallet's own count of the transaction where it holds it
+    // already (a send applied before it is noted); else the replay's apply keeps it (reapplyOwnTxs).
+    const id = tx.txid().toString();
     if (finalized && typeof finalized.extractTx === 'function'){
-      try{ storeChange(_replayChange, tx.txid().toString(), wollet.psetDetails(finalized).balance().balances().toJSON()); }catch{}
+      try{ storeChange(_replayChange, id, wollet.psetDetails(finalized).balance().balances().toJSON()); }catch{}
+    }
+    if (!Object.keys(_replayChange.get(id) || {}).length){
+      try{ const h = wollet.transactions().find(t => t.txid().toString() === id); if (h) storeChange(_replayChange, id, h.balance().toJSON()); }catch{}
     }
   } catch {}
 }
@@ -4412,6 +4418,15 @@ function keepChange(tx, balance){ try{ if(balance && balance.toJSON) storeChange
 function reapplyOwnTxs(w = wollet){ reapplyUnseen(w, _ownTxRing, (hex) => new Transaction(hex), Date.now(), undefined, (id, change) => storeChange(_replayChange, id, change)); _replayCache = null; }
 // The replay read against the wallet now: nothing is applied. Null when it could not be read.
 function replayView(){ try{ return replayNow(wollet, _ownTxRing, (hex) => new Transaction(hex)); }catch{ return null; } }
+// The spender, in no block, of one of our sends the replay leaves out that the explorer no longer
+// shows (404 on /tx/<id>), or null: one request per such spender, only after a sync with no update.
+async function spenderGone(){
+  const rv = replayView(); if(!rv) return null;
+  for(const id of new Set(rv.plan.filter(q => q.why==='spent' && q.byHeight==null && q.by).map(q => q.by))){
+    try{ const r = await fetch(ESPLORA+'/tx/'+id, { cache:'no-store' }); if(r.status===404) return id; }catch{}
+  }
+  return null;
+}
 // What the paints read, computed at the first paint after each sync, send or swap of the wallet (each
 // empties it), and again once the earliest send in it is past its hour: the replay's plan, the sends
 // it does not apply, and each one's row figures (own-txs.js rowFigures). A replay that cannot be read
@@ -8247,15 +8262,29 @@ async function _syncImpl(){
         if(update && update.refused) throw update.refused;
         _replayCache = null;   // what the paints read is computed again once, after this sync
         if(update){ wollet.applyUpdate(update); try { reapplyOwnTxs(); } catch {} }   // re-apply own broadcasts the scan may predate
+        // SWK #119: the kit answers no update when the only change is a transaction that left, or one
+        // whose bytes the wallet already has coming back (it counts new bytes, not a new place in the
+        // history). So while one of our sends is left out against a spender in no block, a sync with no
+        // update asks the explorer for that spender; where it no longer shows it, the wallet is read
+        // again from empty, and that read decides, as every scan does.
+        if(!update){
+          const gone = await spenderGone();
+          if(gone){
+            console.warn('[sync] a transaction the wallet holds is no longer at the explorer ('+gone.slice(0,8)+'…): reading the wallet again from empty');
+            try{ await rebuildFromEmpty(); }catch(e){ if(isStaleTipError(e)) throw e; console.warn('[sync] the read from empty did not finish; the next sync tries again:', e?.message??e); }
+          }
+        }
         // SWK #118: when a scan takes away a transaction (a send another one replaced), the kit counts
         // its coins as unspent again even when a transaction the wallet holds spends them. Checked at
         // every sync, an update or not (a wallet the page cached with such a coin is read again at its
         // first sync); a cause no complete read from empty has left behind makes the wallet be read again.
-        const causes = doubleCountCauses(wollet, _ownTxRing, (hex) => new Transaction(hex));
+        // A wallet that cannot be read now (own-txs.js heldView throws) skips this step until the next sync.
+        let causes = null;
+        try{ causes = doubleCountCauses(wollet, _ownTxRing, (hex) => new Transaction(hex)); }catch(e){ console.warn('[sync] the wallet could not be read for coins counted twice; the next sync checks again:', e?.message??e); }
         // Only causes of coins counted twice now are kept: one whose coin is no longer counted twice,
         // or whose spenders changed, is dropped at this sync.
-        for(const c of [..._rebuiltFor]) if(!causes.includes(c)) _rebuiltFor.delete(c);
-        if(causes.some((c) => !_rebuiltFor.has(c))){
+        if(causes) for(const c of [..._rebuiltFor]) if(!causes.includes(c)) _rebuiltFor.delete(c);
+        if(causes && causes.some((c) => !_rebuiltFor.has(c))){
           console.warn('[sync] coins counted unspent that the wallet spends, reading the wallet again from empty:', causes);
           try{
             await rebuildFromEmpty();
@@ -11593,7 +11622,8 @@ function renderHistory(){
     mid.appendChild(el('div','sub unconf','unconfirmed'));
     mid.appendChild(statusHelp('kind', q.why==='parent' ? parentWords(q, rv.plan) : spendingWords(q.by, q.why==='spent' ? q.byHeight : null, ownKind(q))));
     if(dir==='SWAP') mid.appendChild(el('div','kind', swapLine(legs)));
-    else if(dir==='SELF') mid.appendChild(el('div','kind','To yourself: only the fee left the wallet'));
+    // "only the fee" only when this wallet paid one; a payment to oneself whose fee it did not pay moved nothing.
+    else if(dir==='SELF') mid.appendChild(el('div','kind', p.fee && BigInt(p.fee.atoms) > 0n ? 'To yourself: only the fee left the wallet' : 'To yourself: nothing left the wallet'));
     if(!p.readable) mid.appendChild(el('div','sub','What it pays cannot be read here.'));
     else if(!p.known) mid.appendChild(el('div','sub', p.fee ? 'What it pays is not known here; its fee is shown.' : 'What it pays is not known here.'));
     item.appendChild(mid);

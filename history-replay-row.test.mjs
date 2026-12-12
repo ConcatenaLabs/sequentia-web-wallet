@@ -28,7 +28,10 @@ test('a row\'s badge and words come from the wallet\'s own figures: SWAP, OUT, I
   assert.match(draw, /const dir = !p\.known \? 'SENT' : p\.self \? 'SELF' : p\.out\.length && p\.in\.length \? 'SWAP' : p\.in\.length \? 'IN' : 'OUT';/)
   // A trade's line and a payment to oneself's line, in the words of a held row.
   assert.match(draw, /if\(dir==='SWAP'\) mid\.appendChild\(el\('div','kind', swapLine\(legs\)\)\);/)
-  assert.match(draw, /else if\(dir==='SELF'\) mid\.appendChild\(el\('div','kind','To yourself: only the fee left the wallet'\)\);/)
+  assert.match(draw, /else if\(dir==='SELF'\) mid\.appendChild\(el\('div','kind', p\.fee && BigInt\(p\.fee\.atoms\) > 0n \? 'To yourself: only the fee left the wallet' : 'To yourself: nothing left the wallet'\)\);/)
+  // Each badge in its held row's colour, and every leg in and out among the row's assets.
+  assert.match(draw, /item\.appendChild\(el\('span','badge dir '\+\(dir==='OUT'\?'b-out':dir==='IN'\?'b-in':dir==='SWAP'\?'b-swap':'b-iss'\), dir\)\);/)
+  assert.match(draw, /tagRow\(item, 0, p\.readable \? \[\.\.\.legs\.map\(l=>l\.hex\), p\.fee && p\.fee\.hex\] : \[\]\);/)
   assert.ok(html.includes("if(type==='self' && !k) mid.appendChild(el('div','kind','To yourself: only the fee left the wallet'));"), 'the held row uses the same words')
   assert.ok(html.includes("if(type==='swap') mid.appendChild(el('div','kind', swapLine(r.legs)));"), 'the held row uses the same line')
   // The legs in and out, signed as a held row's legs are.
@@ -80,6 +83,14 @@ test('a second note of the same send empties what the paints read', () => {
   assert.equal(sb.cache(), null)
 })
 
+test('the cache is read again when its EARLIEST send passes its hour, not its latest', () => {
+  let clock = 1_000_000
+  const ring = [{ hex: '00', at: clock }, { hex: '01', at: clock + 30 * 60_000 }]
+  const sb = pageReplay({ ring, now: () => clock, view: () => ({ entries: [{ id: 'a', hex: '00' }], plan: [{ id: 'a', why: 'spent', by: 'z' }] }) })
+  sb.rc(); clock += OWN_TX_MAX_AGE_MS; sb.rc()
+  assert.equal(sb.calls(), 2, 'the first send is an hour old: read again')
+})
+
 test('a send past its hour is not painted from the cache: it is read again then', () => {
   let clock = 1_000_000
   const ring = [{ hex: '00', at: clock }]
@@ -98,7 +109,7 @@ test('the stored change follows storeChange: an empty answer never replaces the 
   sb.keep(tx, { toJSON: () => ({}) })
   assert.deepEqual(change.get('t'), { x: '-9' })
   assert.match(html, /\(id, change\) => storeChange\(_replayChange, id, change\)/)
-  assert.match(fn1('function noteOwnTx('), /storeChange\(_replayChange, tx\.txid\(\)\.toString\(\), wollet\.psetDetails\(finalized\)\.balance\(\)\.balances\(\)\.toJSON\(\)\)/)
+  assert.match(fn1('function noteOwnTx('), /storeChange\(_replayChange, id, wollet\.psetDetails\(finalized\)\.balance\(\)\.balances\(\)\.toJSON\(\)\)/)
   assert.doesNotMatch(html, /_replayChange\.set\(/)
 })
 
@@ -145,4 +156,21 @@ test('the balance leaves a pending send the replay does not apply out of its pen
   assert.deepEqual([...sb.na()].sort(), ['a', 'd', 'e'])
   const bal = fn1('function renderBalance(')
   assert.match(bal, /const na=notAppliedNow\(\), pend=livePending\(\)\.filter\(p => !na\.has\(p\.txid\)\);/)
+})
+
+test('a send noted after it was applied keeps the wallet\'s own count of it when the kit refuses the signed set\'s details', () => {
+  const change = new Map()
+  const sb = pageReplay({ change, view: () => ({ entries: [], plan: [] }) })
+  const id = 'f'.repeat(64)
+  const fin = { extractTx: () => fin, toString: () => 'ab', txid: () => ({ toString: () => id }) }
+  // The kit refuses the details (an output in the clear); the wallet holds the send already.
+  sb.wollet = { psetDetails: () => { throw new Error('Output #0 is not blinded') },
+    transactions: () => [{ txid: () => ({ toString: () => id }), balance: () => ({ toJSON: () => ({ x: '-652' }) }) }] }
+  vm.runInContext('wollet = this.wollet', sb)
+  sb.note(fin)
+  assert.deepEqual(change.get(id), { x: '-652' })
+  // Not held: nothing kept here (the replay's apply keeps it later).
+  const other = 'e'.repeat(64)
+  sb.note({ extractTx: () => null, toString: () => 'cd', txid: () => ({ toString: () => other }) })
+  assert.equal(change.has(other), false)
 })
