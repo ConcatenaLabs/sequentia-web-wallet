@@ -24,7 +24,7 @@ const page = () => {
 test('the guard\'s text is the sync\'s, whole', () => {
   assert.ok(from > 0 && to > from)
   assert.match(guard, /for\(const c of \[\.\.\._rebuiltFor\]\) if\(!causes\.includes\(c\)\) _rebuiltFor\.delete\(c\);/)
-  assert.doesNotMatch(guard, /_rebuiltFor\.clear\(\)/)
+  assert.match(guard, /_rebuiltFor\.clear\(\); for\(const c of after\) _rebuiltFor\.add\(c\);/)
 })
 
 test('a cause a read left behind is not read for again while its coin stays counted twice with the same spenders', async () => {
@@ -60,4 +60,13 @@ test('a read that cures the coin keeps nothing; a read that throws adds nothing'
   await p.sync(); assert.equal(p.reads, 1); assert.deepEqual([...p._rebuiltFor], [])
   p.rebuildFromEmpty = async () => { p.reads++; throw new Error('cut') }
   await p.sync(); assert.equal(p.reads, 2); assert.deepEqual([...p._rebuiltFor], [])
+})
+
+test('after a read from empty the guard holds exactly the causes it left: one the read cured is not kept', async () => {
+  const p = page()
+  p.now = ['A|t1']; p.after = ['A|t1']
+  await p.sync(); assert.deepEqual([...p._rebuiltFor], ['A|t1'])
+  // A new cause comes; the read it starts cures A and leaves B.
+  p.now = ['A|t1', 'B|t2']; p.after = ['B|t2']
+  await p.sync(); assert.equal(p.reads, 2); assert.deepEqual([...p._rebuiltFor], ['B|t2'])
 })

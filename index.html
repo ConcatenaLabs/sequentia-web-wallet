@@ -1614,7 +1614,7 @@
       <div class="card faq" id="faqHistory">
         <label class="lbl">Your payments in History</label>
         <details id="faq-replaced"><summary>What do "Another transaction is spending the same coins" and "Replaced by" mean?</summary>
-          <p>A payment and another transaction spend the same coins: a payment made from another device with this wallet, or another payment of your own (a fee bump, a replacement). Only one of them can go into a block. While neither is in a block, the row says <b>Another transaction is spending the same coins</b>, or, for one of your own payments, <b>Your faster payment</b> (its fee bump), <b>Your new payment</b> (a replacement), <b>Your later payment</b> or <b>Your earlier payment</b> <b>is spending the same coins</b>, and names it. A payment built on one of these says whose coins are being spent. From the next sync the balance counts only one of them: the one the explorer shows. Of your own payments the explorer shows none of, it takes the newest first: it counts a payment when no payment it already counts is spending any of its coins, and when the payments of yours it is built on can be counted with it by the same test, and are; a payment it cannot count is left out, with every payment built on it. The row of a payment left out shows what it takes from your balance, as this wallet counted it when the payment was made; where that is not known here, it shows the fee and says so. Once a block holds the other one, the row says <b>Replaced by</b> it, <i>in a block</i>. The balance follows the blocks: if the other one is gone without going into a block, or a Bitcoin reorganisation takes its block back, this payment counts again once the explorer shows it, or before that while this page still holds its copy (for an hour after it was made, until the page is reloaded).</p>
+          <p>A payment and another transaction spend the same coins: a payment made from another device with this wallet, or another payment of your own (a fee bump, a replacement). Only one of them can go into a block. While neither is in a block, the row says <b>Another transaction is spending the same coins</b>, or, for one of your own payments, <b>Your faster payment</b> (its fee bump), <b>Your new payment</b> (a replacement), <b>Your later payment</b> or <b>Your earlier payment</b> <b>is spending the same coins</b>, and names it. A payment built on one of these says whose coins are being spent. From the next sync the balance counts only one of them: the one the explorer shows. Of your own payments the explorer shows none of, it takes the newest first: it counts a payment when no payment it already counts is spending any of its coins, and when the payments of yours it is built on can be counted with it by the same test, and are; a payment it cannot count is left out, with every payment built on it. The row of a payment left out shows what it takes from your balance and what it brings in, as this wallet counted it when the payment was made; where that is not known here, it says so, and shows the fee where it can read it. Once a block holds the other one, the row says <b>Replaced by</b> it, <i>in a block</i>. The balance follows the blocks: if the other one is gone without going into a block, or a Bitcoin reorganisation takes its block back, this payment counts again once the explorer shows it, or before that while this page still holds its copy (for an hour after it was made, until the page is reloaded).</p>
           <p>A payment the explorer does not show stays <b>Waiting for a block</b>: the explorer can be behind, or the server it reads from can have lost a payment that others still hold, and a block can still take it in. Do not make the same payment again another way while the first may still go into a block: both could.</p>
         </details>
         <details id="faq-st-arriving"><summary>What does Arriving mean?</summary>
@@ -1945,7 +1945,7 @@ import { composerState, setComposerRail, canonicalPair } from './swap.js';
 import { mountPageApi } from './wallet-api.js';
 import { mountContracts } from './contracts.js';
 import { watchTips } from './tip-watch.js';
-import { reapplyUnseen, replayNow, doubleCountCauses, rowFigures } from './own-txs.js';
+import { reapplyUnseen, replayNow, doubleCountCauses, rowFigures, storeChange, OWN_TX_MAX_AGE_MS } from './own-txs.js';
 import { watchInvoicePaid } from './ln-invoice-watch.js';
 
 const ESPLORA = location.origin + '/api';
@@ -4385,6 +4385,7 @@ const _ownTxRing = [];   // [{hex, at}]
 // replacement paying no more). Every caller goes through this.
 function ownTx(x){ return (x && typeof x.extractTx === 'function') ? x.extractTx() : x; }
 function noteOwnTx(finalized){
+  _replayCache = null;   // whatever follows, the paints read the replay again
   try {
     const tx = ownTx(finalized);
     const hex = tx && tx.toString ? String(tx.toString()) : null;
@@ -4395,33 +4396,37 @@ function noteOwnTx(finalized){
     // The wallet's own net change for it, from the signed set (a send built here): what its row in
     // History shows should the replay not apply it.
     if (finalized && typeof finalized.extractTx === 'function'){
-      try{ _replayChange.set(tx.txid().toString(), wollet.psetDetails(finalized).balance().balances().toJSON()); }catch{}
+      try{ storeChange(_replayChange, tx.txid().toString(), wollet.psetDetails(finalized).balance().balances().toJSON()); }catch{}
     }
   } catch {}
-  _replayCache = null;
 }
-// Each send of the replay's net change for the wallet (per asset, fee included), as the wallet itself
-// recognises its outputs: from the signed set when the send is made here, and from applyTransaction
-// whenever the replay applies it. Read only to draw the row of a send that is not applied.
+// Each send of the replay's net change for the wallet (asset id -> signed amount, fee included), as
+// the wallet itself recognises its outputs: from the signed set when the send is made here, and from
+// applyTransaction whenever the page or the replay applies it. A change with no entry never replaces
+// one with entries (own-txs.js storeChange). Read only to draw the row of a send that is not applied.
 const _replayChange = new Map();
 // A send applied here directly: applyTransaction's answer is the wallet's net change for it.
-function keepChange(tx, balance){ try{ if(balance && balance.toJSON) _replayChange.set(tx.txid().toString(), balance.toJSON()); }catch{} }
+function keepChange(tx, balance){ try{ if(balance && balance.toJSON) storeChange(_replayChange, tx.txid().toString(), balance.toJSON()); }catch{} }
 // Only those the scan has not returned, and none whose coin another transaction the wallet holds
 // spends (own-txs.js replayPlan says why). `w` is the wallet to apply them to.
-function reapplyOwnTxs(w = wollet){ reapplyUnseen(w, _ownTxRing, (hex) => new Transaction(hex), Date.now(), undefined, (id, change) => { if(change) _replayChange.set(id, change); }); _replayCache = null; }
-// The replay read against the wallet now: nothing is applied.
-function replayView(){ try{ return replayNow(wollet, _ownTxRing, (hex) => new Transaction(hex)); }catch{ return { entries: [], plan: [] }; } }
-// What the paints read, computed once after each sync and each send (both empty it): the replay's
-// plan, the sends it does not apply, and each one's row figures (own-txs.js rowFigures).
+function reapplyOwnTxs(w = wollet){ reapplyUnseen(w, _ownTxRing, (hex) => new Transaction(hex), Date.now(), undefined, (id, change) => storeChange(_replayChange, id, change)); _replayCache = null; }
+// The replay read against the wallet now: nothing is applied. Null when it could not be read.
+function replayView(){ try{ return replayNow(wollet, _ownTxRing, (hex) => new Transaction(hex)); }catch{ return null; } }
+// What the paints read, computed at the first paint after each sync, send or swap of the wallet (each
+// empties it), and again once the earliest send in it is past its hour: the replay's plan, the sends
+// it does not apply, and each one's row figures (own-txs.js rowFigures). A replay that cannot be read
+// is neither kept nor used to drop a stored change: the next paint reads it again.
 let _replayCache = null;
 function replayCached(){
-  if(_replayCache) return _replayCache;
+  if(_replayCache && Date.now() < _replayCache.until) return _replayCache;
   const rv = replayView();
+  if(!rv) return { rv: { entries: [], plan: [] }, unapplied: [], ids: new Set(), rows: new Map() };
   const unapplied = rv.plan.filter(q => q.why==='spent' || q.why==='replay' || q.why==='parent');
   const ids = new Set(rv.entries.map(e => e.id));
   for(const k of [..._replayChange.keys()]) if(!ids.has(k)) _replayChange.delete(k);
   const rows = new Map(unapplied.map(q => [q.id, rowFigures((rv.entries.find(e => e.id===q.id) || {}).hex, _replayChange.get(q.id) || null)]));
-  return (_replayCache = { rv, unapplied, ids: new Set(unapplied.map(q => q.id)), rows });
+  const until = _ownTxRing.length ? Math.min(..._ownTxRing.map(e => e.at)) + OWN_TX_MAX_AGE_MS : Infinity;
+  return (_replayCache = { rv, unapplied, ids: new Set(unapplied.map(q => q.id)), rows, until });
 }
 // SINGLE-FILE QUEUE for the shared wasm objects (wollet + esplora client). wasm-bindgen
 // forbids re-entrant mutable use of one object ("recursive use of an object detected which
@@ -8254,7 +8259,9 @@ async function _syncImpl(){
           console.warn('[sync] coins counted unspent that the wallet spends, reading the wallet again from empty:', causes);
           try{
             await rebuildFromEmpty();
-            for(const c of doubleCountCauses(wollet, _ownTxRing, (hex) => new Transaction(hex))) _rebuiltFor.add(c);
+            // Exactly the causes the read left behind: one it cured is not kept.
+            const after = doubleCountCauses(wollet, _ownTxRing, (hex) => new Transaction(hex));
+            _rebuiltFor.clear(); for(const c of after) _rebuiltFor.add(c);
           }catch(e){
             if(isStaleTipError(e)) throw e;
             console.warn('[sync] the read from empty did not finish; the next sync tries again:', e?.message??e);
@@ -11575,19 +11582,24 @@ function renderHistory(){
   }
   for(const q of unapplied.slice().reverse()){
     const p = rc.rows.get(q.id) || { readable: false };
-    // SELF or OUT only when the wallet's own figures for it are known; else a neutral SENT.
-    const dir = p.known ? (p.self ? 'SELF' : 'OUT') : 'SENT';
+    // The words and badges of a held row, from the wallet's own figures for it: SWAP and its line
+    // when something leaves and something comes in, OUT, IN, SELF; a neutral SENT when not known.
+    const legs = p.known ? [...p.out.map(o=>({ hex:o.hex, atoms:'-'+o.atoms, out:true })), ...p.in.map(o=>({ hex:o.hex, atoms:o.atoms, out:false }))] : [];
+    const dir = !p.known ? 'SENT' : p.self ? 'SELF' : p.out.length && p.in.length ? 'SWAP' : p.in.length ? 'IN' : 'OUT';
     const item=el('div','item');
-    item.appendChild(el('span','badge dir '+(dir==='OUT'?'b-out':'b-iss'), dir));
+    item.appendChild(el('span','badge dir '+(dir==='OUT'?'b-out':dir==='IN'?'b-in':dir==='SWAP'?'b-swap':'b-iss'), dir));
     const mid=el('div','grow');
     { const _d=el('div'); _d.appendChild(txLink('/explorer/tx/'+q.id, q.id.slice(0,20)+'…')); mid.appendChild(_d); }
     mid.appendChild(el('div','sub unconf','unconfirmed'));
     mid.appendChild(statusHelp('kind', q.why==='parent' ? parentWords(q, rv.plan) : spendingWords(q.by, q.why==='spent' ? q.byHeight : null, ownKind(q))));
+    if(dir==='SWAP') mid.appendChild(el('div','kind', swapLine(legs)));
+    else if(dir==='SELF') mid.appendChild(el('div','kind','To yourself: only the fee left the wallet'));
     if(!p.readable) mid.appendChild(el('div','sub','What it pays cannot be read here.'));
-    else if(!p.known) mid.appendChild(el('div','sub','What it pays is not known here; its fee is shown.'));
+    else if(!p.known) mid.appendChild(el('div','sub', p.fee ? 'What it pays is not known here; its fee is shown.' : 'What it pays is not known here.'));
     item.appendChild(mid);
-    if(p.readable) item.appendChild(histAmounts(p.known ? p.out.map(o=>({ hex:o.hex, atoms:o.atoms, out:true })) : [], p.fee ? [p.fee] : [], { out:true }));
-    tagRow(item, 0, p.readable ? [...(p.out || []).map(o=>o.hex), p.fee && p.fee.hex] : []);
+    // "zero fee" only where the fee is read and is zero.
+    if(p.readable) item.appendChild(histAmounts(legs, p.fee ? [p.fee] : [], { out: !!p.fee }));
+    tagRow(item, 0, p.readable ? [...legs.map(l=>l.hex), p.fee && p.fee.hex] : []);
     list.appendChild(item);
   }
   // A speed-up is drawn right under the transaction it speeds up; a transaction a bump or replace
