@@ -75,10 +75,10 @@ export function walletInputs (t) {
   } catch { return [] }
 }
 // What the wallet holds, for replayPlan: each transaction's id, its block height (null in no block)
-// and the wallet's coins it spends. Empty when it cannot say.
+// and the wallet's coins it spends. A wallet that cannot be read throws: an empty answer would read
+// as a wallet that holds nothing, and the replay would apply over what it does hold.
 export function heldView (wollet) {
-  let txs = []
-  try { txs = wollet.transactions() } catch { return [] }
+  const txs = wollet.transactions()
   const out = []
   for (const t of txs) {
     let id = null; try { id = t.txid().toString() } catch { continue }
@@ -159,9 +159,13 @@ export function replayPlan (held, entries) {
     if (applied.has(i)) return { id: e.id, apply: true, why: 'apply' }
     const no = left.get(i)
     // A parent that failed with this send can still be applied later on its own: name one that is not.
+    // When every parent stands, this send conflicts with what stands (it spends a coin one of them
+    // spends): name the send that spends it, as for any coin spent by an applied send.
     if (no.why === 'parent') {
       const out = parentsOf(i).find((j) => !applied.has(j) && !(fixed[j] && fixed[j].why === 'held'))
       if (out != null) return { id: e.id, apply: false, why: 'parent', by: entries[out].id }
+      const c = ins[i].find((x) => claimedBy.has(x))
+      return c ? { id: e.id, apply: false, why: 'replay', by: claimedBy.get(c) } : { id: e.id, apply: false, why: 'parent', by: null }
     }
     return { id: e.id, apply: false, why: no.why, by: no.by ?? null }
   })
@@ -170,8 +174,10 @@ export function replayPlan (held, entries) {
 // The replay read against the wallet: { entries, plan } (entries: { id, ins, hex }). The ring is
 // pruned in place of entries older than maxAgeMs; an entry whose bytes the kit cannot read is left out.
 export function replayNow (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_TX_MAX_AGE_MS) {
+  // A send is kept for less than its hour: one sent exactly an hour ago is dropped (as the page's
+  // cache counts it, index.html replayCached).
   const cutoff = now - maxAgeMs
-  for (let i = ring.length - 1; i >= 0; i--) if (ring[i].at < cutoff) ring.splice(i, 1)
+  for (let i = ring.length - 1; i >= 0; i--) if (ring[i].at <= cutoff) ring.splice(i, 1)
   const entries = []
   for (const e of ring) { try { entries.push({ id: toTx(e.hex).txid().toString(), ins: txInputs(e.hex), hex: e.hex }) } catch {} }
   return { entries, plan: replayPlan(heldView(wollet), entries) }
@@ -196,21 +202,28 @@ export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = 
 // What a send moves, for its row: from its bytes (`hex`) and the wallet's own net change for it
 // (`change`: asset id -> signed amount, fee included, as applyTransaction or the signed set's
 // details give it; null when the wallet has not given it). -> { readable: false } when the bytes
-// cannot be read; else { readable: true, known, self, out, in, fee }: `fee` the fee output when in
-// the clear (counted as paid by this wallet); `known` false when the change is not there or has no
-// entry (the wallet recognised nothing of the transaction, which says nothing about what it pays);
-// else `out` what leaves the wallet per asset beyond the fee, `in` what comes into it, and `self`
-// when nothing leaves beyond the fee and nothing comes in.
+// cannot be read; else { readable: true, known, self, out, in, fee }: `known` false when the change
+// is not there or has no entry (the wallet recognised nothing of the transaction, which says nothing
+// about what it pays), `fee` then the fee output when in the clear; else `fee` the fee THIS WALLET
+// paid or null, `out` what leaves the wallet per asset beyond that fee, `in` what comes into it, and
+// `self` when nothing leaves beyond it and nothing comes in.
+// The fee output is this wallet's only when the wallet's entry for the fee asset is at most minus the
+// fee: only then is it taken out of that entry and shown as the row's fee. Otherwise someone else paid
+// it (a trade whose other side pays the fee, a claim, a refund, a site's transaction) and every entry
+// is shown as the wallet counts it, with no fee of this wallet's. An entry of exactly minus the fee
+// that someone else paid cannot be told from a payment to oneself: both read as only the fee leaving.
 export function rowFigures (hex, change) {
   const t = readTxBytes(hex)
   if (!t) return { readable: false }
   const f = t.outs.find((o) => !o.script)
-  const fee = f && f.asset && f.value != null ? { hex: f.asset, atoms: String(f.value) } : null
-  if (!change || typeof change !== 'object' || !Object.keys(change).length) return { readable: true, known: false, fee }
+  const feeOut = f && f.asset && f.value != null ? { hex: f.asset, atoms: String(f.value) } : null
+  if (!change || typeof change !== 'object' || !Object.keys(change).length) return { readable: true, known: false, fee: feeOut }
+  const feeKey = feeOut && Object.keys(change).find((a) => a.toLowerCase() === feeOut.hex.toLowerCase())
+  const fee = feeKey != null && BigInt(change[feeKey]) <= -BigInt(feeOut.atoms) ? feeOut : null
   const out = [], inn = []
   for (const [a, v] of Object.entries(change)) {
     let net = BigInt(v)
-    if (fee && fee.hex.toLowerCase() === a.toLowerCase()) net += BigInt(fee.atoms)
+    if (fee && a === feeKey) net += BigInt(fee.atoms)
     if (net < 0n) out.push({ hex: a, atoms: String(-net) })
     else if (net > 0n) inn.push({ hex: a, atoms: String(net) })
   }
@@ -227,16 +240,25 @@ export function storeChange (store, id, change) {
   store.set(id, change)
 }
 
-// Coins the wallet counts as unspent although a transaction it holds spends them (SWK #118: when a
-// transaction leaves the wallet, the kit puts its inputs back among the unspent coins even when
-// another transaction it holds spends them). The page then reads the wallet again from empty.
-// Empty when it cannot say.
+// Coins the wallet counts twice: counted unspent although a transaction it holds spends them (SWK
+// #118: when a transaction leaves the wallet, the kit puts its inputs back among the unspent coins
+// even when another transaction it holds spends them), or spent by two transactions it holds, whose
+// outputs it then counts both. The page then reads the wallet again from empty. Empty when it
+// cannot say.
 export function doubleCounted (wollet) {
   try {
-    const spent = new Set()
-    for (const t of wollet.transactions()) for (const k of walletInputs(t)) spent.add(k)
-    if (!spent.size) return []
-    return wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => spent.has(k))
+    // Each of the wallet's coins with the transactions it holds that spend it.
+    const by = new Map()
+    for (const t of wollet.transactions()) {
+      const id = t.txid().toString()
+      for (const k of walletInputs(t)) { if (!by.has(k)) by.set(k, new Set()); by.get(k).add(id) }
+    }
+    if (!by.size) return []
+    const unspent = wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => by.has(k))
+    // A coin two held transactions both spend counts the outputs of both (a scan with no update keeps
+    // a send another one replaced, SWK #119): counted twice as surely as a coin spent and unspent.
+    const twice = [...by].filter(([, ids]) => ids.size > 1).map(([k]) => k)
+    return [...new Set([...unspent, ...twice])]
   } catch { return [] }
 }
 

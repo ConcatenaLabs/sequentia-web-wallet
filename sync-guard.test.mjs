@@ -7,14 +7,14 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
-const from = html.indexOf('        const causes = doubleCountCauses(wollet')
+const from = html.indexOf('        // A wallet that cannot be read now (own-txs.js heldView throws)')
 const to = html.indexOf('\n      }catch(e){\n        // The chain went back below', from)
 const guard = html.slice(from, to)
 
 const page = () => {
   const sb = { reads: 0, now: [], after: [], _rebuiltFor: new Set(), wollet: {}, _ownTxRing: [], Transaction: class {},
     console: { warn () {} }, isStaleTipError: () => false }
-  sb.doubleCountCauses = () => (sb.reading ? sb.after : sb.now).slice()
+  sb.doubleCountCauses = () => { if (sb.unreadable) throw new Error('busy'); return (sb.reading ? sb.after : sb.now).slice() }
   sb.rebuildFromEmpty = async () => { sb.reads++; sb.reading = true }
   vm.createContext(sb)
   vm.runInContext('this.sync = async () => { this.reading = false;\n' + guard + '\n}', sb)
@@ -69,4 +69,15 @@ test('after a read from empty the guard holds exactly the causes it left: one th
   // A new cause comes; the read it starts cures A and leaves B.
   p.now = ['A|t1', 'B|t2']; p.after = ['B|t2']
   await p.sync(); assert.equal(p.reads, 2); assert.deepEqual([...p._rebuiltFor], ['B|t2'])
+})
+
+test('a wallet that cannot be read for its causes skips the step: no read, nothing dropped, the sync goes on', async () => {
+  const p = page()
+  p.now = ['A|t1']; p.after = ['A|t1']
+  await p.sync(); assert.equal(p.reads, 1)
+  p.unreadable = true
+  await p.sync()
+  assert.equal(p.reads, 1); assert.deepEqual([...p._rebuiltFor], ['A|t1'])
+  p.unreadable = false; p.now = ['A|t1']
+  await p.sync(); assert.equal(p.reads, 1)
 })
