@@ -174,3 +174,16 @@ test('a send noted after it was applied keeps the wallet\'s own count of it when
   sb.note({ extractTx: () => null, toString: () => 'cd', txid: () => ({ toString: () => other }) })
   assert.equal(change.has(other), false)
 })
+
+test('after a sync with no update, the page asks the explorer only for spenders in no block, and names one it no longer shows', async () => {
+  const asked = []
+  const sb = run(fn1('async function spenderGone(') + '\nthis.spenderGone = spenderGone;', {
+    ESPLORA: 'E', fetch: async (u) => { asked.push(u); return { status: u.endsWith('/x2') ? 404 : 200 } },
+    replayView: () => ({ entries: [], plan: [{ id: 'a', why: 'spent', by: 'x1', byHeight: null }, { id: 'b', why: 'spent', by: 'x2', byHeight: null },
+      { id: 'c', why: 'spent', by: 'x3', byHeight: 7 }, { id: 'd', why: 'replay', by: 'x4' }, { id: 'e', why: 'spent', by: 'x1', byHeight: null }] }) })
+  assert.equal(await sb.spenderGone(), 'x2')
+  assert.deepEqual(asked, ['E/tx/x1', 'E/tx/x2'], 'each spender in no block once; not one in a block, not one of our own')
+  // Called only when the sync has no update, and a vanished spender makes the wallet be read again.
+  const block = html.slice(html.indexOf('        if(!update){\n          const gone = await spenderGone();'), html.indexOf('        // A wallet that cannot be read now'))
+  assert.match(block, /if\(gone\)\{[\s\S]*await rebuildFromEmpty\(\);/)
+})
