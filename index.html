@@ -11583,7 +11583,7 @@ function renderHistory(){
     { const _d=el('div'); _d.appendChild(txLink('/explorer/tx/'+q.id, q.id.slice(0,20)+'…')); mid.appendChild(_d); }
     mid.appendChild(el('div','sub unconf','unconfirmed'));
     mid.appendChild(statusHelp('kind', q.why==='parent' ? parentWords(q, rv.plan) : spendingWords(q.by, q.why==='spent' ? q.byHeight : null, ownKind(q))));
-    if(!p.readable) mid.appendChild(el('div','sub','Its bytes cannot be read here, so what it pays is not shown.'));
+    if(!p.readable) mid.appendChild(el('div','sub','What it pays cannot be read here.'));
     else if(!p.known) mid.appendChild(el('div','sub','What it pays is not known here; its fee is shown.'));
     item.appendChild(mid);
     if(p.readable) item.appendChild(histAmounts(p.known ? p.out.map(o=>({ hex:o.hex, atoms:o.atoms, out:true })) : [], p.fee ? [p.fee] : [], { out:true }));

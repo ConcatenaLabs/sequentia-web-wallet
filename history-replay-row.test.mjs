@@ -24,7 +24,7 @@ test('a row says SELF or OUT only from the wallet\'s own figures; else SENT, and
   const draw = html.slice(html.indexOf('  for(const q of unapplied.slice().reverse()){'), html.indexOf('  // A speed-up is drawn right under the transaction it speeds up'))
   assert.match(draw, /const p = rc\.rows\.get\(q\.id\) \|\| \{ readable: false \};/)
   assert.match(draw, /const dir = p\.known \? \(p\.self \? 'SELF' : 'OUT'\) : 'SENT';/)
-  assert.match(draw, /if\(!p\.readable\) mid\.appendChild\(el\('div','sub','Its bytes cannot be read here, so what it pays is not shown\.'\)\);/)
+  assert.match(draw, /if\(!p\.readable\) mid\.appendChild\(el\('div','sub','What it pays cannot be read here\.'\)\);/)
   assert.match(draw, /else if\(!p\.known\) mid\.appendChild\(el\('div','sub','What it pays is not known here; its fee is shown\.'\)\);/)
   assert.match(draw, /histAmounts\(p\.known \? p\.out\.map\(o=>\(\{ hex:o\.hex, atoms:o\.atoms, out:true \}\)\) : \[\]/)
   // What the rows give for each case, from the page's own figures.

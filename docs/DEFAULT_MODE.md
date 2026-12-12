@@ -1003,6 +1003,11 @@ What it shows beyond the Market and Trade sections above:
   with the time and, while the trade is not settled, its status. On the right are
   "-<pay> <TICKER>" and "+<get> <TICKER>", then "fee <amount> <TICKER>" when there was one.
 - A payment's row has its description (or "Received" / "Sent"), its time and its amount as +/-.
+- A payment of the wallet's own that another transaction is spending the coins of keeps a row of
+  its own: what it takes from the balance, as the wallet counted it when the payment was made, and
+  its fee. Where the wallet does not have that count, the row shows the fee and "What it pays is
+  not known here; its fee is shown."; where it cannot read the payment at all, "What it pays cannot
+  be read here."
 - A status word at the start of a row's line (**Arriving**, **Coming back**, **Sending**, "Pending",
   "Not sent", "Did not arrive", "Taking longer than usual", "Another transaction is spending",
   "Your faster payment", "Your new payment", "Your later payment", "Your earlier payment",
