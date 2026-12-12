@@ -24,7 +24,7 @@ test('a row says SELF or OUT only from the wallet\'s own figures; else SENT, and
   const draw = html.slice(html.indexOf('  for(const q of unapplied.slice().reverse()){'), html.indexOf('  // A speed-up is drawn right under the transaction it speeds up'))
   assert.match(draw, /const p = rc\.rows\.get\(q\.id\) \|\| \{ readable: false \};/)
   assert.match(draw, /const dir = p\.known \? \(p\.self \? 'SELF' : 'OUT'\) : 'SENT';/)
-  assert.match(draw, /if\(!p\.readable\) mid\.appendChild\(el\('div','sub','Its bytes cannot be read here, so what it pays is not shown\.'\)\);/)
+  assert.match(draw, /if\(!p\.readable\) mid\.appendChild\(el\('div','sub','What it pays cannot be read here\.'\)\);/)
   assert.match(draw, /else if\(!p\.known\) mid\.appendChild\(el\('div','sub','What it pays is not known here; its fee is shown\.'\)\);/)
   assert.match(draw, /histAmounts\(p\.known \? p\.out\.map\(o=>\(\{ hex:o\.hex, atoms:o\.atoms, out:true \}\)\) : \[\]/)
   // What the rows give for each case, from the page's own figures.
@@ -55,7 +55,7 @@ test('the paints read the plan and the rows computed once: a second read compute
   assert.match(html, /_replayCache = null;   \/\/ what the paints read is computed again once, after this sync/)
   assert.match(fn1('function noteOwnTx('), /_replayCache = null;\n\}/)
   assert.match(html, /wollet = w; _replayCache = null;/)
-  // No paint walks the wallet's transactions: History and the balance read the cache.
+  // No paint computes the plan or makes a wallet object: History and the balance read the cache.
   const hist = html.slice(html.indexOf('  const rc = live ? replayCached()'), html.indexOf('  // A speed-up is drawn right under the transaction it speeds up'))
   assert.doesNotMatch(hist, /replayView\(|replayNow\(|new Wollet\(|txos\(\)/)
   assert.match(fn1('function notAppliedNow('), /return replayCached\(\)\.ids;/)
