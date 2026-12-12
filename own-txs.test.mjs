@@ -199,9 +199,9 @@ import { rowFigures } from './own-txs.js'
 test('rowFigures: what leaves the wallet beyond the fee, from the wallet\'s own change; nothing said when the change is not known', () => {
   const send = realTxs.find((t) => t.name === 'an ordinary send'), pol = send.vout[0].asset
   // 0.2 to a payee, fee 788: the wallet's change is -(0.2 + fee).
-  assert.deepEqual(rowFigures(send.hex, { [pol]: String(-(20000000 + 788)) }), { readable: true, known: true, self: false, out: [{ hex: pol, atoms: '20000000' }], fee: { hex: pol, atoms: '788' } })
+  assert.deepEqual(rowFigures(send.hex, { [pol]: String(-(20000000 + 788)) }), { readable: true, known: true, self: false, out: [{ hex: pol, atoms: '20000000' }], in: [], fee: { hex: pol, atoms: '788' } })
   // The same bytes as a payment to the wallet itself: only the fee leaves.
-  assert.deepEqual(rowFigures(send.hex, { [pol]: '-788' }), { readable: true, known: true, self: true, out: [], fee: { hex: pol, atoms: '788' } })
+  assert.deepEqual(rowFigures(send.hex, { [pol]: '-788' }), { readable: true, known: true, self: true, out: [], in: [], fee: { hex: pol, atoms: '788' } })
   // A confidential payee: what left is known from the wallet's side all the same.
   const conf = realTxs.find((t) => t.name === 'a confidential send')
   assert.deepEqual(rowFigures(conf.hex, { [pol]: String(-(10000000 + 516)) }).out, [{ hex: pol, atoms: '10000000' }])
@@ -222,4 +222,48 @@ test('readTxBytes reads an output with a null asset or a nonce in the clear', ()
   // So the replay reads its coins, and a transaction the wallet holds spending one leaves it out.
   assert.deepEqual(txInputs(hex), ['ab'.repeat(32) + ':1'])
   assert.deepEqual(t.outs.map((o) => [o.asset, o.value == null ? null : String(o.value), o.script]), [['cd'.repeat(32), '5000', '0014' + '22'.repeat(20)], [null, null, '']])
+})
+
+test('rowFigures: a change with no entry is not known (never SELF); a trade has its leg in and its leg out', () => {
+  const send = realTxs.find((t) => t.name === 'an ordinary send'), pol = send.vout[0].asset
+  const multi = realTxs.find((t) => t.name === 'a multi-asset send'), other = multi.vout[0].asset
+  // Nothing recognised: nothing is said about what it pays.
+  assert.deepEqual(rowFigures(send.hex, {}), { readable: true, known: false, fee: { hex: pol, atoms: '788' } })
+  // A trade: 0.2 of the fee asset out, 500 of another asset in, the fee paid by this wallet.
+  const trade = rowFigures(send.hex, { [pol]: String(-(20000000 + 788)), [other]: '500' })
+  assert.deepEqual([trade.self, trade.out, trade.in], [false, [{ hex: pol, atoms: '20000000' }], [{ hex: other, atoms: '500' }]])
+  // The other way: the other asset out, the fee asset in beyond the fee.
+  const back = rowFigures(send.hex, { [pol]: String(30000000 - 788), [other]: '-500' })
+  assert.deepEqual([back.self, back.out, back.in], [false, [{ hex: other, atoms: '500' }], [{ hex: pol, atoms: '30000000' }]])
+  // Nothing out beyond the fee but something in: not SELF.
+  const got = rowFigures(send.hex, { [pol]: '-788', [other]: '1000' })
+  assert.deepEqual([got.self, got.out, got.in], [false, [], [{ hex: other, atoms: '1000' }]])
+  // Several assets out, the fee in the asset sent: each asset once, the fee apart.
+  const many = rowFigures(multi.hex, { [other]: '-100', [pol]: String(-(10000000 + 918)) })
+  assert.deepEqual([many.self, many.out, many.in, many.fee], [false, [{ hex: other, atoms: '100' }, { hex: pol, atoms: '10000000' }], [], { hex: pol, atoms: '918' }])
+})
+
+import { storeChange } from './own-txs.js'
+test('storeChange: a change with no entry never replaces one with entries', () => {
+  const st = new Map()
+  storeChange(st, 'a', { x: '-5' })
+  storeChange(st, 'a', {})
+  assert.deepEqual(st.get('a'), { x: '-5' })
+  storeChange(st, 'a', { x: '-7' })
+  assert.deepEqual(st.get('a'), { x: '-7' })
+  storeChange(st, 'b', {}); assert.deepEqual(st.get('b'), {})
+  storeChange(st, 'b', null); storeChange(st, 'b', undefined); assert.deepEqual(st.get('b'), {})
+  storeChange(st, 'b', { y: '3' }); assert.deepEqual(st.get('b'), { y: '3' })
+})
+
+test('replayPlan: a send built on two parents that cannot both stand names the parent that is not applied', () => {
+  const X = 'f'.repeat(64)
+  const A = { id: 'a'.repeat(64), ins: [X + ':0'] }, B = { id: 'b'.repeat(64), ins: [X + ':0'] }
+  const C = { id: 'c'.repeat(64), ins: [A.id + ':0', B.id + ':0'] }
+  const plan = replayPlan([], [A, B, C])
+  assert.deepEqual(plan.map((q) => [q.apply, q.why]), [[false, 'replay'], [true, 'apply'], [false, 'parent']])
+  assert.equal(plan[2].by, A.id, 'the parent named is the one left out, not the one applied')
+  // The other order: A newer than B.
+  const p2 = replayPlan([], [B, A, C])
+  assert.equal(p2[2].by, B.id)
 })
