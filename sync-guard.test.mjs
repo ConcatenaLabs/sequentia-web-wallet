@@ -5,6 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { doubleCountCauses, doubleCounted } from './own-txs.js'
 
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
 const from = html.indexOf('        // A wallet that cannot be read now (own-txs.js heldView throws)')
@@ -14,7 +15,8 @@ const guard = html.slice(from, to)
 const page = () => {
   const sb = { reads: 0, now: [], after: [], _rebuiltFor: new Set(), wollet: {}, _ownTxRing: [], Transaction: class {},
     console: { warn () {} }, isStaleTipError: () => false }
-  sb.doubleCountCauses = () => { if (sb.unreadable) throw new Error('busy'); return (sb.reading ? sb.after : sb.now).slice() }
+  // An unreadable wallet goes through the real doubleCountCauses (own-txs.js), not a stub.
+  sb.doubleCountCauses = (w, ring, toTx) => (sb.unreadable ? doubleCountCauses({ transactions () { throw new Error('busy') }, utxos () { return [] } }, ring, toTx) : (sb.reading ? sb.after : sb.now).slice())
   sb.rebuildFromEmpty = async () => { sb.reads++; sb.reading = true }
   vm.createContext(sb)
   vm.runInContext('this.sync = async () => { this.reading = false;\n' + guard + '\n}', sb)
@@ -80,4 +82,10 @@ test('a wallet that cannot be read for its causes skips the step: no read, nothi
   assert.equal(p.reads, 1); assert.deepEqual([...p._rebuiltFor], ['A|t1'])
   p.unreadable = false; p.now = ['A|t1']
   await p.sync(); assert.equal(p.reads, 1)
+})
+
+test('doubleCountCauses throws on a wallet that cannot be read; doubleCounted answers empty', () => {
+  const w = { transactions () { throw new Error('busy') }, utxos () { return [] } }
+  assert.throws(() => doubleCountCauses(w, [], null), /busy/)
+  assert.deepEqual(doubleCounted(w), [])
 })

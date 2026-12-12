@@ -288,7 +288,8 @@ test('rowFigures: the fee is this wallet\'s only when its entry for the fee asse
   // Exactly minus the fee: a payment to oneself (it cannot be told from someone else paying exactly that).
   assert.deepEqual(rowFigures(send.hex, { [pol]: '-788' }), { readable: true, known: true, self: true, out: [], in: [], fee })
   // Asset ids in another letter case are the same asset.
-  assert.deepEqual(rowFigures(send.hex, { [pol.toUpperCase()]: '-1788' }).fee, fee)
+  const upper = rowFigures(send.hex, { [pol.toUpperCase()]: '-1788' })
+  assert.deepEqual([upper.fee, upper.out, upper.in], [fee, [{ hex: pol.toUpperCase(), atoms: '1000' }], []])
 })
 
 test('replayPlan: a send whose parents all stand but which spends a coin one of them spends names that one, never as its parent', () => {
