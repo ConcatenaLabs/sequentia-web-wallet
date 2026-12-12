@@ -246,28 +246,32 @@ export function storeChange (store, id, change) {
 // outputs it then counts both. The page then reads the wallet again from empty. Empty when it
 // cannot say.
 export function doubleCounted (wollet) {
-  try {
-    // Each of the wallet's coins with the transactions it holds that spend it.
-    const by = new Map()
-    for (const t of wollet.transactions()) {
-      const id = t.txid().toString()
-      for (const k of walletInputs(t)) { if (!by.has(k)) by.set(k, new Set()); by.get(k).add(id) }
-    }
-    if (!by.size) return []
-    const unspent = wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => by.has(k))
-    // A coin two held transactions both spend counts the outputs of both (a scan with no update keeps
-    // a send another one replaced, SWK #119): counted twice as surely as a coin spent and unspent.
-    const twice = [...by].filter(([, ids]) => ids.size > 1).map(([k]) => k)
-    return [...new Set([...unspent, ...twice])]
-  } catch { return [] }
+  try { return countedTwice(wollet) } catch { return [] }
+}
+// The same, throwing when the wallet cannot be read (doubleCountCauses: an unreadable wallet is not a
+// wallet with no coin counted twice).
+function countedTwice (wollet) {
+  // Each of the wallet's coins with the transactions it holds that spend it.
+  const by = new Map()
+  for (const t of wollet.transactions()) {
+    const id = t.txid().toString()
+    for (const k of walletInputs(t)) { if (!by.has(k)) by.set(k, new Set()); by.get(k).add(id) }
+  }
+  if (!by.size) return []
+  const unspent = wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => by.has(k))
+  // A coin two held transactions both spend counts the outputs of both (a scan with no update keeps
+  // a send another one replaced, SWK #119): counted twice as surely as a coin spent and unspent.
+  const twice = [...by].filter(([, ids]) => ids.size > 1).map(([k]) => k)
+  return [...new Set([...unspent, ...twice])]
 }
 
 // The coins the wallet counts twice (doubleCounted), each with what spends it now, as one string:
 // "coin|ids", the ids (sorted) of the transactions the wallet holds and of the replay's sends that
 // spend that coin. The page reads the wallet again from empty for a cause no complete read from empty
 // has left behind (index.html, the sync): a new spender of the same coin is a new cause.
+// Throws when the wallet cannot be read: the sync then skips its guard step and keeps the guard.
 export function doubleCountCauses (wollet, ring = [], toTx = null) {
-  const twice = doubleCounted(wollet)
+  const twice = countedTwice(wollet)
   if (!twice.length) return []
   const held = heldView(wollet)
   const sends = []

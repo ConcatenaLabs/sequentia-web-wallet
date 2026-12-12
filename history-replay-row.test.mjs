@@ -122,7 +122,7 @@ test('the paints read the plan and the rows computed once: a second read compute
   sb.setCache(null); sb.rc(); assert.equal(sb.calls(), 2)
   // What empties it: every sync, every send noted, every replay applied, every swap of the wallet.
   assert.match(html, /_replayCache = null;   \/\/ what the paints read is computed again once, after this sync/)
-  assert.match(fn1('function noteOwnTx('), /^function noteOwnTx\(finalized\)\{\n  _replayCache = null;/)
+  assert.match(fn1('function noteOwnTx('), /^function noteOwnTx\(finalized, applied = false\)\{\n  _replayCache = null;/)
   assert.match(html, /wollet = w; _replayCache = null;/)
   // The plan is computed at the first paint that needs it; History and the balance read the cache.
   const hist = html.slice(html.indexOf('  const rc = live ? replayCached()'), html.indexOf('  // A speed-up is drawn right under the transaction it speeds up'))
@@ -158,32 +158,98 @@ test('the balance leaves a pending send the replay does not apply out of its pen
   assert.match(bal, /const na=notAppliedNow\(\), pend=livePending\(\)\.filter\(p => !na\.has\(p\.txid\)\);/)
 })
 
-test('a send noted after it was applied keeps the wallet\'s own count of it when the kit refuses the signed set\'s details', () => {
+test('a send noted after it was applied keeps the wallet\'s own count of it when the kit refuses the signed set\'s details; one noted before it is applied does not walk the history', () => {
   const change = new Map()
   const sb = pageReplay({ change, view: () => ({ entries: [], plan: [] }) })
   const id = 'f'.repeat(64)
+  let walks = 0
   const fin = { extractTx: () => fin, toString: () => 'ab', txid: () => ({ toString: () => id }) }
-  // The kit refuses the details (an output in the clear); the wallet holds the send already.
   sb.wollet = { psetDetails: () => { throw new Error('Output #0 is not blinded') },
-    transactions: () => [{ txid: () => ({ toString: () => id }), balance: () => ({ toJSON: () => ({ x: '-652' }) }) }] }
-  vm.runInContext('wollet = this.wollet', sb)
+    transactions: () => { walks++; return [{ txid: () => ({ toString: () => id }), balance: () => ({ toJSON: () => ({ x: '-652' }) }) }] } }
+  // Noted before it is applied (the Send card, Speed up): no walk, nothing kept here.
   sb.note(fin)
-  assert.deepEqual(change.get(id), { x: '-652' })
-  // Not held: nothing kept here (the replay's apply keeps it later).
-  const other = 'e'.repeat(64)
-  sb.note({ extractTx: () => null, toString: () => 'cd', txid: () => ({ toString: () => other }) })
-  assert.equal(change.has(other), false)
+  assert.equal(walks, 0); assert.equal(change.has(id), false)
+  // Applied, then noted (the direct paths and the modules): the wallet's own count of it.
+  sb.note({ extractTx: () => fin, toString: () => 'ab2', txid: () => ({ toString: () => id }) }, true)
+  assert.equal(walks, 1); assert.deepEqual(change.get(id), { x: '-652' })
+  // Which call sites say "applied": every one that applies first; the two that apply after do not.
+  for (const site of ["      noteOwnTx(finalized, true);   // survive a stale scan Update clobbering the applied spend", "      try{ noteOwnTx(tx, true); }catch{}",
+    "  noteOwnTx(finalized, true);", "    noteOwnTx(finalized, true);", 'function noteAppliedOwnTx(finalized){ noteOwnTx(finalized, true); }']) assert.ok(html.includes(site), site)
+  assert.equal((html.match(/noteOwnTx: noteAppliedOwnTx/g) || []).length, 4, 'the modules apply before they note')
+  assert.ok(html.includes("      noteOwnTx(finalized);\n      if(review && review.kind)"), 'the Send card notes, then applies through the replay')
+  assert.ok(html.includes("        noteOwnTx(finalized); noteTxKind(child, { kind:'speedup', of:id });"), 'Speed up notes, then applies through the replay')
 })
 
 test('after a sync with no update, the page asks the explorer only for spenders in no block, and names one it no longer shows', async () => {
-  const asked = []
-  const sb = run(fn1('async function spenderGone(') + '\nthis.spenderGone = spenderGone;', {
-    ESPLORA: 'E', fetch: async (u) => { asked.push(u); return { status: u.endsWith('/x2') ? 404 : 200 } },
-    replayView: () => ({ entries: [], plan: [{ id: 'a', why: 'spent', by: 'x1', byHeight: null }, { id: 'b', why: 'spent', by: 'x2', byHeight: null },
-      { id: 'c', why: 'spent', by: 'x3', byHeight: 7 }, { id: 'd', why: 'replay', by: 'x4' }, { id: 'e', why: 'spent', by: 'x1', byHeight: null }] }) })
-  assert.equal(await sb.spenderGone(), 'x2')
-  assert.deepEqual(asked, ['E/tx/x1', 'E/tx/x2'], 'each spender in no block once; not one in a block, not one of our own')
-  // Called only when the sync has no update, and a vanished spender makes the wallet be read again.
-  const block = html.slice(html.indexOf('        if(!update){\n          const gone = await spenderGone();'), html.indexOf('        // A wallet that cannot be read now'))
-  assert.match(block, /if\(gone\)\{[\s\S]*await rebuildFromEmpty\(\);/)
+  const p = goneSpender({ x1: 200, x2: 404 })
+  p.plan = [{ id: 'a', why: 'spent', by: 'x1', byHeight: null }, { id: 'b', why: 'spent', by: 'x2', byHeight: null },
+    { id: 'c', why: 'spent', by: 'x3', byHeight: 7 }, { id: 'd', why: 'replay', by: 'x4' }, { id: 'e', why: 'spent', by: 'x1', byHeight: null }]
+  assert.equal(await p.sb.spenderGone(), 'x2')
+  assert.deepEqual(p.asked, ['E/tx/x1', 'E/tx/x2'], 'each spender in no block once; not one in a block, not one of our own')
+  const block = html.slice(html.indexOf('        if(!update) await readForGoneSpender();'), html.indexOf('        // A wallet that cannot be read now'))
+  assert.match(block, /^        if\(!update\) await readForGoneSpender\(\);/)
+})
+
+// The page's guard for a gone spender, its own text, with the replay, the explorer and the read from
+// empty stubbed: `answers` id -> HTTP status, or 'throw'; `held` what the read from empty leaves.
+function goneSpender (answers) {
+  const p = { asked: [], reads: 0, plan: [], throwRead: false }
+  p.sb = run(fn1('function goneCandidates(') + line1('const _goneRead') + fn1('async function spenderGone(') + fn1('async function readForGoneSpender(') +
+    '\nthis.spenderGone = spenderGone; this.read = readForGoneSpender; this.goneRead = () => [..._goneRead];', {
+    ESPLORA: 'E', console: { warn () {} }, isStaleTipError: () => false,
+    replayView: () => ({ entries: [], plan: p.plan }),
+    fetch: async (u) => { p.asked.push(u); const a = answers[u.split('/').pop()]; if (a === 'throw') throw new Error('net'); return { status: a ?? 200 } },
+    rebuildFromEmpty: async () => { p.reads++; if (p.throwRead) throw new Error('cut') } })
+  p.sync = () => p.sb.read()
+  return p
+}
+const spentBy = (x) => [{ id: 'a', why: 'spent', by: x, byHeight: null }]
+
+test('the same 404 twice: one read from empty (the read left the spender held)', async () => {
+  const p = goneSpender({ x: 404 }); p.plan = spentBy('x')
+  await p.sync(); await p.sync(); await p.sync()
+  assert.equal(p.reads, 1)
+  assert.deepEqual([...p.sb.goneRead()], ['x'])
+  assert.equal(p.asked.length, 1, 'not asked again while it is guarded')
+})
+
+test('the spender leaves the plan and comes back: read again', async () => {
+  const p = goneSpender({ x: 404 }); p.plan = spentBy('x')
+  await p.sync(); assert.equal(p.reads, 1)
+  p.plan = []; await p.sync(); assert.deepEqual([...p.sb.goneRead()], [])
+  p.plan = spentBy('x'); await p.sync(); assert.equal(p.reads, 2)
+})
+
+test('a read that throws keeps nothing: tried again at the next sync', async () => {
+  const p = goneSpender({ x: 404 }); p.plan = spentBy('x'); p.throwRead = true
+  await p.sync(); assert.deepEqual([...p.sb.goneRead()], [])
+  p.throwRead = false; await p.sync(); assert.equal(p.reads, 2)
+  await p.sync(); assert.equal(p.reads, 2)
+})
+
+test('a 200, then a 404 at a later sync: read once', async () => {
+  const answers = { x: 200 }
+  const p = goneSpender(answers); p.plan = spentBy('x')
+  await p.sync(); assert.equal(p.reads, 0)
+  answers.x = 404; await p.sync(); await p.sync()
+  assert.equal(p.reads, 1)
+})
+
+test('a read that leaves the spender gone (not held) guards nothing', async () => {
+  const p = goneSpender({ x: 404 }); p.plan = spentBy('x')
+  p.sb.rebuildFromEmpty = async () => { p.reads++; p.plan = [] }
+  await p.sync(); assert.equal(p.reads, 1); assert.deepEqual([...p.sb.goneRead()], [])
+})
+
+test('only a 404 is gone: a 502, a thrown request and a 200 are not', async () => {
+  for (const a of [502, 'throw', 200, 500, 429]) {
+    const p = goneSpender({ x: a }); p.plan = spentBy('x')
+    assert.equal(await p.sb.spenderGone(), null, String(a))
+    await p.sync(); assert.equal(p.reads, 0, String(a))
+  }
+  // A request for every spender, even after one of them failed.
+  const p = goneSpender({ x: 'throw', y: 404 }); p.plan = [...spentBy('x'), { id: 'b', why: 'spent', by: 'y', byHeight: null }]
+  assert.equal(await p.sb.spenderGone(), 'y')
+  // The request is not answered from the browser's cache.
+  assert.match(fn1('async function spenderGone('), /fetch\(ESPLORA\+'\/tx\/'\+id, \{ cache:'no-store' \}\)/)
 })
