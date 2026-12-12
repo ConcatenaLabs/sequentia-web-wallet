@@ -178,7 +178,7 @@ try {
     const warns = []
     const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, Error, Object, Array, RegExp, console: { log () {}, warn (...a) { const s = a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' '); warns.push(s); if (/again from empty|rebuilding from empty/.test(s) && sb.__onRebuild) sb.__onRebuild() }, info () {} },
       Transaction: lwk.Transaction, Wollet: lwk.Wollet, wollet: d.wollet, network, signer: d.signer, client: d.client,
-      reapplyUnseen: own.reapplyUnseen, replayNow: own.replayNow, doubleCounted: own.doubleCounted || (() => []), doubleCountCauses: own.doubleCountCauses, readTxBytes: own.readTxBytes, rowFigures: own.rowFigures, isStaleTipError: reorg.isStaleTipError,
+      reapplyUnseen: own.reapplyUnseen, replayNow: own.replayNow, doubleCounted: own.doubleCounted || (() => []), doubleCountCauses: own.doubleCountCauses, readTxBytes: own.readTxBytes, rowFigures: own.rowFigures, storeChange: own.storeChange, OWN_TX_MAX_AGE_MS: own.OWN_TX_MAX_AGE_MS, isStaleTipError: reorg.isStaleTipError,
       idbPut: async () => { await sleep(10) }, wolletKey: () => 'w', _cacheRestored: true, _cachePersisted: true, ESPLORA: URL_,
       fetch: (u, o) => (String(u).startsWith('/congestion') ? Promise.reject(new Error('none')) : fetch(u, o)),
       Date: class extends Date { static now () { return Date.now() + now } }, renderHistory () {}, renderBalance () {}, sync: async () => {}, forgetOwnTx: () => {},
@@ -589,6 +589,13 @@ try {
     const X = await beat(devd, [pin], 10_000_000, 30000); const x = X.txid().toString()
     await pg.sync(); await check(pg, 'X spends the reissuance\'s policy coin', [['R', r]])
     ok(pg.line(r).includes(x.slice(0, 8)), '  History names X')
+    // The row of the reissuance left out, as the page computes it: what it brings in (500 of the
+    // asset), from the wallet's own change for its signed set, nothing out beyond the fee.
+    if (pg.P.replayCached) {
+      const row = pg.P.replayCached().rows.get(r)
+      note(`the reissuance's row: ${JSON.stringify(row)}`)
+      ok(row && row.known && !row.self && row.out.length === 0 && row.in.length === 1 && row.in[0].hex === newAsset && row.in[0].atoms === '500', '  its row: 500 of the asset in, nothing out beyond the fee (IN)')
+    }
     ecli('generatetoaddress', '1', SINK); await pg.sync(); await check(pg, 'X mined', [['R', r]])
     await connect(); await synced().catch(() => {})
     void dev; void i

@@ -158,6 +158,11 @@ export function replayPlan (held, entries) {
     if (fixed[i]) return fixed[i]
     if (applied.has(i)) return { id: e.id, apply: true, why: 'apply' }
     const no = left.get(i)
+    // A parent that failed with this send can still be applied later on its own: name one that is not.
+    if (no.why === 'parent') {
+      const out = parentsOf(i).find((j) => !applied.has(j) && !(fixed[j] && fixed[j].why === 'held'))
+      if (out != null) return { id: e.id, apply: false, why: 'parent', by: entries[out].id }
+    }
     return { id: e.id, apply: false, why: no.why, by: no.by ?? null }
   })
 }
@@ -189,24 +194,37 @@ export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = 
 }
 
 // What a send moves, for its row: from its bytes (`hex`) and the wallet's own net change for it
-// (`change`: per asset, fee included, as applyTransaction or the signed set's details give it; null
-// when the wallet has not given it). -> { readable: false } when the bytes cannot be read; else
-// { readable: true, known, self, out: [{ hex, atoms }], fee }: `fee` the fee output when in the clear;
-// `known` false when the change is not there (nothing is said about what it pays); else `out` what
-// leaves the wallet per asset beyond the fee, and `self` when nothing does.
+// (`change`: asset id -> signed amount, fee included, as applyTransaction or the signed set's
+// details give it; null when the wallet has not given it). -> { readable: false } when the bytes
+// cannot be read; else { readable: true, known, self, out, in, fee }: `fee` the fee output when in
+// the clear (counted as paid by this wallet); `known` false when the change is not there or has no
+// entry (the wallet recognised nothing of the transaction, which says nothing about what it pays);
+// else `out` what leaves the wallet per asset beyond the fee, `in` what comes into it, and `self`
+// when nothing leaves beyond the fee and nothing comes in.
 export function rowFigures (hex, change) {
   const t = readTxBytes(hex)
   if (!t) return { readable: false }
   const f = t.outs.find((o) => !o.script)
   const fee = f && f.asset && f.value != null ? { hex: f.asset, atoms: String(f.value) } : null
-  if (!change || typeof change !== 'object') return { readable: true, known: false, fee }
-  const out = []
+  if (!change || typeof change !== 'object' || !Object.keys(change).length) return { readable: true, known: false, fee }
+  const out = [], inn = []
   for (const [a, v] of Object.entries(change)) {
-    let left = -BigInt(v)
-    if (fee && fee.hex.toLowerCase() === a.toLowerCase()) left -= BigInt(fee.atoms)
-    if (left > 0n) out.push({ hex: a, atoms: String(left) })
+    let net = BigInt(v)
+    if (fee && fee.hex.toLowerCase() === a.toLowerCase()) net += BigInt(fee.atoms)
+    if (net < 0n) out.push({ hex: a, atoms: String(-net) })
+    else if (net > 0n) inn.push({ hex: a, atoms: String(net) })
   }
-  return { readable: true, known: true, self: out.length === 0, out, fee }
+  return { readable: true, known: true, self: !out.length && !inn.length, out, in: inn, fee }
+}
+
+// The wallet's net change kept for a send of the replay (`store`: txid -> change), from its signed
+// set when the page makes it and from applyTransaction when the page or the replay applies it. A
+// change with no entry never replaces one with entries: an apply on a wallet that does not know the
+// send's coins can answer empty, and that is the wallet knowing less, not the send moving nothing.
+export function storeChange (store, id, change) {
+  if (!id || !change || typeof change !== 'object') return
+  if (!Object.keys(change).length && store.has(id)) return
+  store.set(id, change)
 }
 
 // Coins the wallet counts as unspent although a transaction it holds spends them (SWK #118: when a
