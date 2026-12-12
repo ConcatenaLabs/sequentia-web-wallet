@@ -25,7 +25,7 @@
 //
 //   SEQUENTIA_BIN=<dir> node tooling/replay-regtest.mjs <workdir>
 //   PAGE_REF=<commit> runs the page's code of that commit (main: origin/main); PAGE_DIR, PKG_DIR,
-//   SHIM point elsewhere; CASES=a,b,... (see the default list; GAP and COST run when named,
+//   SHIM point elsewhere; CASES=a,b,... (see the default list; COST runs when named,
 //   COST_TXS sets COST's wallet size); PORT_BASE (29100): nine ports.
 //   FIXTURE=<file> (case FX) writes real transactions with the node's decode of each.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -47,7 +47,7 @@ const PKG = resolve(process.env.PKG_DIR || join(ROOT, 'pkg'))
 let MAIN_DIR = process.env.MAIN_DIR || null
 const { startEsploraShim } = await import(pathToFileURL(resolve(process.env.SHIM || join(ROOT, 'tooling/esplora-shim.mjs'))).href)
 const reorg = await import(pathToFileURL(join(PAGE, 'reorg.js')).href)
-const CASES = new Set((process.env.CASES || 'R1,B2,B2c,B3,B4,C3,P2,S3,F2,I1,M1,K1,Q1,RB,D2,DR,E1,FL,T2,R2,N33').split(','))
+const CASES = new Set((process.env.CASES || 'R1,B2,B2c,B3,B4,C3,P2,S3,F2,I1,M1,K1,Q1,RB,D2,DR,E1,FL,T2,R2,N33,GAP').split(','))
 let failures = 0
 const ok = (cond, what) => { console.log((cond ? 'ok   ' : 'FAIL ') + what); if (!cond) failures++; return cond }
 const note = (s) => console.log('     ' + s)
