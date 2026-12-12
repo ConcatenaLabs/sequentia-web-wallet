@@ -219,5 +219,7 @@ test('readTxBytes reads an output with a null asset or a nonce in the clear', ()
   const t = readTxBytes(hex)
   assert.ok(t, 'read')
   assert.deepEqual(t.ins, ['ab'.repeat(32) + ':1'])
+  // So the replay reads its coins, and a transaction the wallet holds spending one leaves it out.
+  assert.deepEqual(txInputs(hex), ['ab'.repeat(32) + ':1'])
   assert.deepEqual(t.outs.map((o) => [o.asset, o.value == null ? null : String(o.value), o.script]), [['cd'.repeat(32), '5000', '0014' + '22'.repeat(20)], [null, null, '']])
 })
