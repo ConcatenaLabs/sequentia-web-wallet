@@ -3906,7 +3906,7 @@ const seqLeg = {
       // broken), so without this the very next build re-selects the inputs this tx just spent
       // and the node rejects it with bad-txns-inputs-missingorspent.
       try { wollet.applyTransaction(ownTx(finalized)); } catch {}
-      noteOwnTx(finalized);   // survive a stale scan Update clobbering the applied spend
+      noteOwnTx(finalized, true);   // survive a stale scan Update clobbering the applied spend
       return { txid: txid.toString ? txid.toString() : String(txid) };
     });
   },
@@ -4384,7 +4384,8 @@ const _ownTxRing = [];   // [{hex, at}]
 // scan caught up, spent the same coins again (refused as bad-txns-inputs-missingorspent, or as a
 // replacement paying no more). Every caller goes through this.
 function ownTx(x){ return (x && typeof x.extractTx === 'function') ? x.extractTx() : x; }
-function noteOwnTx(finalized){
+// `applied`: the wallet already holds the transaction (it was applied before it is noted).
+function noteOwnTx(finalized, applied = false){
   _replayCache = null;   // whatever follows, the paints read the replay again
   try {
     const tx = ownTx(finalized);
@@ -4395,17 +4396,20 @@ function noteOwnTx(finalized){
     while (_ownTxRing.length > 32) _ownTxRing.shift();
     // The wallet's own net change for it: what its row in History shows should the replay not apply
     // it. From the signed set (a send built here) where the kit reads it (it refuses a set with an
-    // output in the clear); else from the wallet's own count of the transaction where it holds it
-    // already (a send applied before it is noted); else the replay's apply keeps it (reapplyOwnTxs).
+    // output in the clear); else, for a send applied before it is noted (`applied`), the wallet's own
+    // count of the transaction it now holds; a send applied right after it is noted (the Send card,
+    // Speed up: reapplyOwnTxs) keeps it from that apply, and one applied through keepChange has it.
     const id = tx.txid().toString();
     if (finalized && typeof finalized.extractTx === 'function'){
       try{ storeChange(_replayChange, id, wollet.psetDetails(finalized).balance().balances().toJSON()); }catch{}
     }
-    if (!Object.keys(_replayChange.get(id) || {}).length){
+    if (applied && !Object.keys(_replayChange.get(id) || {}).length){
       try{ const h = wollet.transactions().find(t => t.txid().toString() === id); if (h) storeChange(_replayChange, id, h.balance().toJSON()); }catch{}
     }
   } catch {}
 }
+// For the modules (swap.js, xswap.js, covenant-fill-host.js), which apply a send before they note it.
+function noteAppliedOwnTx(finalized){ noteOwnTx(finalized, true); }
 // Each send of the replay's net change for the wallet (asset id -> signed amount, fee included), as
 // the wallet itself recognises its outputs: from the signed set when the send is made here, and from
 // applyTransaction whenever the page or the replay applies it. A change with no entry never replaces
@@ -4418,14 +4422,38 @@ function keepChange(tx, balance){ try{ if(balance && balance.toJSON) storeChange
 function reapplyOwnTxs(w = wollet){ reapplyUnseen(w, _ownTxRing, (hex) => new Transaction(hex), Date.now(), undefined, (id, change) => storeChange(_replayChange, id, change)); _replayCache = null; }
 // The replay read against the wallet now: nothing is applied. Null when it could not be read.
 function replayView(){ try{ return replayNow(wollet, _ownTxRing, (hex) => new Transaction(hex)); }catch{ return null; } }
-// The spender, in no block, of one of our sends the replay leaves out that the explorer no longer
-// shows (404 on /tx/<id>), or null: one request per such spender, only after a sync with no update.
-async function spenderGone(){
+// The spenders, in no block, of our sends the replay leaves out (null when the replay cannot be read).
+function goneCandidates(){
   const rv = replayView(); if(!rv) return null;
-  for(const id of new Set(rv.plan.filter(q => q.why==='spent' && q.byHeight==null && q.by).map(q => q.by))){
+  return new Set(rv.plan.filter(q => q.why==='spent' && q.byHeight==null && q.by).map(q => q.by));
+}
+// The spenders a COMPLETE read from empty has been made for and that it left held, in no block: the
+// page does not ask about them again, nor read again for them, while they stay such spenders. One that
+// stops being one drops out, and is asked about again if it comes back. A read that throws adds
+// nothing. It decides only whether a read from empty runs, never what the wallet counts.
+const _goneRead = new Set();
+// The first such spender, not in _goneRead, that the explorer no longer shows (a 404 on /tx/<id>; any
+// other answer, or none, is not "gone"), or null. Each asked once a call, only after a sync with no
+// update.
+async function spenderGone(){
+  const cand = goneCandidates(); if(!cand) return null;
+  for(const id of [..._goneRead]) if(!cand.has(id)) _goneRead.delete(id);
+  for(const id of cand){
+    if(_goneRead.has(id)) continue;
     try{ const r = await fetch(ESPLORA+'/tx/'+id, { cache:'no-store' }); if(r.status===404) return id; }catch{}
   }
   return null;
+}
+// After a sync with no update: a spender gone from the explorer makes the wallet be read from empty,
+// once (_goneRead).
+async function readForGoneSpender(){
+  const gone = await spenderGone(); if(!gone) return;
+  console.warn('[sync] a transaction the wallet holds is no longer at the explorer ('+gone.slice(0,8)+'…): reading the wallet again from empty');
+  try{
+    await rebuildFromEmpty();
+    const still = goneCandidates();
+    if(still && still.has(gone)) _goneRead.add(gone);
+  }catch(e){ if(isStaleTipError(e)) throw e; console.warn('[sync] the read from empty did not finish; the next sync tries again:', e?.message??e); }
 }
 // What the paints read, computed at the first paint after each sync, send or swap of the wallet (each
 // empties it), and again once the earliest send in it is past its hour: the replay's plan, the sends
@@ -4894,7 +4922,7 @@ function siteDeps(){
       const tx = pset ? wollet.finalize(new Pset(pset)) : new Transaction(hex);
       const txid = pset ? await client.broadcast(tx) : await client.broadcastTx(tx);
       try{ wollet.applyTransaction(ownTx(tx)); }catch{}
-      try{ noteOwnTx(tx); }catch{}
+      try{ noteOwnTx(tx, true); }catch{}
       return { txid: txid.toString ? txid.toString() : String(txid) };
     }),
     // What is missing on the chain, each with the fee the Ark quotes for moving it (when it can).
@@ -5768,7 +5796,7 @@ function initUserComposer(){
     onchain: makeUserOnchain({
       wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction, scriptToAddress, buildCovenantFillTx },
       wollet: ()=> wollet, network: ()=> network, mnemonic: ()=> bip39Phrase(),
-      esploraFetch: (path, opts)=> fetch(ESPLORA + path, opts), noteOwnTx,
+      esploraFetch: (path, opts)=> fetch(ESPLORA + path, opts), noteOwnTx: noteAppliedOwnTx,
       // Transparent by default: the order's asset comes to the usual address.
       receiveAddress: ()=> { const a = wollet.address(addrIndex == null ? undefined : addrIndex).address(); return (a.toUnconfidential ? a.toUnconfidential() : a).toString(); },
       // What the chain holds of it now, a payment received there included, less what a board took.
@@ -6435,7 +6463,7 @@ async function lnSendDeposit({ chain, asset, amount, address }){
   const finalized = wollet.finalize(signed);
   const txid = await client.broadcast(finalized);
   try { wollet.applyTransaction(ownTx(finalized)); } catch {}   // spend-tracking: see seqLeg.fund
-  noteOwnTx(finalized);
+  noteOwnTx(finalized, true);
   return { txid: (txid && txid.toString) ? txid.toString() : String(txid) };
   });
 }
@@ -6523,7 +6551,7 @@ async function lnFundDirectSeq({ address, script, amount, asset, complete, onBro
     onBroadcast();
     await (broadcastClient || client).broadcast(finalized);
     try{ wollet.applyTransaction(ownTx(finalized)); }catch{}
-    noteOwnTx(finalized);
+    noteOwnTx(finalized, true);
     return { txid };
   });
 }
@@ -7741,7 +7769,7 @@ function initSwapTab(){
     // they're passed alongside the classes here.
     wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction,
             generateSwapSecret, buildSeqHtlcRedeemScript, buildSeqHtlcClaimTx, buildSeqHtlcRefundTx },
-    noteOwnTx, withWollet,   // spend-tracking ring + the wollet/client wasm queue (claims spend fee inputs too)
+    noteOwnTx: noteAppliedOwnTx, withWollet,   // spend-tracking ring + the wollet/client wasm queue (claims spend fee inputs too)
     get wollet(){ return wollet; }, get signer(){ return signer; },
     get network(){ return network; }, get client(){ return client; },
     get POLICY(){ return POLICY; }, get POLICY_HEX(){ return POLICY_HEX; },
@@ -7765,7 +7793,7 @@ function initSwapTab(){
   // revealed secret (the btcLeg bridge's claim path).
   initXrswap({
     wasm: { buildSeqHtlcRedeemScript, buildSeqHtlcRefundTx, Transaction },
-    noteOwnTx, withWollet,   // spend-tracking ring + the wollet/client wasm queue
+    noteOwnTx: noteAppliedOwnTx, withWollet,   // spend-tracking ring + the wollet/client wasm queue
     get wollet(){ return wollet; }, get signer(){ return signer; },
     get network(){ return network; }, get client(){ return client; },
     get addrIndex(){ return addrIndex; },
@@ -7963,7 +7991,7 @@ function initSwapTab(){
     keyRoot: () => btcRoot,   // the wallet's key tree: its resting orders' notes are sealed to a key of it (order-note.js)
     // buildCovenantRefundTx is what Reclaim builds a resting order's refund with (covenant-fill-host.js).
     wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction, scriptToAddress, buildCovenantFillTx, buildCovenantRefundTx, buildSeqHtlcRedeemScript, generateSwapSecret },
-    noteOwnTx,   // spend-tracking ring: own broadcasts survive a stale scan Update (see reapplyOwnTxs)
+    noteOwnTx: noteAppliedOwnTx,   // spend-tracking ring: own broadcasts survive a stale scan Update (see reapplyOwnTxs)
     withWollet,  // single-file queue for wollet/client wasm ops (see its definition) — wrap every build→broadcast
     // The SEQ-leg HTLC bridge (fund/waitConf/refundKey/refund) — the bridged SELL funds + (on a stall)
     // refunds its asset leg through this, identical to the native cross-chain reverse flow.
@@ -8266,14 +8294,8 @@ async function _syncImpl(){
         // whose bytes the wallet already has coming back (it counts new bytes, not a new place in the
         // history). So while one of our sends is left out against a spender in no block, a sync with no
         // update asks the explorer for that spender; where it no longer shows it, the wallet is read
-        // again from empty, and that read decides, as every scan does.
-        if(!update){
-          const gone = await spenderGone();
-          if(gone){
-            console.warn('[sync] a transaction the wallet holds is no longer at the explorer ('+gone.slice(0,8)+'…): reading the wallet again from empty');
-            try{ await rebuildFromEmpty(); }catch(e){ if(isStaleTipError(e)) throw e; console.warn('[sync] the read from empty did not finish; the next sync tries again:', e?.message??e); }
-          }
-        }
+        // again from empty, and that read decides, as every scan does (once per spender: _goneRead).
+        if(!update) await readForGoneSpender();
         // SWK #118: when a scan takes away a transaction (a send another one replaced), the kit counts
         // its coins as unspent again even when a transaction the wallet holds spends them. Checked at
         // every sync, an update or not (a wallet the page cached with such a coin is read again at its

@@ -196,10 +196,10 @@ try {
     vm.createContext(sb)
     const opt = (sig) => (has(sig) ? fn(sig) : '')
     const opt1 = (sig) => (has(sig) ? line1(sig) : '')
-    vm.runInContext(line1('const _ownTxRing') + opt1('const _replayChange') + opt1('let _replayCache') + opt('function keepChange(') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') + opt('async function spenderGone(') + opt('function replayCached(') + opt('function notAppliedNow(') + opt('function replayRowAmounts(') +
+    vm.runInContext(line1('const _ownTxRing') + opt1('const _replayChange') + opt1('let _replayCache') + opt('function keepChange(') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') + opt('function goneCandidates(') + opt1('const _goneRead') + opt('async function spenderGone(') + opt('async function readForGoneSpender(') + opt('function replayCached(') + opt('function notAppliedNow(') + opt('function replayRowAmounts(') +
       opt('function spendingWords(') + opt('function ownKindOf(') + opt('function parentWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
       'async function __afterScan(update){\n' + syncBlock + '\n}\n' +
-      'this.P = { noteOwnTx, reapplyOwnTxs, whyWaiting, __afterScan, rebuildAfterReorg, ring: () => _ownTxRing, rebuiltFor: () => (typeof _rebuiltFor === "undefined" ? null : [..._rebuiltFor]),' +
+      'this.P = { noteOwnTx, keepChange: typeof keepChange === "function" ? keepChange : null, reapplyOwnTxs, whyWaiting, __afterScan, rebuildAfterReorg, ring: () => _ownTxRing, rebuiltFor: () => (typeof _rebuiltFor === "undefined" ? null : [..._rebuiltFor]),' +
       ' checkInMempool: typeof checkInMempool === "function" ? checkInMempool : null, leftMempool: typeof leftMempool === "function" ? leftMempool : null,' +
       ' replayView: typeof replayView === "function" ? replayView : null, replayCached: typeof replayCached === "function" ? replayCached : null, replayChange: typeof _replayChange === "undefined" ? null : _replayChange, dropCache: typeof _replayCache === "undefined" ? null : () => { _replayCache = null },' +
       ' notAppliedNow: typeof notAppliedNow === "function" ? notAppliedNow : null, replayRowAmounts: typeof replayRowAmounts === "function" ? replayRowAmounts : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null,' +
@@ -246,7 +246,8 @@ try {
     const viaReplay = html.includes("queued('send › record the spend', () => { try { reapplyOwnTxs(); }")
     pg.noteThenApply = (fin, direct = false) => {
       const tx = fin.extractTx ? fin.extractTx() : fin
-      if (direct) { try { sb.wollet.applyTransaction(tx) } catch {} pg.P.noteOwnTx(tx); return }
+      // The page API's raw broadcast: applies (keeping the wallet's change where the page does), then notes.
+      if (direct) { try { const b = sb.wollet.applyTransaction(tx); if (pg.P.keepChange) pg.P.keepChange(tx, b) } catch {} pg.P.noteOwnTx(tx); return }
       pg.P.noteOwnTx(fin)
       if (viaReplay) { try { pg.P.reapplyOwnTxs() } catch {} } else { try { sb.wollet.applyTransaction(tx) } catch {} }
     }
@@ -318,10 +319,17 @@ try {
     // transaction spends: they will be mined, so the wallet is right to count them (forgetting one is
     // what FORGOTTEN names), and they count here as the applied sends do.
     const ringIds = new Set(ring.map((e) => e.id))
-    const kept = [...pg.sent].filter((id) => !ringIds.has(id) && !freshIds.has(id) && pg.held(id) && inMempool(id)).map((id) => {
+    // One that spends a coin an applied send or an earlier kept send spends is left out, so a double
+    // count cannot hide among them.
+    const appliedIns = new Set(ring.filter((e) => isApplied.has(e.id)).flatMap((e) => e.ins))
+    const kept = []
+    for (const id of [...pg.sent].filter((x) => !ringIds.has(x) && !freshIds.has(x) && pg.held(x) && inMempool(x))) {
       let hex; try { hex = ecli('getrawtransaction', id) } catch { hex = ocli('getrawtransaction', id) }
-      return { id, ins: nodeIns(hex), hex }
-    }).filter((e) => !e.ins.some((c) => freshSpends.has(c)))
+      const ins = nodeIns(hex)
+      if (ins.some((c) => freshSpends.has(c) || appliedIns.has(c))) continue
+      for (const c of ins) appliedIns.add(c)
+      kept.push({ id, ins, hex })
+    }
     const counted = [...ring.filter((e) => isApplied.has(e.id)), ...kept]
     const spentByApplied = new Set(counted.flatMap((e) => e.ins))
     const expected = new Map([...fresh].filter(([k]) => !spentByApplied.has(k)))
@@ -733,9 +741,15 @@ try {
     const kept = pg.P.replayChange ? pg.P.replayChange.get(sid) || null : null
     const row = own.rowFigures(hex, kept)
     note(`the page kept ${JSON.stringify(kept)}; the wallet's own count once held ${JSON.stringify(counted)}; the row ${JSON.stringify(row)}`)
-    ok(!row.known || JSON.stringify(kept) === JSON.stringify(counted), '  what the page keeps for the row is the wallet\'s own count of the send, or nothing')
-    ok(row.readable && (!row.known || (row.self && row.out.length === 0 && row.in.length === 0)), '  the row: a payment to the wallet itself, or "not known here"; never OUT or IN')
-    if (row.known) ok(row.fee && row.fee.atoms === String(-BigInt(Object.values(counted)[0])), '  its fee is the fee the wallet paid')
+    // "Not known" only where the page holds no change for the send; where it holds one, the row is it.
+    const holds = !!kept && Object.keys(kept).length > 0
+    if (holds) {
+      ok(JSON.stringify(kept) === JSON.stringify(counted), '  what the page keeps for the row is the wallet\'s own count of the send')
+      ok(row.readable && row.known && row.self && row.out.length === 0 && row.in.length === 0, '  the row: a payment to the wallet itself; never OUT or IN')
+      ok(row.fee && row.fee.atoms === String(-BigInt(Object.values(counted)[0])), '  its fee is the fee the wallet paid')
+    } else {
+      ok(row.readable && !row.known, '  the page holds no change for it: the row says what it pays is not known')
+    }
   }
 
   // COST: what the replay costs each paint of the balance and of History on a wallet holding
