@@ -16,7 +16,8 @@
 //    transaction it holds spends; then, newest to oldest and in one pass, a send is applied when none
 //    of its coins is spent by a send applied already and every send of the replay whose output it
 //    spends can be applied by the same test and is applied with it;
-//  - the wallet's coins must equal the fresh scan's, less the coins the applied sends spend, plus
+//  - the wallet's coins must equal the fresh scan's, less the coins the applied sends spend (and the
+//    page's sends past the replay the wallet still holds and a node holds: they will be mined), plus
 //    the outputs of the applied sends that pay the wallet, as the node decodes them (the wallet's
 //    scripts derived by the node from its descriptor); no applied send may spend a coin a
 //    fresh-scan transaction spends;
@@ -312,12 +313,22 @@ try {
     }
     const wantApplied = applied
     const isApplied = new Set(ring.filter((e) => pg.held(e.id) && !freshIds.has(e.id)).map((e) => e.id))
-    const spentByApplied = new Set(ring.filter((e) => isApplied.has(e.id)).flatMap((e) => e.ins))
+    // The page's own sends past the replay that the wallet still holds (a scan with no update leaves
+    // them, SWK #119), that the fresh scan lacks and a node holds, none of whose coins a fresh-scan
+    // transaction spends: they will be mined, so the wallet is right to count them (forgetting one is
+    // what FORGOTTEN names), and they count here as the applied sends do.
+    const ringIds = new Set(ring.map((e) => e.id))
+    const kept = [...pg.sent].filter((id) => !ringIds.has(id) && !freshIds.has(id) && pg.held(id) && inMempool(id)).map((id) => {
+      let hex; try { hex = ecli('getrawtransaction', id) } catch { hex = ocli('getrawtransaction', id) }
+      return { id, ins: nodeIns(hex), hex }
+    }).filter((e) => !e.ins.some((c) => freshSpends.has(c)))
+    const counted = [...ring.filter((e) => isApplied.has(e.id)), ...kept]
+    const spentByApplied = new Set(counted.flatMap((e) => e.ins))
     const expected = new Map([...fresh].filter(([k]) => !spentByApplied.has(k)))
     // The applied sends' outputs that pay the wallet, from the node's decoding: their scripts among
     // those the node derives from the wallet's descriptor, their asset and value as the node reads them.
     const own = scriptsOf(pg)
-    for (const e of ring.filter((x) => isApplied.has(x.id))) {
+    for (const e of counted) {
       for (const o of ej('decoderawtransaction', e.hex).vout) {
         const k = e.id + ':' + o.n
         if (!own.has(o.scriptPubKey.hex) || spentByApplied.has(k)) continue
@@ -331,6 +342,7 @@ try {
     const forgotten = cand.filter((e) => wantApplied.has(e.id) && !isApplied.has(e.id) && inMempool(e.id)).map((e) => e.id)
     const sx = (s) => [...s].map((x) => x.slice(0, 8)).join(' ')
     note(`${what}: wallet ${fmt(pg.bal())} tSEQ, fresh scan ${fmt(balOf(fw))}; applied [${sx(isApplied)}], the specification applies [${sx(wantApplied)}]` +
+      (kept.length ? `; kept, a node holds them: [${kept.map((e) => e.id.slice(0, 8)).join(' ')}]` : '') +
       (conflicts.length ? '; APPLIED OVER A SPENT COIN: ' + conflicts.map((e) => e.id.slice(0, 8)).join(' ') : '') + (forgotten.length ? '; FORGOTTEN (nothing spends its coins, a node holds it): ' + forgotten.map((x) => x.slice(0, 8)).join(' ') : '') +
       (orphans.length ? '; APPLIED WITHOUT ITS PARENT: ' + orphans.map((x) => x.slice(0, 8)).join(' ') : '') +
       `; reads from empty ${pg.rebuilds()}; sync ${JSON.stringify(pg.lastSync || {})}` +

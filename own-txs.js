@@ -240,16 +240,25 @@ export function storeChange (store, id, change) {
   store.set(id, change)
 }
 
-// Coins the wallet counts as unspent although a transaction it holds spends them (SWK #118: when a
-// transaction leaves the wallet, the kit puts its inputs back among the unspent coins even when
-// another transaction it holds spends them). The page then reads the wallet again from empty.
-// Empty when it cannot say.
+// Coins the wallet counts twice: counted unspent although a transaction it holds spends them (SWK
+// #118: when a transaction leaves the wallet, the kit puts its inputs back among the unspent coins
+// even when another transaction it holds spends them), or spent by two transactions it holds, whose
+// outputs it then counts both. The page then reads the wallet again from empty. Empty when it
+// cannot say.
 export function doubleCounted (wollet) {
   try {
-    const spent = new Set()
-    for (const t of wollet.transactions()) for (const k of walletInputs(t)) spent.add(k)
-    if (!spent.size) return []
-    return wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => spent.has(k))
+    // Each of the wallet's coins with the transactions it holds that spend it.
+    const by = new Map()
+    for (const t of wollet.transactions()) {
+      const id = t.txid().toString()
+      for (const k of walletInputs(t)) { if (!by.has(k)) by.set(k, new Set()); by.get(k).add(id) }
+    }
+    if (!by.size) return []
+    const unspent = wollet.utxos().map((u) => { const p = u.outpoint(); return p.txid().toString() + ':' + p.vout() }).filter((k) => by.has(k))
+    // A coin two held transactions both spend counts the outputs of both (a scan with no update keeps
+    // a send another one replaced, SWK #119): counted twice as surely as a coin spent and unspent.
+    const twice = [...by].filter(([, ids]) => ids.size > 1).map(([k]) => k)
+    return [...new Set([...unspent, ...twice])]
   } catch { return [] }
 }
 

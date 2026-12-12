@@ -144,6 +144,11 @@ test('doubleCounted: a coin counted unspent that a held transaction spends; noth
   assert.deepEqual(doubleCounted(kitWallet([], ['c0:0'])), [])
   assert.deepEqual(doubleCounted({ transactions () { throw new Error('kit') } }), [], 'a wallet that cannot be read: nothing said')
 })
+test('doubleCounted: a coin two held transactions both spend (both counted), even when the coin itself is not counted', () => {
+  assert.deepEqual(doubleCounted(kitWallet([['x', ['c0:0']], ['y', ['c0:0']]], ['x:0', 'y:0'])), ['c0:0'])
+  assert.deepEqual(doubleCounted(kitWallet([['x', ['c0:0']], ['y', ['c1:0']]], ['x:0', 'y:0'])), [])
+  assert.deepEqual(doubleCounted(kitWallet([['x', ['c0:0']], ['y', ['c0:0']]], ['c0:0'])), ['c0:0'], 'named once')
+})
 test('doubleCountCauses: the coin with every held transaction and every replay send that spends it; a new spender is a new cause', () => {
   const w = kitWallet([['x', ['c0:0']]], ['c0:0'])
   const ring = [{ hex: 'a' }], toTx = (h) => ({ txid: () => ({ toString: () => h }) })
