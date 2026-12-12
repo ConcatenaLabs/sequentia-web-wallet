@@ -183,3 +183,41 @@ test('more orders: a send nothing conflicts with is applied whatever order the o
   assert.deepEqual(why(replayPlan([], [E('a', ['c0:0']), E('a', ['c0:0']), E('b', ['a:1'])])),
     [['a', 'apply', null, null], ['a', 'copy', 'a', null], ['b', 'apply', null, null]])
 })
+
+test('the cross of four: the newest send stands with the send it is built on; the two that conflict with them are left out', () => {
+  // A spends x; P spends y; L spends x and P's output; M spends y and A's output. M, the newest, stands
+  // with A; L (x, taken by A) and P (y, taken by M) are left out.
+  const cross = [E('a', ['x:0']), E('p', ['y:0']), E('l', ['x:0', 'p:0']), E('m', ['y:0', 'a:0'])]
+  assert.deepEqual(why(replayPlan([], cross)), [['a', 'apply', null, null], ['p', 'replay', 'm', null], ['l', 'replay', 'a', null], ['m', 'apply', null, null]])
+  // The mirror: L the newest, so L stands with P; M and A are left out.
+  const mirror = [E('a', ['x:0']), E('p', ['y:0']), E('m', ['y:0', 'a:0']), E('l', ['x:0', 'p:0'])]
+  assert.deepEqual(why(replayPlan([], mirror)), [['a', 'replay', 'l', null], ['p', 'apply', null, null], ['m', 'replay', 'p', null], ['l', 'apply', null, null]])
+})
+
+// rowFigures: a row's figures from the send's bytes and the wallet's own net change for it.
+import { rowFigures } from './own-txs.js'
+test('rowFigures: what leaves the wallet beyond the fee, from the wallet\'s own change; nothing said when the change is not known', () => {
+  const send = realTxs.find((t) => t.name === 'an ordinary send'), pol = send.vout[0].asset
+  // 0.2 to a payee, fee 788: the wallet's change is -(0.2 + fee).
+  assert.deepEqual(rowFigures(send.hex, { [pol]: String(-(20000000 + 788)) }), { readable: true, known: true, self: false, out: [{ hex: pol, atoms: '20000000' }], fee: { hex: pol, atoms: '788' } })
+  // The same bytes as a payment to the wallet itself: only the fee leaves.
+  assert.deepEqual(rowFigures(send.hex, { [pol]: '-788' }), { readable: true, known: true, self: true, out: [], fee: { hex: pol, atoms: '788' } })
+  // A confidential payee: what left is known from the wallet's side all the same.
+  const conf = realTxs.find((t) => t.name === 'a confidential send')
+  assert.deepEqual(rowFigures(conf.hex, { [pol]: String(-(10000000 + 516)) }).out, [{ hex: pol, atoms: '10000000' }])
+  // The change not given: the bytes are read, nothing is said about what it pays.
+  assert.deepEqual(rowFigures(send.hex, null), { readable: true, known: false, fee: { hex: pol, atoms: '788' } })
+  assert.deepEqual(rowFigures('zz', { [pol]: '-1' }), { readable: false })
+})
+
+test('readTxBytes reads an output with a null asset or a nonce in the clear', () => {
+  const le = (n, len) => n.toString(16).padStart(len * 2, '0').match(/../g).reverse().join('')
+  const input = 'ab'.repeat(32) + le(1, 4) + '00' + 'ffffffff'
+  const explicitNonce = '01' + 'cd'.repeat(32) + '01' + le(5000, 8).match(/../g).reverse().join('') + '01' + '11'.repeat(32) + '16' + '0014' + '22'.repeat(20)
+  const nullAsset = '00' + '00' + '00' + '00'
+  const hex = le(2, 4) + '00' + '01' + input + '02' + explicitNonce + nullAsset + le(0, 4)
+  const t = readTxBytes(hex)
+  assert.ok(t, 'read')
+  assert.deepEqual(t.ins, ['ab'.repeat(32) + ':1'])
+  assert.deepEqual(t.outs.map((o) => [o.asset, o.value == null ? null : String(o.value), o.script]), [['cd'.repeat(32), '5000', '0014' + '22'.repeat(20)], [null, null, '']])
+})

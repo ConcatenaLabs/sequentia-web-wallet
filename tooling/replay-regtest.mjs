@@ -11,18 +11,22 @@
 //
 // The oracle uses nothing of the page's code:
 //  - a transaction's inputs come from the node (decoderawtransaction), not from txInputs;
-//  - the set of sends that should be applied is computed from the rule alone, from a fresh scan of
-//    the same phrase: a send of the replay the fresh scan does not hold is applied unless a
-//    transaction the fresh scan holds spends one of its coins, or it spends an output of a send not
-//    applied, or a LATER send that is applied shares a coin with it (to a fixed point);
+//  - the set of sends that should be applied is computed from the rule's words alone, against a
+//    fresh scan of the same phrase: leave out what it holds and every send one of whose coins a
+//    transaction it holds spends; then, newest to oldest and in one pass, a send is applied when none
+//    of its coins is spent by a send applied already and every send of the replay whose output it
+//    spends can be applied by the same test and is applied with it;
 //  - the wallet's coins must equal the fresh scan's, less the coins the applied sends spend, plus
-//    their outputs; no applied send may spend a coin a fresh-scan transaction spends;
+//    the outputs of the applied sends that pay the wallet, as the node decodes them (the wallet's
+//    scripts derived by the node from its descriptor); no applied send may spend a coin a
+//    fresh-scan transaction spends;
 //  - a send that should be applied, is not, and a node still holds in its mempool is FORGOTTEN.
 // After every sync the oracle is checked. Each case has a wallet and a payee of its own.
 //
 //   SEQUENTIA_BIN=<dir> node tooling/replay-regtest.mjs <workdir>
 //   PAGE_REF=<commit> runs the page's code of that commit (main: origin/main); PAGE_DIR, PKG_DIR,
-//   SHIM point elsewhere; CASES=a,b,... (see the default list); PORT_BASE (29100): nine ports.
+//   SHIM point elsewhere; CASES=a,b,... (see the default list; GAP and COST run when named,
+//   COST_TXS sets COST's wallet size); PORT_BASE (29100): nine ports.
 //   FIXTURE=<file> (case FX) writes real transactions with the node's decode of each.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -174,19 +178,21 @@ try {
     const warns = []
     const sb = { Map, Set, JSON, Math, Number, String, BigInt, Promise, Error, Object, Array, RegExp, console: { log () {}, warn (...a) { const s = a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' '); warns.push(s); if (/again from empty|rebuilding from empty/.test(s) && sb.__onRebuild) sb.__onRebuild() }, info () {} },
       Transaction: lwk.Transaction, Wollet: lwk.Wollet, wollet: d.wollet, network, signer: d.signer, client: d.client,
-      reapplyUnseen: own.reapplyUnseen, replayNow: own.replayNow, doubleCounted: own.doubleCounted || (() => []), doubleCountCauses: own.doubleCountCauses, readTxBytes: own.readTxBytes, isStaleTipError: reorg.isStaleTipError,
+      reapplyUnseen: own.reapplyUnseen, replayNow: own.replayNow, doubleCounted: own.doubleCounted || (() => []), doubleCountCauses: own.doubleCountCauses, readTxBytes: own.readTxBytes, rowFigures: own.rowFigures, isStaleTipError: reorg.isStaleTipError,
       idbPut: async () => { await sleep(10) }, wolletKey: () => 'w', _cacheRestored: true, _cachePersisted: true, ESPLORA: URL_,
       fetch: (u, o) => (String(u).startsWith('/congestion') ? Promise.reject(new Error('none')) : fetch(u, o)),
       Date: class extends Date { static now () { return Date.now() + now } }, renderHistory () {}, renderBalance () {}, sync: async () => {}, forgetOwnTx: () => {},
-      _feeInfo: null, assetMeta: () => ({ ticker: 'tSEQ', precision: 8 }), waitReasons: () => ['Waiting for a block'] }
+      _scannedOnce: true, _feeInfo: null, assetMeta: () => ({ ticker: 'tSEQ', precision: 8 }), waitReasons: () => ['Waiting for a block'] }
     vm.createContext(sb)
     const opt = (sig) => (has(sig) ? fn(sig) : '')
-    vm.runInContext(line1('const _ownTxRing') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') +
+    const opt1 = (sig) => (has(sig) ? line1(sig) : '')
+    vm.runInContext(line1('const _ownTxRing') + opt1('const _replayChange') + opt1('let _replayCache') + opt('function keepChange(') + fn('function ownTx(') + fn('function noteOwnTx(') + opt('function forgetOwnTx(') + fn('function reapplyOwnTxs(') + opt('function replayView(') + opt('function replayCached(') + opt('function notAppliedNow(') + opt('function replayRowAmounts(') +
       opt('function spendingWords(') + opt('function ownKindOf(') + opt('function parentWords(') + opt('async function rebuildFromEmpty(') + line1('const _rebuiltFor =') + fn('async function rebuildAfterReorg(') + checks + fn('async function whyWaiting(') +
       'async function __afterScan(update){\n' + syncBlock + '\n}\n' +
       'this.P = { noteOwnTx, reapplyOwnTxs, whyWaiting, __afterScan, rebuildAfterReorg, ring: () => _ownTxRing, rebuiltFor: () => (typeof _rebuiltFor === "undefined" ? null : [..._rebuiltFor]),' +
       ' checkInMempool: typeof checkInMempool === "function" ? checkInMempool : null, leftMempool: typeof leftMempool === "function" ? leftMempool : null,' +
-      ' replayView: typeof replayView === "function" ? replayView : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null,' +
+      ' replayView: typeof replayView === "function" ? replayView : null, replayCached: typeof replayCached === "function" ? replayCached : null, replayChange: typeof _replayChange === "undefined" ? null : _replayChange, dropCache: typeof _replayCache === "undefined" ? null : () => { _replayCache = null },' +
+      ' notAppliedNow: typeof notAppliedNow === "function" ? notAppliedNow : null, replayRowAmounts: typeof replayRowAmounts === "function" ? replayRowAmounts : null, spendingWords: typeof spendingWords === "function" ? spendingWords : null,' +
       ' ownKindOf: typeof ownKindOf === "function" ? ownKindOf : null, parentWords: typeof parentWords === "function" ? parentWords : null };', sb)
     const pg = { d, sb, P: sb.P, phrase, payee, warns, syncs: 0, log: [], sent: new Set() }
     pg.bal = (a) => balOf(sb.wollet, a)
@@ -251,6 +257,20 @@ try {
   const page = (phrase, payee) => pageOf(html, own, phrase, payee)
 
   // ---- The oracle: nothing of the page's code ----
+  // The wallet's scripts, both chains, indexes 0 to 200: derived by the node from the descriptor.
+  const ownScripts = new Map()
+  const scriptsOf = (pg) => {
+    if (!ownScripts.has(pg.phrase)) {
+      const key = String(pg.d.signer.wpkhSlip77Descriptor().toString()).match(/elwpkh\((\[[^\]]+\][0-9A-Za-z]+)\/<0;1>\/\*\)/)[1]
+      const set = new Set()
+      for (const ch of [0, 1]) {
+        const desc = ej('getdescriptorinfo', `wpkh(${key}/${ch}/*)`).descriptor
+        for (const a of ej('deriveaddresses', desc, '[0,200]')) set.add(String(new lwk.Address(a).scriptPubkey().toString()).toLowerCase())
+      }
+      ownScripts.set(pg.phrase, set)
+    }
+    return ownScripts.get(pg.phrase)
+  }
   const check = async (pg, what, ids = []) => {
     const fw = await scanned(pg.phrase)
     const fresh = coins(fw), mine = coins(pg.sb.wollet)
@@ -260,31 +280,41 @@ try {
     const freshSpends = new Map()
     for (const id of freshTx) { let hex; try { hex = ecli('getrawtransaction', id) } catch { try { hex = ocli('getrawtransaction', id) } catch { continue } } for (const c of nodeIns(hex)) freshSpends.set(c, id) }
     const ring = pg.ringHex().map((hex) => ({ id: txidOf(hex), ins: nodeIns(hex), hex }))
-    const ringIds = new Set(ring.map((e) => e.id))
-    // Expected applied set: to a fixed point.
+    // Expected applied set, from the rule's words: leave out what the fresh scan holds and every send
+    // one of whose coins a transaction it holds spends; then newest to oldest, a send is applied when
+    // none of its coins is spent by a send applied already, and every send of the replay whose output
+    // it spends can be applied by the same test and is applied with it. One pass.
     const cand = ring.filter((e) => !freshIds.has(e.id))
+    const at = new Map(cand.map((e, i) => [e.id, i]))
     const blocked = new Set(cand.filter((e) => e.ins.some((c) => freshSpends.has(c) && freshSpends.get(c) !== e.id)).map((e) => e.id))
-    // Start from every send nothing held blocks; drop a send whose parent (a send of the replay the
-    // fresh scan does not hold) is not applied, and of sends sharing a coin keep the latest applied
-    // one; repeat until nothing changes.
-    let applied = new Set(cand.filter((e) => !blocked.has(e.id)).map((e) => e.id))
-    for (let round = 0; round < 50; round++) {
-      const next = new Set(), claimed = new Set()
-      const parentsOk = (e) => e.ins.every((c) => { const t = c.split(':')[0]; return !ringIds.has(t) || freshIds.has(t) || applied.has(t) })
-      for (let j = cand.length - 1; j >= 0; j--) {
-        const e = cand[j]
-        if (blocked.has(e.id) || !parentsOk(e) || e.ins.some((c) => claimed.has(c))) continue
-        next.add(e.id); for (const c of e.ins) claimed.add(c)
-      }
-      const same = next.size === applied.size && [...next].every((x) => applied.has(x))
-      applied = next
-      if (same) break
+    const applied = new Set(), claimed = new Set()
+    const canJoin = (e, group, coins) => {
+      if (applied.has(e.id) || group.has(e.id)) return true
+      if (blocked.has(e.id)) return false
+      group.add(e.id)
+      for (const c of e.ins) { if (claimed.has(c) || coins.has(c)) return false; coins.add(c) }
+      return e.ins.every((c) => { const t = c.split(':')[0]; return !at.has(t) || canJoin(cand[at.get(t)], group, coins) })
+    }
+    for (let j = cand.length - 1; j >= 0; j--) {
+      const e = cand[j]
+      if (applied.has(e.id) || blocked.has(e.id)) continue
+      const group = new Set()
+      if (canJoin(e, group, new Set())) for (const id of group) { applied.add(id); for (const c of cand[at.get(id)].ins) claimed.add(c) }
     }
     const wantApplied = applied
     const isApplied = new Set(ring.filter((e) => pg.held(e.id) && !freshIds.has(e.id)).map((e) => e.id))
     const spentByApplied = new Set(ring.filter((e) => isApplied.has(e.id)).flatMap((e) => e.ins))
     const expected = new Map([...fresh].filter(([k]) => !spentByApplied.has(k)))
-    for (const [k, v] of mine) if (isApplied.has(k.split(':')[0])) expected.set(k, v)
+    // The applied sends' outputs that pay the wallet, from the node's decoding: their scripts among
+    // those the node derives from the wallet's descriptor, their asset and value as the node reads them.
+    const own = scriptsOf(pg)
+    for (const e of ring.filter((x) => isApplied.has(x.id))) {
+      for (const o of ej('decoderawtransaction', e.hex).vout) {
+        const k = e.id + ':' + o.n
+        if (!own.has(o.scriptPubKey.hex) || spentByApplied.has(k)) continue
+        expected.set(k, o.asset && o.value != null ? o.asset + '/' + BigInt(Math.round(o.value * 1e8)) : 'UNREADABLE BY THE NODE')
+      }
+    }
     const conflicts = ring.filter((e) => isApplied.has(e.id) && e.ins.some((c) => freshSpends.has(c)))
     const sameCoins = mine.size === expected.size && [...mine.keys()].every((k) => expected.has(k) && expected.get(k) === mine.get(k))
     const sameSet = wantApplied.size === isApplied.size && [...wantApplied].every((x) => isApplied.has(x))
@@ -643,6 +673,73 @@ try {
     ocli('generatetoaddress', '3', SINK_O); await connect(); await synced()
     await pg.sync(); await check(pg, 'O mined both', [['A', a], ['B', b]])
     void x
+  }
+
+
+  // GAP: past its derivation gap a wallet object made afresh from the descriptor does not recognise
+  // a self-send's outputs. History's row for a send the replay does not apply takes its figures from
+  // the wallet's own net change for it (index.html noteOwnTx: the signed set's details), which must
+  // be what the wallet itself counts for that send once it holds it.
+  if (CASES.has('GAP')) {
+    console.log('\n-- GAP. sends to the wallet\'s own addresses 1 to 30, then a self-send to 31: the row\'s figures come from the wallet\'s own recognition')
+    const c = await newCase([50]); await resetE()
+    const pg = page(c.ph, c.payee); await pg.sync()
+    const at = (k) => pg.sb.wollet.address(k).address().toUnconfidential().toString()
+    for (let k = 1; k <= 30; k++) {
+      await pg.pay(1_000_000, { to: at(k) })
+      if (k % 10 === 0) { await mine(1); await pg.sync() }
+    }
+    await mine(1); await pg.sync()
+    const self = at(31)
+    note(`the wallet's next address index after them: ${pg.sb.wollet.address(null).index()}; the self-send pays index 31`)
+    const fin = pg.build(2_000_000, { to: self }); const S = fin.extractTx(); const hex = S.toString()
+    const signed = pg.sb.wollet.psetDetails(fin).balance().balances().toJSON()
+    const fresh = new lwk.Wollet(network, pg.d.signer.wpkhSlip77Descriptor())
+    fresh.applyTransaction(new lwk.Transaction(hex))
+    note(`a fresh wallet object recognises ${fresh.utxos().length} of its ${ej('decoderawtransaction', hex).vout.length} outputs`)
+    await pg.send(fin); await pg.sync()
+    const held = pg.sb.wollet.transactions().find((t) => t.txid().toString() === S.txid().toString())
+    const counted = held ? held.balance().toJSON() : null
+    note(`the signed set's change ${JSON.stringify(signed)}; the wallet's own count once held ${JSON.stringify(counted)}`)
+    ok(counted && JSON.stringify(signed) === JSON.stringify(counted), '  the row\'s figures are what the wallet counts for the send once it holds it')
+    const kept = pg.P.replayChange && pg.P.replayChange.get(S.txid().toString())
+    ok(kept && JSON.stringify(kept) === JSON.stringify(signed), '  the page kept that change when it noted the send')
+    const row = own.rowFigures(hex, signed)
+    ok(row.readable && row.known && row.self && row.out.length === 0, '  the row: a payment to the wallet itself, only the fee leaves it')
+  }
+
+  // COST: what the replay costs each paint of the balance and of History on a wallet holding
+  // COST_TXS transactions (default 3000) with three sends left out. The page's own functions: with
+  // PAGE_REF set to an older commit, those of that commit.
+  if (CASES.has('COST')) {
+    const N = Number(process.env.COST_TXS || 3000)
+    console.log(`\n-- COST. a wallet holding ${N} transactions, three of its sends left out: the replay's work per paint`)
+    const c = await newCase([50, 50, 50]); await resetE()
+    const pg = page(c.ph, c.payee); await pg.sync()
+    const to = Array.from({ length: 18 }, (_, k) => pg.sb.wollet.address(k).address().toUnconfidential().toString())
+    for (let k = 0; k < N; k++) {
+      const id = ecli('-named', 'sendtoaddress', `address=${to[k % 18]}`, 'amount=0.001', 'assetlabel=bitcoin', 'fee_asset_label=bitcoin').trim()
+      pg.sb.wollet.applyTransaction(new lwk.Transaction(ej('gettransaction', id).hex))
+      if (k % 20 === 19) await mine(1)
+    }
+    await mine(1)
+    const big = pg.sb.wollet.utxos().filter((u) => u.unblinded().value() >= 4_000_000_000n).slice(0, 3).map((u) => u.outpoint().txid().toString() + ':' + u.outpoint().vout())
+    for (const k of big) {
+      const A = pg.build(1_000_000, { cs: [k] }), B = pg.build(2_000_000, { cs: [k] })
+      pg.P.noteOwnTx(B); pg.noteThenApply(A, true)
+    }
+    const held = pg.sb.wollet.transactions().length
+    const left = pg.P.replayView().plan.filter((q) => q.why === 'spent').length
+    note(`the wallet holds ${held} transactions; the replay leaves ${left} sends out`)
+    const time = (f, n) => { f(); const t = performance.now(); for (let i = 0; i < n; i++) f(); return (performance.now() - t) / n }
+    const balancePaint = () => pg.P.notAppliedNow()
+    const historyPaint = pg.P.replayCached
+      ? () => { const rc = pg.P.replayCached(); for (const q of rc.unapplied) rc.rows.get(q.id) }
+      : () => { const rv = pg.P.replayView(); for (const q of rv.plan.filter((x) => x.why === 'spent' || x.why === 'replay' || x.why === 'parent')) pg.P.replayRowAmounts(rv.entries.find((e) => e.id === q.id).hex) }
+    const b = time(balancePaint, 20), h = time(historyPaint, 20)
+    note(`per paint: the balance ${b.toFixed(3)} ms, History ${h.toFixed(3)} ms`)
+    if (pg.P.dropCache) note(`once per sync or send: ${time(() => { pg.P.dropCache(); pg.P.replayCached() }, 20).toFixed(3)} ms`)
+    ok(left === 3 && held >= N, '  the wallet and the sends left out are as set up')
   }
 
   // N33: more than 32 sends in the hour.

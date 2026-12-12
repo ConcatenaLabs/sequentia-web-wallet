@@ -51,12 +51,15 @@ export function readTxBytes (hex) {
     if (m > 10000) return null
     const outs = []
     for (let i = 0; i < m; i++) {
-      const af = byte(); const a = take(32)
-      if (af !== 1 && af !== 10 && af !== 11) throw new Error('asset')
+      // The asset: null (0x00), in the clear (0x01) or a commitment (0x0a, 0x0b).
+      const af = byte()
+      if (af !== 0 && af !== 1 && af !== 10 && af !== 11) throw new Error('asset')
+      const a = af === 0 ? null : take(32)
       const v = value()
-      const nf = byte(); if (nf === 2 || nf === 3) take(32); else if (nf !== 0) throw new Error('nonce')
+      // The nonce: none (0x00), in the clear (0x01) or a public key (0x02, 0x03).
+      const nf = byte(); if (nf === 1 || nf === 2 || nf === 3) take(32); else if (nf !== 0) throw new Error('nonce')
       const script = take(varint())
-      outs.push({ asset: af === 1 ? a.match(/../g).reverse().join('') : null, value: v, script })
+      outs.push({ asset: af === 1 ? a.match(/../g).reverse().join('').toLowerCase() : null, value: v, script: script.toLowerCase() })
     }
     return { ins, outs }
   } catch { return null }
@@ -90,16 +93,23 @@ export function heldView (wollet) {
 // they were sent: { id, ins } with `ins` from txInputs). Nothing is remembered from one sync to the
 // next: the same inputs give the same answer, and a spender that leaves the scan, or a block a
 // reorganisation takes back, changes the answer at the next sync by itself.
+//
+// The rule, in one pass. Left out first: a send the wallet holds, a second copy of a send, and a send
+// one of whose coins a transaction the wallet holds spends. Then the remaining sends are read from
+// the NEWEST to the oldest. A send is applied when none of its coins is spent by a send already
+// applied, and every send of the replay whose output it spends can be applied by this same test: it
+// is then applied with them. A send that fails is left out, and with it everything built on it. So
+// of two sends of the replay that spend a coin in common, the newer one is applied together with the
+// sends it is built on, and the older one is left out unless the newer one is. Proved by enumeration
+// (replay-plan-enumeration.test.mjs).
 // -> one { id, apply, why, by, byHeight } for each entry, in order:
 //   'held'   the wallet holds it already (the scan returned it): nothing to apply.
+//   'copy'   the same send as an earlier entry: decided once, there.
 //   'spent'  another transaction the wallet holds, in a block or not, spends one of its coins:
 //            not applied (applied, the kit would count that coin's value twice). `by` names it,
 //            `byHeight` is its block height or null.
-//   'replay' a later send of the replay, applied now, spends one of its coins (a faster version of
-//            the same payment): not applied. `by` names it.
-//   'parent' it spends an output of a send of the replay that is not applied now: not applied
-//            either. `by` names that send.
-//   'copy'   the same send as an earlier entry: decided once, there.
+//   'replay' a send of the replay that is applied spends one of its coins: not applied. `by` names it.
+//   'parent' a send of the replay it is built on cannot be applied: not applied either. `by` names it.
 //   'apply'  applied. A send whose coins cannot be read from its bytes is applied, as before.
 export function replayPlan (held, entries) {
   const lc = (s) => String(s).toLowerCase()
@@ -108,54 +118,49 @@ export function replayPlan (held, entries) {
   for (const h of held) for (const c of h.ins || []) { const k = lc(c); if (!spenders.has(k)) spenders.set(k, []); spenders.get(k).push(h) }
   const firstAt = new Map()
   entries.forEach((e, i) => { if (!firstAt.has(lc(e.id))) firstAt.set(lc(e.id), i) })
-  const plan = entries.map((e, i) => {
+  const fixed = entries.map((e, i) => {
     const id = lc(e.id)
     if (firstAt.get(id) !== i) return { id: e.id, apply: false, why: 'copy', by: e.id }
     if (heldIds.has(id)) return { id: e.id, apply: false, why: 'held' }
     // Every input is read: a spender in a block, when one is, is the one named.
     const others = (e.ins || []).flatMap((c) => (spenders.get(lc(c)) || []).filter((h) => lc(h.id) !== id))
-    if (!others.length) return { id: e.id, apply: true, why: 'apply' }
+    if (!others.length) return null
     const by = others.find((h) => h.height != null) || others[0]
     return { id: e.id, apply: false, why: 'spent', by: by.id, byHeight: by.height ?? null }
   })
-  // Between the replay's own sends, two rules, read together to a fixed point: of two that spend a
-  // coin in common, the later one that is applied wins ('replay'); and one that spends an output of a
-  // send not applied now is not applied either ('parent'). Each round computes both from the last
-  // round's answer; they stop when a round changes nothing. Should they not settle (no ordinary
-  // wallet reaches that), every send either round left out stays out: not applying never counts a
-  // coin twice.
-  const base = plan.slice()
-  const ids = entries.map((e) => lc(e.id))
-  const parentOf = (i, out) => (entries[i].ins || []).map((c) => lc(c).split(':')[0]).find((t) => out.has(t))
-  let cur = base.slice(), prev = null
-  for (let round = 0; round <= entries.length + 1; round++) {
-    const next = base.slice()
-    // 'parent', given the sends the last round left out, closed over itself.
-    const out = new Set(cur.map((p, i) => (!p.apply && p.why !== 'held' && p.why !== 'copy') ? ids[i] : null).filter(Boolean))
-    for (let changed = true; changed;) {
-      changed = false
-      next.forEach((p, i) => {
-        if (!p.apply) return
-        const t = parentOf(i, out)
-        if (t) { next[i] = { id: entries[i].id, apply: false, why: 'parent', by: entries[ids.indexOf(t)].id }; out.add(ids[i]); changed = true }
-      })
+  const ins = entries.map((e) => (e.ins || []).map(lc))
+  // The sends of the replay a send is built on (it spends one of their outputs).
+  const parentsOf = (i) => [...new Set(ins[i].map((c) => c.split(':')[0]).filter((t) => firstAt.has(t)).map((t) => firstAt.get(t)))]
+  const applied = new Set(), left = new Map(), claimedBy = new Map()
+  // Whether send i can be applied now, with the sends it is built on (gathered in `group`, their
+  // coins in `coins`): null when it can, else why not. Nothing is applied until the whole group passes.
+  const fits = (i, group, coins) => {
+    if (applied.has(i) || group.has(i)) return null
+    if (fixed[i] && fixed[i].why === 'held') return null
+    if (fixed[i]) return { why: 'out' }
+    group.add(i)
+    for (const c of ins[i]) {
+      if (claimedBy.has(c)) return { why: 'replay', by: claimedBy.get(c) }
+      if (coins.has(c)) return { why: 'replay', by: entries[[...group].find((g) => g !== i && ins[g].includes(c)) ?? i].id }
+      coins.add(c)
     }
-    // 'replay', among the sends still applied: the latest that spends a coin claims it.
-    const claimed = new Map()
-    for (let j = entries.length - 1; j >= 0; j--) {
-      if (!next[j].apply) continue
-      const ins = (entries[j].ins || []).map(lc)
-      const by = ins.map((c) => claimed.get(c)).find(Boolean)
-      if (by) { next[j] = { id: entries[j].id, apply: false, why: 'replay', by }; continue }
-      for (const c of ins) claimed.set(c, entries[j].id)
-    }
-    const same = next.every((p, i) => p.apply === cur[i].apply && p.why === cur[i].why)
-    prev = cur; cur = next
-    if (same) return cur
+    for (const j of parentsOf(i)) if (fits(j, group, coins)) return { why: 'parent', by: entries[j].id }
+    return null
   }
-  return cur.map((p, i) => (p.apply && !prev[i].apply) ? prev[i] : p)
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (fixed[i] || applied.has(i)) continue
+    const group = new Set(), coins = new Set()
+    const no = fits(i, group, coins)
+    if (!no) for (const g of group) { applied.add(g); for (const c of ins[g]) claimedBy.set(c, entries[g].id) }
+    else left.set(i, no)
+  }
+  return entries.map((e, i) => {
+    if (fixed[i]) return fixed[i]
+    if (applied.has(i)) return { id: e.id, apply: true, why: 'apply' }
+    const no = left.get(i)
+    return { id: e.id, apply: false, why: no.why, by: no.by ?? null }
+  })
 }
-
 
 // The replay read against the wallet: { entries, plan } (entries: { id, ins, hex }). The ring is
 // pruned in place of entries older than maxAgeMs; an entry whose bytes the kit cannot read is left out.
@@ -168,14 +173,40 @@ export function replayNow (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_
 }
 
 // After a scan: the replay's sends applied as replayPlan says. Answers the txids applied.
-export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_TX_MAX_AGE_MS) {
+// `onApplied(txid, change)`: the wallet's own net change for each send it applies (applyTransaction's
+// balance, per asset, fee included), as the wallet recognises its outputs.
+export function reapplyUnseen (wollet, ring, toTx, now = Date.now(), maxAgeMs = OWN_TX_MAX_AGE_MS, onApplied = null) {
   const { entries, plan } = replayNow(wollet, ring, toTx, now, maxAgeMs)
   const applied = []
   plan.forEach((p, i) => {
     if (!p.apply) return
-    try { wollet.applyTransaction(toTx(entries[i].hex)); applied.push(p.id) } catch {}
+    try {
+      const b = wollet.applyTransaction(toTx(entries[i].hex)); applied.push(p.id)
+      if (onApplied) try { onApplied(p.id, b && b.toJSON ? b.toJSON() : null) } catch {}
+    } catch {}
   })
   return applied
+}
+
+// What a send moves, for its row: from its bytes (`hex`) and the wallet's own net change for it
+// (`change`: per asset, fee included, as applyTransaction or the signed set's details give it; null
+// when the wallet has not given it). -> { readable: false } when the bytes cannot be read; else
+// { readable: true, known, self, out: [{ hex, atoms }], fee }: `fee` the fee output when in the clear;
+// `known` false when the change is not there (nothing is said about what it pays); else `out` what
+// leaves the wallet per asset beyond the fee, and `self` when nothing does.
+export function rowFigures (hex, change) {
+  const t = readTxBytes(hex)
+  if (!t) return { readable: false }
+  const f = t.outs.find((o) => !o.script)
+  const fee = f && f.asset && f.value != null ? { hex: f.asset, atoms: String(f.value) } : null
+  if (!change || typeof change !== 'object') return { readable: true, known: false, fee }
+  const out = []
+  for (const [a, v] of Object.entries(change)) {
+    let left = -BigInt(v)
+    if (fee && fee.hex.toLowerCase() === a.toLowerCase()) left -= BigInt(fee.atoms)
+    if (left > 0n) out.push({ hex: a, atoms: String(left) })
+  }
+  return { readable: true, known: true, self: out.length === 0, out, fee }
 }
 
 // Coins the wallet counts as unspent although a transaction it holds spends them (SWK #118: when a
