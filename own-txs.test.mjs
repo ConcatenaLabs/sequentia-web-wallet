@@ -3,7 +3,7 @@
 // does: every output of the transaction it is given goes back into the unspent set.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { reapplyUnseen, OWN_TX_MAX_AGE_MS } from './own-txs.js'
+import { reapplyUnseen, OWN_TX_MAX_AGE_MS, heldView, replayNow } from './own-txs.js'
 
 const tx = (id, spends = [], outs = 1) => ({ id, spends, outs, txid: () => ({ toString: () => id }) })
 
@@ -232,9 +232,9 @@ test('rowFigures: a change with no entry is not known (never SELF); a trade has 
   // A trade: 0.2 of the fee asset out, 500 of another asset in, the fee paid by this wallet.
   const trade = rowFigures(send.hex, { [pol]: String(-(20000000 + 788)), [other]: '500' })
   assert.deepEqual([trade.self, trade.out, trade.in], [false, [{ hex: pol, atoms: '20000000' }], [{ hex: other, atoms: '500' }]])
-  // The other way: the other asset out, the fee asset in beyond the fee.
-  const back = rowFigures(send.hex, { [pol]: String(30000000 - 788), [other]: '-500' })
-  assert.deepEqual([back.self, back.out, back.in], [false, [{ hex: other, atoms: '500' }], [{ hex: pol, atoms: '30000000' }]])
+  // The other way, the other side paying the fee: the fee asset in as the wallet counts it, no fee.
+  const back = rowFigures(send.hex, { [pol]: '30000000', [other]: '-500' })
+  assert.deepEqual([back.self, back.out, back.in, back.fee], [false, [{ hex: other, atoms: '500' }], [{ hex: pol, atoms: '30000000' }], null])
   // Nothing out beyond the fee but something in: not SELF.
   const got = rowFigures(send.hex, { [pol]: '-788', [other]: '1000' })
   assert.deepEqual([got.self, got.out, got.in], [false, [], [{ hex: other, atoms: '1000' }]])
@@ -266,4 +266,52 @@ test('replayPlan: a send built on two parents that cannot both stand names the p
   // The other order: A newer than B.
   const p2 = replayPlan([], [B, A, C])
   assert.equal(p2[2].by, B.id)
+})
+
+test('rowFigures: the fee is this wallet\'s only when its entry for the fee asset is at most minus the fee', () => {
+  const send = realTxs.find((t) => t.name === 'an ordinary send'), pol = send.vout[0].asset
+  const multi = realTxs.find((t) => t.name === 'a multi-asset send'), other = multi.vout[0].asset
+  const fee = { hex: pol, atoms: '788' }
+  // Paid by this wallet: taken out of the entry and shown.
+  assert.deepEqual(rowFigures(send.hex, { [pol]: '-1788' }), { readable: true, known: true, self: false, out: [{ hex: pol, atoms: '1000' }], in: [], fee })
+  // Something came in and someone else paid the fee: shown as the wallet counts it, never fee + it.
+  assert.deepEqual(rowFigures(send.hex, { [pol]: '5000' }), { readable: true, known: true, self: false, out: [], in: [{ hex: pol, atoms: '5000' }], fee: null })
+  // A small payment out, someone else paying the fee: still OUT of what left, never turned into IN.
+  assert.deepEqual(rowFigures(send.hex, { [pol]: '-300' }), { readable: true, known: true, self: false, out: [{ hex: pol, atoms: '300' }], in: [], fee: null })
+  // The fee asset not in the change at all: not this wallet's fee.
+  assert.deepEqual(rowFigures(send.hex, { [other]: '-40' }), { readable: true, known: true, self: false, out: [{ hex: other, atoms: '40' }], in: [], fee: null })
+  // Exactly minus the fee: a payment to oneself (it cannot be told from someone else paying exactly that).
+  assert.deepEqual(rowFigures(send.hex, { [pol]: '-788' }), { readable: true, known: true, self: true, out: [], in: [], fee })
+  // Asset ids in another letter case are the same asset.
+  assert.deepEqual(rowFigures(send.hex, { [pol.toUpperCase()]: '-1788' }).fee, fee)
+})
+
+test('replayPlan: a send whose parents all stand but which spends a coin one of them spends names that one, never as its parent', () => {
+  const X = 'f'.repeat(64)
+  const P = { id: 'a'.repeat(64), ins: [X + ':0'] }
+  const C = { id: 'c'.repeat(64), ins: [X + ':0', P.id + ':0'] }
+  const plan = replayPlan([], [P, C])
+  assert.deepEqual([plan[0].apply, plan[1].apply, plan[1].why, plan[1].by], [true, false, 'replay', P.id])
+})
+
+test('replayPlan: of two parents, one held and one left out, the one left out is named', () => {
+  const X = 'f'.repeat(64), Y = 'e'.repeat(64)
+  const H = { id: 'a'.repeat(64), ins: [Y + ':0'] }   // held by the wallet
+  const A = { id: 'b'.repeat(64), ins: [X + ':0'] }, B = { id: 'd'.repeat(64), ins: [X + ':0'] }
+  const C = { id: 'c'.repeat(64), ins: [H.id + ':0', A.id + ':0', B.id + ':0'] }
+  const plan = replayPlan([{ id: H.id, ins: H.ins, height: null }], [H, A, B, C])
+  assert.deepEqual(plan.map((q) => q.why), ['held', 'replay', 'apply', 'parent'])
+  assert.equal(plan[3].by, A.id, 'not the held parent, not the applied one')
+})
+
+test('heldView: a wallet that cannot be read throws rather than reading as empty', () => {
+  assert.throws(() => heldView({ transactions () { throw new Error('busy') } }), /busy/)
+  assert.throws(() => replayNow({ transactions () { throw new Error('busy') } }, [], () => null), /busy/)
+})
+
+test('replayNow: a send exactly an hour old is dropped', () => {
+  const now = 10_000_000
+  const ring = [{ hex: 'aa', at: now - OWN_TX_MAX_AGE_MS }, { hex: 'bb', at: now - OWN_TX_MAX_AGE_MS + 1 }]
+  replayNow({ transactions: () => [] }, ring, () => ({ txid: () => ({ toString: () => 'x' }) }), now)
+  assert.deepEqual(ring.map((e) => e.hex), ['bb'])
 })
