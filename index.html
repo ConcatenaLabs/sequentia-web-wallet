@@ -13530,7 +13530,7 @@ function stakeCtx(){
       return [...btc.p2wpkh(bytes).script].map(b=>b.toString(16).padStart(2,'0')).join('');
     },
     esplora: (path) => fetch(ESPLORA + path, {cache:'no-store'}),
-    delegation: (controller) => fetch((stakeRecords.explorerOrigin((DEV_CHAIN && DEV_CHAIN.esplora) || ESPLORA) || location.origin) + '/delegation/' + controller, {cache:'no-store'}),
+    delegation: (controller) => fetch((stakeRecords.explorerOrigin(ESPLORA) || location.origin) + '/delegation/' + controller, {cache:'no-store'}),
     knownRecord: () => {
       const r = DELEG || (STAKING && STAKING.record) || (keptReading() && keptReading().record);
       return r && /^[0-9a-f]{64}$/.test(String(r.txid)) && Number.isInteger(Number(r.vout)) && Number(r.vout) >= 0
@@ -14191,9 +14191,11 @@ async function reviewLeave(note){
   const addr = wollet.address(undefined).address().toUnconfidential().toString();
   // A join of this wallet still waiting for the network (another device's) would put the wallet in
   // its pool once this record is gone: read before the review on a best-effort basis so an
-  // unavailable staking-address history page cannot block leaving a verified membership.
+  // unavailable staking-address history page cannot block leaving a verified membership, while
+  // disclosing honestly when it could not be checked.
   let waiting = [];
-  try{ waiting = await stakeRecords.waitingRecords(ctx, { except: DELEG.txid }); }catch{}
+  let waitingUnchecked = false;
+  try{ waiting = await stakeRecords.waitingRecords(ctx, { except: DELEG.txid }); }catch{ waitingUnchecked = true; }
   const plan = stakeRecords.planLeave(ctx, DELEG);
   const W = STAKE_WORDS;
   const {m, ok, st} = modalRows({plain: true, title: W.leaveTitle, kv:[
@@ -14202,7 +14204,8 @@ async function reviewLeave(note){
     [W.rowBack, W.leaveBack(W.atLeast(tSEQ(plan.back)))],
     [W.rowFee, W.atMost(tSEQ(plan.fee))],
     [W.rowStake, W.rowStakeStays],
-    ...(waiting.length ? [[W.rowWaiting, W.leaveWaiting(poolName(waiting[0].signer))]] : []),
+    ...(waiting.length ? [[W.rowWaiting, W.leaveWaiting(poolName(waiting[0].signer))]]
+      : waitingUnchecked ? [[W.rowWaiting, W.leaveWaitingUnchecked]] : []),
   ]});
   m.querySelector('.card').insertBefore(el('p','sub', W.leaveBody), m.querySelector('.kv'));
   stakeReviewNote(m, note);

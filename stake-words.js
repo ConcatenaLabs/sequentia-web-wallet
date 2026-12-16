@@ -122,6 +122,7 @@ export const STAKE_WORDS = Object.freeze({
     + 'affected and can still be taken back; the membership can be left once fees are lower.',
   // A join of this wallet still waiting for the network when it leaves a pool.
   leaveWaiting: (pool) => `A join of this wallet is still waiting for the network: once you leave, it puts this wallet in ${pool}.`,
+  leaveWaitingUnchecked: 'Could not check for joins waiting from another device: if one is waiting, it could still put this wallet in another pool once you leave.',
   rowWaiting: 'Then',
   rowStakeStays: 'stays staked',
   joiningToast: 'Joining the pool:',

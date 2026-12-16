@@ -471,3 +471,67 @@ test('F5 and F6: the way out under the two-families refusal; R5\'s sentence for 
   assert.match(html, /const held = isWayOut\(review\) && stakeRecords\.answerClass\(e\)\.kind==='conflict';/)
   assert.doesNotMatch(html, /_wayOutAt|WAY_OUT_MS/)
 })
+
+test('stakeCtx().delegation derives origin from ESPLORA and never reads DEV_CHAIN.esplora', async () => {
+  const SR = await import('./stake-records.js')
+  const body = fn('function stakeCtx(')
+  assert.doesNotMatch(body, /DEV_CHAIN\s*&&\s*DEV_CHAIN\.esplora|DEV_CHAIN\.esplora/)
+  const fetched = []
+  const mk = (ESPLORA, origin) => run(body + '\nthis.ctx = stakeCtx;', {
+    lwk: {}, network: {}, delegMnemonic: () => '', signer: { stakerPublicKey: () => '02' + '11'.repeat(32) },
+    btc: { p2wpkh: () => ({ script: new Uint8Array(22) }) },
+    ESPLORA, DEV_CHAIN: { esplora: 'https://wrong.example/api', genesis: 'ab'.repeat(32) },
+    location: { origin }, stakeRecords: SR,
+    fetch: (url, opts) => { fetched.push({ url, opts }); return Promise.resolve({ ok: true, status: 200 }) },
+    DELEG: null, STAKING: null, keptReading: () => null, broadcastSeqRaw () {}, signAuthorization () {},
+    planAuthorization () {}, signPlannedAuthorization () {}, wollet: null, POLICY_HEX: '', stakeWalletTxs: () => [],
+    ownUnconfirmed: () => () => false, _syncInFlight: null, sync () {}, refreshDelegation () {}, FEE_RATES_READ: true,
+    tipHeight () {}, POS_RECORDS_V2_HEIGHT: 1, policyFeeRate () {}, feeRateFor () {}, policyRate () {},
+    anchorHeightOf () {}, spendAnchorHeight () {}, UNBOND_ANCHOR_DEPTH: 2016, STAKE_AUTH_HEIGHT: null, STAKES: 'stakes', localStorage: {},
+  })
+  const ctrl = '02' + '11'.repeat(32)
+  await mk('https://explorer.example/api', 'https://wallet.example').ctx().delegation(ctrl)
+  assert.strictEqual(fetched.pop().url, `https://explorer.example/delegation/${ctrl}`)
+  await mk('/api', 'https://sequentiatestnet.com').ctx().delegation(ctrl)
+  assert.strictEqual(fetched.pop().url, `https://sequentiatestnet.com/delegation/${ctrl}`)
+})
+
+test('reviewLeave keeps Leave available when waitingRecords fails and displays an honest unchecked notice', async () => {
+  const runLeave = async (waitingRecords) => {
+    let modalArgs = null
+    const card = { insertBefore () {} }
+    const m = { querySelector: (q) => (q === '.card' ? card : null), remove () {} }
+    const sb = run(fn('async function reviewLeave(') + '\nthis.reviewLeave = reviewLeave;', {
+      stakeCtx: () => ({}),
+      wollet: { address: () => ({ address: () => ({ toUnconfidential: () => ({ toString: () => 'ert1qme' }) }) }) },
+      DELEG: { txid: 'a'.repeat(64), vout: 0, signer: '03be464a' + '00'.repeat(29), atoms: 100000n, confirmed: true },
+      STAKE_WORDS,
+      poolName: (s) => 'Pool ' + s.slice(0, 8),
+      tSEQ: (n) => String(n),
+      el,
+      stakeReviewNote () {},
+      modalRows: (args) => { modalArgs = args; return { m, ok: {}, st: {} } },
+      stakeRecords: {
+        waitingRecords,
+        planLeave: () => ({ back: 99000n, fee: 1000n }),
+      },
+    })
+    await sb.reviewLeave()
+    return modalArgs
+  }
+  const failed = await runLeave(async () => { throw new Error('HTTP 500') })
+  assert.ok(failed, 'Leave modal still opens when waitingRecords fails')
+  assert.ok(STAKE_WORDS.leaveWaitingUnchecked, 'unchecked notice string exists in STAKE_WORDS')
+  assert.deepStrictEqual(
+    [...(failed.kv.find(([k]) => k === STAKE_WORDS.rowWaiting) || [])],
+    [STAKE_WORDS.rowWaiting, STAKE_WORDS.leaveWaitingUnchecked],
+    'Leave modal discloses that waiting joins from other devices could not be checked',
+  )
+  const empty = await runLeave(async () => [])
+  assert.strictEqual(empty.kv.find(([k]) => k === STAKE_WORDS.rowWaiting), undefined, 'no notice when waitingRecords returns empty')
+  const found = await runLeave(async () => [{ signer: '03be464a' + '11'.repeat(29) }])
+  assert.deepStrictEqual(
+    [...(found.kv.find(([k]) => k === STAKE_WORDS.rowWaiting) || [])],
+    [STAKE_WORDS.rowWaiting, STAKE_WORDS.leaveWaiting('Pool 03be464a')],
+  )
+})

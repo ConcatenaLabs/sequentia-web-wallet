@@ -617,7 +617,9 @@ async function recordsInTx(ctx, tx, mine, fallbackStart = null){
       if (!out || typeof out !== 'object') continue;
       const signer = parseDelegationOutputScript(ctx, out.scriptpubkey, mine);
       if (!signer) continue;
-      if (!Number.isSafeInteger(out.value) || out.value < 0) continue;
+      if (out.value == null && typeof out.valuecommitment === 'string' && out.valuecommitment.length) continue;
+      if (!Number.isSafeInteger(out.value) || out.value < 0)
+        throw new Error('a delegation output has an unreadable value');
       found.push({ txid: tx.txid, vout, signer, atoms: BigInt(out.value), confirmed: height != null, height });
     }
     return found;
@@ -644,7 +646,10 @@ function recordsSpentBy(ctx, tx, mine){
     const prev = i.prevout;
     if (!prev || typeof prev !== 'object') continue;
     const signer = parseDelegationOutputScript(ctx, prev.scriptpubkey, mine);
-    if (!signer || !Number.isSafeInteger(prev.value) || prev.value < 0) continue;
+    if (!signer) continue;
+    if (prev.value == null && typeof prev.valuecommitment === 'string' && prev.valuecommitment.length) continue;
+    if (!Number.isSafeInteger(prev.value) || prev.value < 0)
+      throw new Error('a spent delegation output has an unreadable value');
     out.push({ txid: i.txid, vout: i.vout, signer, atoms: BigInt(prev.value), confirmed: false });
   }
   return out;
@@ -681,9 +686,8 @@ async function scripthashUtxos(ctx, sh){
   return parseScripthashUtxos(await r.json());
 }
 
-async function rawHistoryPage(ctx, path, { allow404 = false } = {}){
+async function rawHistoryPage(ctx, path){
   const r = await ctx.esplora(path);
-  if (allow404 && r.status === 404) return { txs: [], unconfirmed: 0 };
   if (!r.ok) throw new Error(`explorer ${path}: HTTP ${r.status}`);
   const txs = await r.json();
   if (!Array.isArray(txs)) throw new Error('the explorer\u2019s history is not a list');
@@ -707,13 +711,12 @@ async function chainTipSnapshot(ctx){
 }
 
 async function verifyBlockHashAt(ctx, height, expectedHash){
-  let served = null;
-  try { served = await text(ctx, `/block-height/${height}`); } catch { served = null; }
-  if (served !== expectedHash)
+  const served = (await text(ctx, `/block-height/${height}`)).toLowerCase();
+  if (served !== String(expectedHash).toLowerCase())
     throw new Error('the explorer\u2019s delegation map names a replaced block');
 }
 
-function parseDelegationAnswer(v, mine){
+function parseDelegationAnswer(v, mine, lwk = null){
   if (!v || typeof v !== 'object' || Array.isArray(v))
     throw new Error('the explorer\u2019s delegation answer is not an object');
   if (v.controller !== mine)
@@ -734,17 +737,12 @@ function parseDelegationAnswer(v, mine){
     if (typeof v.signer !== 'string' || !PUB33.test(v.signer))
       throw new Error('the explorer\u2019s delegation answer has an invalid signer key');
     // Verify the compressed key decodes as a valid secp256k1 delegation pubkey when SWK is loaded.
-    ctxCheckSignerKey(v.signer);
+    if (lwk && typeof lwk.sequentiaDelegationScript === 'function'){
+      lwk.sequentiaDelegationScript(v.signer, v.signer);
+    }
     signer = v.signer;
   }
   return { signer, tipHeight: tip.height, tipHash: tip.hash };
-}
-
-let _lastLwkForKeyCheck = null;
-function ctxCheckSignerKey(signerHex){
-  if (_lastLwkForKeyCheck && typeof _lastLwkForKeyCheck.sequentiaDelegationScript === 'function'){
-    _lastLwkForKeyCheck.sequentiaDelegationScript(signerHex, signerHex);
-  }
 }
 
 async function delegationAtOrigin(ctx, mine){
@@ -753,13 +751,8 @@ async function delegationAtOrigin(ctx, mine){
   if (!r || typeof r.status !== 'number') throw new Error('explorer /delegation gave no response');
   if (r.status === 404 || r.status === 405) return { route: 'absent' };
   if (r.status !== 200) throw new Error(`explorer /delegation/${mine}: HTTP ${r.status}`);
-  _lastLwkForKeyCheck = ctx.lwk || null;
-  try {
-    const v = await r.json();
-    return { route: 'answered', answer: parseDelegationAnswer(v, mine) };
-  } finally {
-    _lastLwkForKeyCheck = null;
-  }
+  const v = await r.json();
+  return { route: 'answered', answer: parseDelegationAnswer(v, mine, ctx.lwk || null) };
 }
 
 // Follow one confirmed membership forward from `start` along its spend chain
@@ -941,8 +934,8 @@ function flattenProbeSigners(ctx){
 //    `P2WPKH(mine)` confirmed history newest-first (`KEY_HISTORY_PAGES = 40`).
 // Any 5xx, malformed answer, disagreement between explorer endpoints, spender
 // 404, or cap reached throws rather than claiming the wallet is in no pool.
-async function findWhereItStands(ctx, { needWaiting = false } = {}){
-  const mine = String(ctx.stakerPublicKey()).toLowerCase();
+async function findWhereItStands(ctx, { needWaiting = false, mine: mineArg = null } = {}){
+  const mine = String(mineArg != null ? mineArg : ctx.stakerPublicKey()).toLowerCase();
   if (!PUB33.test(mine)) throw new Error('controller must be a 33-byte compressed public key');
 
   const waiting = [];
@@ -951,32 +944,42 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
       waiting.push({ txid: r.txid, vout: Number(r.vout), signer: r.signer, atoms: BigInt(r.atoms), confirmed: false });
   };
 
-  const own = [];
-  for (const t of (ctx.walletTxs ? ctx.walletTxs() : []) || []){
-    if (!t || typeof t.hex !== 'string' || !t.hex.length) continue;
-    const found = ctx.lwk.findDelegationRecords(t.hex, mine) || [];
-    if (!found.length) continue;
-    let h = Number.isInteger(t.height) && t.height >= 0 ? t.height : null;
-    if (h == null){
-      const etx = await txJson(ctx, t.txid);
-      if (!etx) continue;
-      if (etx.status && typeof etx.status.confirmed === 'boolean') h = blockHeightOf(etx);
+  let ownCache = null;
+  const loadOwn = async () => {
+    if (ownCache) return ownCache;
+    const own = [];
+    for (const t of (ctx.walletTxs ? ctx.walletTxs() : []) || []){
+      if (!t || typeof t.hex !== 'string' || !t.hex.length) continue;
+      const found = ctx.lwk.findDelegationRecords(t.hex, mine) || [];
+      if (!found.length) continue;
+      let h = Number.isInteger(t.height) && t.height >= 0 ? t.height : null;
+      if (h == null){
+        const etx = await txJson(ctx, t.txid);
+        if (!etx) continue;
+        if (etx.status && typeof etx.status.confirmed === 'boolean') h = blockHeightOf(etx);
+      }
+      for (const f of found){
+        const rec = { txid: t.txid, vout: Number(f.vout), signer: String(f.signer).toLowerCase(), atoms: BigInt(f.value), confirmed: h != null };
+        if (h != null) own.push({ height: h, record: rec });
+        else noteWaiting(rec);
+      }
     }
-    for (const f of found){
-      const rec = { txid: t.txid, vout: Number(f.vout), signer: String(f.signer).toLowerCase(), atoms: BigInt(f.value), confirmed: h != null };
-      if (h != null) own.push({ height: h, record: rec });
-      else noteWaiting(rec);
-    }
-  }
-  own.sort((a, b) => b.height - a.height);
+    own.sort((a, b) => b.height - a.height);
+    ownCache = own;
+    return own;
+  };
 
   let live = null;
-  const tried = new Set();
+  const tried = new Map();
   const follow = async (start) => {
     const key = `${start.txid}:${Number(start.vout)}`;
-    if (tried.has(key)) return null;
-    tried.add(key);
-    return membershipFrom(ctx, mine, start);
+    if (tried.has(key)){
+      const prev = tried.get(key);
+      return prev.kind === 'not-in-block' ? prev : null;
+    }
+    const res = await membershipFrom(ctx, mine, start);
+    tried.set(key, res);
+    return res;
   };
 
   const p2wpkhSpk = ctx.stakerScript();
@@ -984,7 +987,7 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
   let p2wpkhCache = null;
   const loadP2wpkhFirst = async () => {
     if (p2wpkhCache) return p2wpkhCache;
-    const fetched = await rawHistoryPage(ctx, `/scripthash/${p2wpkhSh}/txs`, { allow404: true });
+    const fetched = await rawHistoryPage(ctx, `/scripthash/${p2wpkhSh}/txs`);
     for (const tx of fetched.txs){
       if (blockHeightOf(tx) == null){
         if ((!Array.isArray(tx.vout) || tx.vout.length === 0) && !spendsFromScript(tx, p2wpkhSpk)) continue;
@@ -1052,7 +1055,7 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
           if (m && m.kind === 'in-force') live = { record: m.record, mempoolSpend: m.mempoolSpend };
         }
         if (!live){
-          for (const { height, record } of own){
+          for (const { height, record } of await loadOwn()){
             if (height < endedAt) break;
             const m = await follow(record);
             if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
@@ -1077,7 +1080,7 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
         if (m && m.kind === 'in-force') live = { record: m.record, mempoolSpend: m.mempoolSpend };
       }
       if (!live){
-        for (const { height, record } of own){
+        for (const { height, record } of await loadOwn()){
           if (height <= ans.tipHeight) break;
           const m = await follow(record);
           if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
@@ -1118,18 +1121,24 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
           }
           for (const start of starts){
             const m = await follow(start);
-            if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break probes; }
+            if (!m) continue;
+            if (m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break probes; }
+            if (u.height != null && m.kind === 'not-in-block')
+              throw new Error('the explorer\u2019s coin list and its transaction disagree');
           }
         }
       }
     }
     // 3. The newest confirmed record(s) in the wallet's own transactions.
-    if (!live && own.length){
-      const topH = own[0].height;
-      for (const { height, record } of own){
-        if (height < topH) break;
-        const m = await follow(record);
-        if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
+    if (!live){
+      const own = await loadOwn();
+      if (own.length){
+        const topH = own[0].height;
+        for (const { height, record } of own){
+          if (height < topH) break;
+          const m = await follow(record);
+          if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
+        }
       }
     }
     // 4. The staking address's P2WPKH history newest-first.
@@ -1166,6 +1175,10 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
   return { live, waiting: still, p2wpkhFirstPage: p2wpkhCache ? p2wpkhCache.txs : null };
 }
 
+function isNoWalletKeyError(e){
+  return e instanceof TypeError || /\bno wallet\b/i.test(String((e && e.message) || ''));
+}
+
 // Find this wallet's confirmed delegation record in force:
 // `{ txid, vout, atoms, signer, confirmed: true }` (with `leaving` or `moving`
 // noted when an unconfirmed spend is in the mempool), or null when no record is
@@ -1173,8 +1186,14 @@ async function findWhereItStands(ctx, { needWaiting = false } = {}){
 // validation, or explorer-consistency error so a failed read is never taken for
 // "not in a pool".
 export async function findDelegation(ctx, _opts = {}){
-  try { ctx.stakerPublicKey(); } catch { return null; }
-  const { live } = await findWhereItStands(ctx, { needWaiting: false });
+  if (!ctx || typeof ctx.stakerPublicKey !== 'function') return null;
+  let mine;
+  try { mine = ctx.stakerPublicKey(); } catch (e) {
+    if (isNoWalletKeyError(e)) return null;
+    throw e;
+  }
+  if (mine == null || mine === '') return null;
+  const { live } = await findWhereItStands(ctx, { needWaiting: false, mine });
   if (!live) return null;
   const out = { ...live.record, confirmed: true };
   if (live.mempoolSpend){
@@ -1887,7 +1906,7 @@ async function heldPayments(ctx, named, tip, { cachedPage = null, bestEffort = f
   let txs = cachedPage;
   if (!txs){
     try {
-      txs = (await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`, { allow404: true })).txs;
+      txs = (await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`)).txs;
     } catch (e) {
       if (bestEffort) return [];
       throw e;
@@ -2237,7 +2256,7 @@ export async function buildLeave(ctx, deleg, address){
 // in its pool. Any lookup that does not answer throws.
 export async function waitingRecords(ctx, { except } = {}){
   const mine = String(ctx.stakerPublicKey()).toLowerCase(), spk = ctx.stakerScript();
-  const { txs } = await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`, { allow404: true });
+  const { txs } = await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`);
   const out = [];
   for (const t of txs){
     if (blockHeightOf(t) != null || t.txid === except) continue;

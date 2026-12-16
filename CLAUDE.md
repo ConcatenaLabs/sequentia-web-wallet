@@ -359,17 +359,26 @@ Root is flat: production modules and tests sit side by side.
   (`returnFloorAtoms`: 1,000 atoms or the node's dust for it at tSEQ's price, whichever is more),
   never below the network's minimum (`floorFeeAtoms`: the reference fee rounded up, then the atoms
   at tSEQ's rate rounded up, as the node values them); below even that it is refused in Ambra's words
-  (`LEAVE_UNAFFORDABLE`). Before a leave is signed, `waitingRecords` reads the key's unconfirmed
-  history for a join of this wallet still waiting, which the leave's review names. A join, a move
+  (`LEAVE_UNAFFORDABLE`). Before a leave review opens, `waitingRecords` reads the staking key's
+  unconfirmed history on a best-effort basis for a join of this wallet still waiting: when found,
+  the review names its pool; when that history read fails, leaving stays available and the review
+  discloses that waiting joins from another device could not be checked (`leaveWaitingUnchecked`).
+  A join, a move
   and a leave are sent (`sendJoin`, `sendMove`, `sendLeave`) only from the state their review was
   built in, read strictly at Confirm. The size of a built transaction is measured by the wallet
   itself (`parseTx`, checked against the node's `vsize`). `VBYTES` holds the sizes measured
   at the testnet's heights (create 370, move 413, leave 235 vB), which every threshold decided
   before a build is priced from; every Sequentia wallet prices them from the same three. `findDelegation` reads
-  `/delegation/<controller>` (`ctx.delegation`), verifies the named signer on-chain at the bare delegation script and
-  follows the membership forward (`membershipFrom`, bounded by `MEMBERSHIP_HOPS`), falling back on `404`/`405` through
-  the remembered record, signer probes, wallet transactions, and the staking address's P2WPKH history
-  (`KEY_HISTORY_PAGES`); any lookup or consistency failure throws rather than claiming the wallet is in no pool.
+  `/delegation/<controller>` (`ctx.delegation`, derived from the same `ESPLORA` origin as `ctx.esplora`),
+  verifies the named signer on-chain at the bare delegation script and follows the membership forward
+  (`membershipFrom`, bounded by `MEMBERSHIP_HOPS`, cycle-safe). Only `404`/`405` on `/delegation/<controller>`
+  falls back through the remembered record, signer probes, deferred `walletTxs`, and the staking address's
+  P2WPKH history (`KEY_HISTORY_PAGES`, with page-anchor and tip-snapshot corroboration across pages); any
+  other status, network error, malformed payload, or `404` on `/scripthash/.../txs` propagates as a failure.
+  Before concluding no live record from a `null` signer or a leave confirmed past `tip.height`, the wallet
+  corroborates `tip.hash` at `/block-height/<tip.height>` and scans above that height, rejecting if 50 or
+  more unconfirmed transactions saturate page 1 without finding a live record; any lookup or consistency
+  failure throws rather than claiming the wallet is in no pool.
   `tooling/stake-records-regtest.mjs` runs it against a real
   node.
 - `stake-words.js` — the Stake tab's words for its steps and reviews, with Ambra's names for the

@@ -115,6 +115,10 @@ function explorer(table) {
       const v = { spent: false };
       return { ok: true, status: 200, json: async () => v, text: async () => JSON.stringify(v) };
     }
+    // Conforming Esplora returns 200 [] for an unused scripthash history path, never 404.
+    if (/^\/scripthash\/[0-9a-f]{64}\/txs(?:\/chain\/[0-9a-z]+)?$/.test(path) && !(path in table)) {
+      return { ok: true, status: 200, json: async () => [], text: async () => '[]' };
+    }
     if (!(path in table)) return { ok: false, status: 404, json: async () => null, text: async () => '' };
     const v = table[path];
     return { ok: true, status: 200, json: async () => v, text: async () => (typeof v === 'string' ? v : JSON.stringify(v)) };
@@ -2026,4 +2030,300 @@ test('delegation route: explorerOrigin strips /api cleanly and knownRecord short
   const d = await SR.findDelegation(M.makeCtx({ knownRecord: () => ({ txid: j.txid, vout: 0 }) }));
   assert.ok(d && d.txid === mv.txid && d.signer === R_POOL);
   assert.ok(!M.requests.some((p) => p.startsWith('/scripthash/')), `knownRecord avoided scripthash scans: ${JSON.stringify(M.requests)}`);
+});
+
+test('delegation route: HTTP 404 on /scripthash/<key>/txs rejects on fallback, stale-null, and waitingRecords', async () => {
+  for (const label of ['fallback-404', 'stale-null']) {
+    const M = await makeModel({ delegation: label === 'fallback-404' ? 404 : 'enabled' });
+    const tip = M.tipBlock();
+    M.setP2wpkhOverride({ status: 404, body: 'Not Found' });
+    const c = M.makeCtx(label === 'stale-null'
+      ? { delegation: () => jsonResp(200, { controller: ME, signer: null, tip: { height: tip.height, hash: tip.hash }, age_s: 0 }) }
+      : {});
+    await assert.rejects(SR.findDelegation(c), /HTTP 404/, `${label}: findDelegation must reject on 404 history route`);
+    const st = await SR.stakingState(c);
+    assert.strictEqual(st.row, 1, `${label}: stakingState must return row 1 (unknown), never row 10`);
+  }
+  const Mw = await makeModel({ delegation: 'enabled' });
+  Mw.setP2wpkhOverride({ status: 404, body: 'Not Found' });
+  await assert.rejects(SR.waitingRecords(Mw.makeCtx()), /HTTP 404/, 'waitingRecords must reject on 404 history route');
+});
+
+test('delegation route: failing /tx/<old_wallet_tx> (HTTP 500) does not block healthy primary /delegation + /utxo lookup', async () => {
+  const M = await makeModel({ delegation: 'enabled' });
+  const j = M.join(P);
+  M.mine();
+  const oldHex = recordTx({ records: [{ controller: ME, signer: Q, vout: 0, value: '100000' }] });
+  const oldTxid = SR.txidOf(oldHex);
+  const base = M.makeCtx();
+  const touched = [];
+  const wrappedEsplora = async (path) => {
+    touched.push(path);
+    if (path === `/tx/${oldTxid}`) return jsonResp(500, 'Internal Server Error');
+    return base.esplora(path);
+  };
+  const c = M.makeCtx({
+    esplora: wrappedEsplora,
+    walletTxs: () => [{ txid: oldTxid, hex: oldHex, height: null }],
+  });
+  const d = await SR.findDelegation(c);
+  assert.ok(d && d.confirmed && d.txid === j.txid && d.signer === P, 'findDelegation resolves live record');
+  assert.ok(!touched.includes(`/tx/${oldTxid}`), 'findDelegation must not fetch /tx/<old_wallet_tx> on healthy primary lookup');
+  touched.length = 0;
+  const st = await SR.stakingState(c);
+  assert.strictEqual(st.row, 4, 'stakingState resolves row 4 despite broken old wallet tx');
+  assert.strictEqual(st.record.txid, j.txid);
+  assert.ok(!touched.includes(`/tx/${oldTxid}`), 'stakingState must not fetch /tx/<old_wallet_tx> on healthy primary lookup');
+});
+
+test('delegation route: parseDelegationAnswer accepts lwk directly with no module global', () => {
+  const payload = { controller: ME, signer: P, tip: { height: 1, hash: GENESIS }, age_s: 0 };
+  const strictLwk = { sequentiaDelegationScript: () => { throw new Error('invalid secp256k1 point'); } };
+  assert.throws(() => SR.__test__.parseDelegationAnswer(payload, ME, strictLwk), /invalid secp256k1 point/);
+  const ok = SR.__test__.parseDelegationAnswer(payload, ME, lwk);
+  assert.strictEqual(ok.signer, P);
+});
+
+test('delegation route: non-safe-integer value on a delegation output throws in recordsInTx and recordsSpentBy', async () => {
+  const spk = lwk.sequentiaDelegationScript(ME, P);
+  for (const badValue of ['99480', 99480.5, -1, null, undefined]) {
+    // recordsInTx path: confirmed tx in P2WPKH history with bad value on delegation vout.
+    const M = await makeModel({ delegation: 404 });
+    const badTxid = 'e1'.repeat(32);
+    const badTx = {
+      txid: badTxid,
+      vin: [{ txid: 'd1'.repeat(32), vout: 0, prevout: { scriptpubkey: KEY_SPK, value: 100000 } }],
+      vout: [{ scriptpubkey: spk, value: badValue }],
+      status: { confirmed: true, block_height: 1, block_hash: M.tipBlock().hash },
+    };
+    const base = M.makeCtx();
+    const c = M.makeCtx({
+      esplora: async (path) => {
+        if (path === `/scripthash/${M.keySh}/txs`) return jsonResp(200, [badTx]);
+        if (path === `/tx/${badTxid}`) return jsonResp(200, badTx);
+        return base.esplora(path);
+      },
+    });
+    await assert.rejects(SR.findDelegation(c), /value/i, `recordsInTx must throw on value=${JSON.stringify(badValue)}`);
+    assert.strictEqual((await SR.stakingState(c)).row, 1, `stakingState must return row 1 on value=${JSON.stringify(badValue)}`);
+  }
+  // recordsSpentBy path: unconfirmed probe UTXO spending a delegation prevout with non-integer string value.
+  const Ms = await makeModel({ delegation: 404 });
+  const shQ = await explorerScriptHash(lwk.sequentiaDelegationScript(ME, Q));
+  const unconfId = 'e2'.repeat(32);
+  const prevId = 'e3'.repeat(32);
+  const unconfTx = {
+    txid: unconfId,
+    vin: [{ txid: prevId, vout: 0, prevout: { scriptpubkey: spk, value: '99480' } }],
+    vout: [{ scriptpubkey: lwk.sequentiaDelegationScript(ME, Q), value: 98600 }],
+    status: { confirmed: false },
+  };
+  const baseS = Ms.makeCtx();
+  const cs = Ms.makeCtx({
+    hints: () => [[Q], []],
+    esplora: async (path) => {
+      if (path === `/scripthash/${shQ}/utxo`) return jsonResp(200, [{ txid: unconfId, vout: 0, value: 98600, status: { confirmed: false } }]);
+      if (path === `/tx/${unconfId}`) return jsonResp(200, unconfTx);
+      return baseS.esplora(path);
+    },
+  });
+  await assert.rejects(SR.findDelegation(cs), /value/i, 'recordsSpentBy must throw on string value');
+});
+
+test('delegation route: verifyBlockHashAt propagates 5xx/network errors cleanly and compares lowercased hashes', async () => {
+  const M = await makeModel({ delegation: 'enabled' });
+  const delNull = () => jsonResp(200, { controller: ME, signer: null, tip: { height: 0, hash: GENESIS }, age_s: 0 });
+  const base = M.makeCtx();
+  // HTTP 500 on /block-height/0 propagates HTTP 500 (not swallowed as "replaced block").
+  await assert.rejects(
+    SR.findDelegation(M.makeCtx({
+      delegation: delNull,
+      esplora: async (p) => (p === '/block-height/0' ? jsonResp(500, 'Internal Server Error') : base.esplora(p)),
+    })),
+    /HTTP 500/,
+  );
+  // Network error on /block-height/0 propagates network error.
+  await assert.rejects(
+    SR.findDelegation(M.makeCtx({
+      delegation: delNull,
+      esplora: async (p) => { if (p === '/block-height/0') throw new TypeError('Failed to fetch'); return base.esplora(p); },
+    })),
+    /Failed to fetch/,
+  );
+  // Uppercase hash from /block-height/0 matches lowercase tip.hash.
+  const ok = await SR.findDelegation(M.makeCtx({
+    delegation: delNull,
+    esplora: async (p) => (p === '/block-height/0' ? jsonResp(200, GENESIS.toUpperCase()) : base.esplora(p)),
+  }));
+  assert.strictEqual(ok, null);
+});
+
+test('delegation route: probe follow rejects not-in-block for confirmed UTXO while stale knownRecord stays skippable', async () => {
+  const ghostId = 'e4'.repeat(32);
+  const shP = await explorerScriptHash(lwk.sequentiaDelegationScript(ME, P));
+  // Probe coin list claims ghostId is confirmed, but /tx/<ghostId> returns 404 -> must reject!
+  const M = await makeModel({ delegation: 404 });
+  const base = M.makeCtx();
+  const cProbe = M.makeCtx({
+    hints: () => [[P], []],
+    esplora: async (p) => {
+      if (p === `/scripthash/${shP}/utxo`) return jsonResp(200, [{ txid: ghostId, vout: 0, value: 99480, status: { confirmed: true, block_height: 1 } }]);
+      return base.esplora(p);
+    },
+  });
+  await assert.rejects(SR.findDelegation(cProbe), /disagree/i, 'probe confirmed UTXO missing from /tx must reject');
+
+  // Stale knownRecord missing from /tx is skipped cleanly and real live join is found.
+  const Mk = await makeModel({ delegation: 404 });
+  const j = Mk.join(P);
+  Mk.mine();
+  const d = await SR.findDelegation(Mk.makeCtx({ knownRecord: () => ({ txid: ghostId, vout: 0 }) }));
+  assert.ok(d && d.txid === j.txid && d.signer === P, 'stale knownRecord is skippable');
+});
+
+test('delegation route: findDelegation returns null without wallet but propagates unrelated stakerPublicKey errors', async () => {
+  const M = await makeModel({ delegation: 'enabled' });
+  assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => null })), null);
+  assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => { throw new TypeError("Cannot read properties of null (reading 'stakerPublicKey')"); } })), null);
+  assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => { throw new Error('no wallet'); } })), null);
+  await assert.rejects(
+    SR.findDelegation(M.makeCtx({ stakerPublicKey: () => { throw new Error('wasm signer unreachable'); } })),
+    /wasm signer unreachable/,
+  );
+});
+
+test('delegation route: membershipFrom rejects non-spending spender, detects cycles, and enforces real 1000-hop cap', async () => {
+  const spkP = lwk.sequentiaDelegationScript(ME, P);
+  const spkQ = lwk.sequentiaDelegationScript(ME, Q);
+
+  // (a) Spender tx does not spend the named outpoint -> throws.
+  const M1 = await makeModel({ delegation: 'enabled' });
+  const j1 = M1.join(P);
+  M1.mine();
+  const bogusId = 'd9'.repeat(32);
+  M1.phantomSpenders.set(`${j1.txid}:0`, bogusId);
+  const base1 = M1.makeCtx();
+  const c1 = M1.makeCtx({
+    esplora: async (p) => {
+      if (p === `/tx/${bogusId}`) {
+        return jsonResp(200, {
+          txid: bogusId,
+          vin: [{ txid: 'ff'.repeat(32), vout: 0 }],
+          vout: [{ scriptpubkey: spkQ, value: 98600 }],
+          status: { confirmed: true, block_height: 2, block_hash: '22'.repeat(32) },
+        });
+      }
+      return base1.esplora(p);
+    },
+  });
+  await assert.rejects(SR.findDelegation(c1), /does not spend/i);
+
+  // (b) Spend cycle A -> B -> A in membershipFrom -> throws.
+  const idA = 'a1'.repeat(32), idB = 'b2'.repeat(32);
+  const txA = { txid: idA, vin: [{ txid: idB, vout: 0 }], vout: [{ scriptpubkey: spkP, value: 99480 }], status: { confirmed: true, block_height: 1, block_hash: '11'.repeat(32) } };
+  const txB = { txid: idB, vin: [{ txid: idA, vout: 0 }], vout: [{ scriptpubkey: spkQ, value: 98600 }], status: { confirmed: true, block_height: 2, block_hash: '22'.repeat(32) } };
+  const cycCtx = ctx({
+    esplora: explorer({
+      [`/tx/${idA}`]: txA,
+      [`/tx/${idB}`]: txB,
+      [`/tx/${idA}/outspend/0`]: { spent: true, txid: idB },
+      [`/tx/${idB}/outspend/0`]: { spent: true, txid: idA },
+    }),
+  });
+  await assert.rejects(SR.__test__.membershipFrom(cycCtx, ME, { txid: idA, vout: 0 }), /loops/i);
+
+  // (c) Real 1000-hop cap (MEMBERSHIP_HOPS) -> throws HISTORY_TOO_LONG.
+  const hopId = (i) => 'a' + i.toString(16).padStart(63, '0');
+  const hopEsplora = async (path) => {
+    let m;
+    if ((m = /^\/tx\/(a[0-9a-f]{63})$/.exec(path))) {
+      const i = parseInt(m[1].slice(1), 16);
+      const prev = i === 0 ? { txid: 'c'.repeat(64), vout: 0 } : { txid: hopId(i - 1), vout: 0 };
+      const spk = i % 2 === 0 ? spkP : spkQ;
+      return jsonResp(200, {
+        txid: m[1],
+        vin: [prev],
+        vout: [{ scriptpubkey: spk, value: 99480 }],
+        status: { confirmed: true, block_height: i + 1, block_hash: '33'.repeat(32) },
+      });
+    }
+    if ((m = /^\/tx\/(a[0-9a-f]{63})\/outspend\/0$/.exec(path))) {
+      const i = parseInt(m[1].slice(1), 16);
+      if (i < SR.MEMBERSHIP_HOPS + 5) return jsonResp(200, { spent: true, txid: hopId(i + 1) });
+      return jsonResp(200, { spent: false });
+    }
+    return jsonResp(404, 'Not Found');
+  };
+  await assert.rejects(
+    SR.__test__.membershipFrom(ctx({ esplora: hopEsplora }), ME, { txid: hopId(0), vout: 0 }),
+    (e) => e.message === SR.HISTORY_TOO_LONG,
+  );
+});
+
+test('delegation route: real SEQDEL script bytes parsed by production regex and parser', async () => {
+  const realController = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+  const realSigner = '02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5';
+  const realSeqdel = (ctrl, sg) => '0653455144454c7521' + sg + '7521' + ctrl + 'ac';
+  const realLwk = { ...lwk, sequentiaDelegationScript: realSeqdel };
+  delete realLwk.parseDelegationScript;
+
+  const spk = realSeqdel(realController, realSigner);
+  const sh = await explorerScriptHash(spk);
+  const keySh = await explorerScriptHash(KEY_SPK);
+  const txid = 'f1'.repeat(32);
+  const swappedSpk = realSeqdel(realSigner, realController); // wrong controller
+  const badPrefixSpk = '065345514445587521' + realSigner + '7521' + realController + 'ac';
+  const tx = {
+    txid,
+    vin: [{ txid: 'c1'.repeat(32), vout: 0, prevout: { scriptpubkey: KEY_SPK, value: 100000 } }],
+    vout: [
+      { scriptpubkey: swappedSpk, value: 50000 },
+      { scriptpubkey: badPrefixSpk, value: 50000 },
+      { scriptpubkey: spk.toUpperCase(), value: 99480 },
+    ],
+    status: { confirmed: true, block_height: 10, block_hash: 'aa'.repeat(32) },
+  };
+  const table = {
+    [`/scripthash/${sh}/utxo`]: [{ txid, vout: 2, value: 99480, status: { confirmed: true, block_height: 10 } }],
+    [`/scripthash/${keySh}/txs`]: [tx],
+    [`/tx/${txid}`]: tx,
+    [`/tx/${txid}/outspend/2`]: { spent: false },
+  };
+  // Primary /delegation route using production SEQDEL_SCRIPT regex (no parseDelegationScript).
+  const c1 = ctx({
+    lwk: realLwk,
+    stakerPublicKey: () => realController,
+    esplora: explorer(table),
+    delegation: async () => jsonResp(200, { controller: realController, signer: realSigner, tip: { height: 10, hash: 'aa'.repeat(32) }, age_s: 0 }),
+  });
+  const d1 = await SR.findDelegation(c1);
+  assert.ok(d1 && d1.confirmed);
+  assert.deepStrictEqual([d1.txid, d1.vout, d1.signer, d1.atoms], [txid, 2, realSigner, 99480n]);
+
+  // Fallback route with real SEQDEL bytes and uppercase scriptPubKey.
+  const d2 = await SR.findDelegation(ctx({
+    lwk: realLwk,
+    stakerPublicKey: () => realController,
+    esplora: explorer(table),
+    delegation: async () => jsonResp(404, 'Not Found'),
+  }));
+  assert.deepStrictEqual([d2.txid, d2.vout, d2.signer, d2.atoms], [txid, 2, realSigner, 99480n]);
+
+  // With lwk.parseDelegationScript present: delegates to it.
+  let called = 0;
+  const withParser = {
+    ...realLwk,
+    parseDelegationScript: (s) => {
+      called++;
+      if (s.toLowerCase() === spk) return { controller: realController, signer: realSigner };
+      return null;
+    },
+  };
+  const d3 = await SR.findDelegation(ctx({
+    lwk: withParser,
+    stakerPublicKey: () => realController,
+    esplora: explorer(table),
+    delegation: async () => jsonResp(404, 'Not Found'),
+  }));
+  assert.ok(called >= 1 && d3 && d3.vout === 2 && d3.signer === realSigner);
 });
