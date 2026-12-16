@@ -360,9 +360,11 @@ Root is flat: production modules and tests sit side by side.
   never below the network's minimum (`floorFeeAtoms`: the reference fee rounded up, then the atoms
   at tSEQ's rate rounded up, as the node values them); below even that it is refused in Ambra's words
   (`LEAVE_UNAFFORDABLE`). Before a leave review opens, `waitingRecords` reads the staking key's
-  unconfirmed history on a best-effort basis for a join of this wallet still waiting: when found,
-  the review names its pool; when that history read fails, leaving stays available and the review
-  discloses that waiting joins from another device could not be checked (`leaveWaitingUnchecked`).
+  unconfirmed history for a join of this wallet still waiting (throwing on any error or when 50 or
+  more unconfirmed transactions saturate the first page); `reviewLeave` runs it on a best-effort
+  basis so when found, the review names its pool, and when that check fails, leaving stays available
+  and the review discloses that waiting joins from another device could not be checked
+  (`leaveWaitingUnchecked`).
   A join, a move
   and a leave are sent (`sendJoin`, `sendMove`, `sendLeave`) only from the state their review was
   built in, read strictly at Confirm. The size of a built transaction is measured by the wallet
@@ -373,8 +375,12 @@ Root is flat: production modules and tests sit side by side.
   verifies the named signer on-chain at the bare delegation script and follows the membership forward
   (`membershipFrom`, bounded by `MEMBERSHIP_HOPS`, cycle-safe). Only `404`/`405` on `/delegation/<controller>`
   falls back through the remembered record, signer probes, deferred `walletTxs`, and the staking address's
-  P2WPKH history (`KEY_HISTORY_PAGES`, with page-anchor and tip-snapshot corroboration across pages); any
-  other status, network error, malformed payload, or `404` on `/scripthash/.../txs` propagates as a failure.
+  P2WPKH history (`KEY_HISTORY_PAGES`, with page-anchor and tip-snapshot corroboration across pages). On
+  every strict lookup path (`findDelegation`, fallback scans, stale-null / post-leave scans, and
+  `waitingRecords`), any other status, network error, malformed payload, or `404`/non-OK on
+  `/scripthash/.../txs` propagates as a failure; only the best-effort waiting-join and held-payment scans
+  that run after a live confirmed membership is already verified catch `/scripthash/.../txs` errors so an
+  unavailable history page never turns a verified membership into "not in a pool" or blocks Move/Leave.
   Before concluding no live record from a `null` signer or a leave confirmed past `tip.height`, the wallet
   corroborates `tip.hash` at `/block-height/<tip.height>` and scans above that height, rejecting if 50 or
   more unconfirmed transactions saturate page 1 without finding a live record; any lookup or consistency

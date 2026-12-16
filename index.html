@@ -13523,9 +13523,10 @@ function stakeCtx(){
   return {
     lwk, network,
     mnemonic: delegMnemonic,
-    stakerPublicKey: () => signer.stakerPublicKey(),
+    stakerPublicKey: () => signer ? signer.stakerPublicKey() : null,
     stakerScript: () => {
-      const pub = signer.stakerPublicKey();
+      const pub = signer ? signer.stakerPublicKey() : null;
+      if(!pub) return null;
       const bytes = Uint8Array.from((pub.match(/../g)||[]).map(h=>parseInt(h,16)));
       return [...btc.p2wpkh(bytes).script].map(b=>b.toString(16).padStart(2,'0')).join('');
     },

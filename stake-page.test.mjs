@@ -494,6 +494,20 @@ test('stakeCtx().delegation derives origin from ESPLORA and never reads DEV_CHAI
   assert.strictEqual(fetched.pop().url, `https://explorer.example/delegation/${ctrl}`)
   await mk('/api', 'https://sequentiatestnet.com').ctx().delegation(ctrl)
   assert.strictEqual(fetched.pop().url, `https://sequentiatestnet.com/delegation/${ctrl}`)
+
+  const noWallet = run(body + '\nthis.ctx = stakeCtx;', {
+    lwk: {}, network: {}, delegMnemonic: () => '', signer: null,
+    btc: { p2wpkh: () => ({ script: new Uint8Array(22) }) },
+    ESPLORA: '/api', DEV_CHAIN: null, location: { origin: 'https://wallet.example' }, stakeRecords: SR,
+    fetch: () => Promise.resolve({ ok: true, status: 200 }),
+    DELEG: null, STAKING: null, keptReading: () => null, broadcastSeqRaw () {}, signAuthorization () {},
+    planAuthorization () {}, signPlannedAuthorization () {}, wollet: null, POLICY_HEX: '', stakeWalletTxs: () => [],
+    ownUnconfirmed: () => () => false, _syncInFlight: null, sync () {}, refreshDelegation () {}, FEE_RATES_READ: true,
+    tipHeight () {}, POS_RECORDS_V2_HEIGHT: 1, policyFeeRate () {}, feeRateFor () {}, policyRate () {},
+    anchorHeightOf () {}, spendAnchorHeight () {}, UNBOND_ANCHOR_DEPTH: 2016, STAKE_AUTH_HEIGHT: null, STAKES: 'stakes', localStorage: {},
+  }).ctx()
+  assert.strictEqual(noWallet.stakerPublicKey(), null, 'stakerPublicKey returns null when signer is null')
+  assert.strictEqual(noWallet.stakerScript(), null, 'stakerScript returns null when signer is null')
 })
 
 test('reviewLeave keeps Leave available when waitingRecords fails and displays an honest unchecked notice', async () => {
@@ -533,5 +547,49 @@ test('reviewLeave keeps Leave available when waitingRecords fails and displays a
   assert.deepStrictEqual(
     [...(found.kv.find(([k]) => k === STAKE_WORDS.rowWaiting) || [])],
     [STAKE_WORDS.rowWaiting, STAKE_WORDS.leaveWaiting('Pool 03be464a')],
+  )
+})
+
+test('reviewLeave keeps Leave available with leaveWaitingUnchecked when 50 unconfirmed txs saturate waitingRecords', async () => {
+  const SR = await import('./stake-records.js')
+  const { explorerScriptHash } = await import('./explorer-script-hash.js')
+  const pub = '02' + '11'.repeat(32)
+  const spk = '0014' + 'ab'.repeat(20)
+  const sh = await explorerScriptHash(spk)
+  const saturatedPage = Array.from({ length: 50 }, (_, i) => ({
+    txid: 'f' + i.toString(16).padStart(63, '0'),
+    vin: [{ prevout: { scriptpubkey: '0014' + 'ee'.repeat(20) } }],
+    vout: [{ scriptpubkey: spk, value: 1000 }],
+    status: { confirmed: false },
+  }))
+  let modalArgs = null
+  const card = { insertBefore () {} }
+  const m = { querySelector: (q) => (q === '.card' ? card : null), remove () {} }
+  const sb = run(fn('async function reviewLeave(') + '\nthis.reviewLeave = reviewLeave;', {
+    stakeCtx: () => ({
+      stakerPublicKey: () => pub,
+      stakerScript: () => spk,
+      esplora: async (path) => (path === `/scripthash/${sh}/txs`
+        ? { ok: true, status: 200, json: async () => saturatedPage }
+        : { ok: false, status: 404, json: async () => null }),
+    }),
+    wollet: { address: () => ({ address: () => ({ toUnconfidential: () => ({ toString: () => 'ert1qme' }) }) }) },
+    DELEG: { txid: 'a'.repeat(64), vout: 0, signer: '03be464a' + '00'.repeat(29), atoms: 100000n, confirmed: true },
+    STAKE_WORDS,
+    poolName: (s) => 'Pool ' + s.slice(0, 8),
+    tSEQ: (n) => String(n),
+    el,
+    stakeReviewNote () {},
+    modalRows: (args) => { modalArgs = args; return { m, ok: {}, st: {} } },
+    stakeRecords: {
+      waitingRecords: SR.waitingRecords,
+      planLeave: () => ({ back: 99000n, fee: 1000n }),
+    },
+  })
+  await sb.reviewLeave()
+  assert.ok(modalArgs, 'Leave modal stays open when waitingRecords hits 50-unconfirmed saturation')
+  assert.deepStrictEqual(
+    [...(modalArgs.kv.find(([k]) => k === STAKE_WORDS.rowWaiting) || [])],
+    [STAKE_WORDS.rowWaiting, STAKE_WORDS.leaveWaitingUnchecked],
   )
 })

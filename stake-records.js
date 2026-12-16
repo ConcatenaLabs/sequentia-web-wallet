@@ -1176,7 +1176,7 @@ async function findWhereItStands(ctx, { needWaiting = false, mine: mineArg = nul
 }
 
 function isNoWalletKeyError(e){
-  return e instanceof TypeError || /\bno wallet\b/i.test(String((e && e.message) || ''));
+  return !!(e && (e.code === 'NO_WALLET' || /\bno wallet\b/i.test(String(e.message || ''))));
 }
 
 // Find this wallet's confirmed delegation record in force:
@@ -1232,6 +1232,7 @@ export const csvSeconds = (csv) => (Number(csv) & CSV_MASK) * 512;
 export async function findStakes(ctx, csv){
   let mine;
   try { mine = ctx.stakerPublicKey(); } catch { return []; }
+  if (mine == null || mine === '') return [];
   const at = (st) => (st && st.confirmed && st.block_time) ? st.block_time * 1000 : Date.now();
   const out = new Map();
   const stakeSpk = ctx.lwk.sequentiaStakeScript(mine, csv);
@@ -1500,12 +1501,21 @@ export const NOTES_KEY = 'swk.sequentia.stakeNotes';
 export const WITHDRAWN_KEY = 'swk.sequentia.stakeWithdrawn';
 // The sentence the node's answer to a send adds, until a reading at a later block (answerSentence).
 export const ANSWER_KEY = 'swk.sequentia.stakeAnswer';
-const noteKey = (ctx) => `${LAST_RECORD_KEY}.${ctx.stakerPublicKey()}`;
-const notesKey = (ctx) => `${NOTES_KEY}.${ctx.stakerPublicKey()}`;
-const earlierKey = (ctx) => `${EARLIER_RECORDS_KEY}.${ctx.stakerPublicKey()}`;
-const noticeKey = (ctx) => `${NOTICE_KEY}.${ctx.stakerPublicKey()}`;
-const withdrawnKey = (ctx) => `${WITHDRAWN_KEY}.${ctx.stakerPublicKey()}`;
-const answerKey = (ctx) => `${ANSWER_KEY}.${ctx.stakerPublicKey()}`;
+function requireStakerKey(ctx){
+  const k = ctx.stakerPublicKey();
+  if (k == null || k === ''){
+    const e = new Error('no wallet');
+    e.code = 'NO_WALLET';
+    throw e;
+  }
+  return k;
+}
+const noteKey = (ctx) => `${LAST_RECORD_KEY}.${requireStakerKey(ctx)}`;
+const notesKey = (ctx) => `${NOTES_KEY}.${requireStakerKey(ctx)}`;
+const earlierKey = (ctx) => `${EARLIER_RECORDS_KEY}.${requireStakerKey(ctx)}`;
+const noticeKey = (ctx) => `${NOTICE_KEY}.${requireStakerKey(ctx)}`;
+const withdrawnKey = (ctx) => `${WITHDRAWN_KEY}.${requireStakerKey(ctx)}`;
+const answerKey = (ctx) => `${ANSWER_KEY}.${requireStakerKey(ctx)}`;
 // What "Remove this wallet" clears for a staking key.
 export function forgetStakeNotes(store, stakerPublicKey){
   for (const k of [NOTES_KEY, LAST_RECORD_KEY, EARLIER_RECORDS_KEY, NOTICE_KEY, `${NOTICE_KEY}.given`, WITHDRAWN_KEY, ANSWER_KEY])
@@ -1588,6 +1598,7 @@ function addNotice(ctx, notice){
 // address is the wallet's like any other.
 const LEGACY_KEYS = ['swk.sequentia.pendingDelegation', 'swk.sequentia.retiredJoin'];
 export function dropLegacyJoin(ctx){
+  requireStakerKey(ctx);
   let found = false, txid = null;
   for (const k of LEGACY_KEYS){
     const v = readStore(ctx, k, null);
@@ -2087,7 +2098,7 @@ function answerSentence(ctx, tip){
 }
 // The families whose present ending has been looked at for its once-sentence (said, or found to be
 // a join of this wallet that went through): an ending is said once, and again only after it was undone.
-const givenKey = (ctx) => `${NOTICE_KEY}.given.${ctx.stakerPublicKey()}`;
+const givenKey = (ctx) => `${NOTICE_KEY}.given.${requireStakerKey(ctx)}`;
 function givenFor(ctx){ const g = readStore(ctx, givenKey(ctx), []); return Array.isArray(g) ? g : []; }
 function setGiven(ctx, txid, on){
   const g = givenFor(ctx).filter((t) => t !== txid);
@@ -2253,10 +2264,17 @@ export async function buildLeave(ctx, deleg, address){
 // unconfirmed transactions in the staking key's history that create a record of
 // its key, followed to any unspent mempool move tip. A leave says so before it
 // is signed, since such a join, once the record left is gone, puts the wallet
-// in its pool. Any lookup that does not answer throws.
+// in its pool. Any lookup that does not answer, or a first page saturated by
+// 50 or more unconfirmed transactions, throws.
 export async function waitingRecords(ctx, { except } = {}){
-  const mine = String(ctx.stakerPublicKey()).toLowerCase(), spk = ctx.stakerScript();
-  const { txs } = await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`);
+  const mine = String(requireStakerKey(ctx)).toLowerCase(), spk = ctx.stakerScript();
+  if (!spk){
+    const e = new Error('no wallet');
+    e.code = 'NO_WALLET';
+    throw e;
+  }
+  const { txs, unconfirmed } = await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`);
+  if (unconfirmed >= 50) throw new Error('waiting history saturated');
   const out = [];
   for (const t of txs){
     if (blockHeightOf(t) != null || t.txid === except) continue;

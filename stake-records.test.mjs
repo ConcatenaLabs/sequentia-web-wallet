@@ -2181,11 +2181,21 @@ test('delegation route: probe follow rejects not-in-block for confirmed UTXO whi
   assert.ok(d && d.txid === j.txid && d.signer === P, 'stale knownRecord is skippable');
 });
 
-test('delegation route: findDelegation returns null without wallet but propagates unrelated stakerPublicKey errors', async () => {
+test('delegation route: findDelegation returns null without wallet but propagates TypeError and other stakerPublicKey errors', async () => {
   const M = await makeModel({ delegation: 'enabled' });
   assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => null })), null);
-  assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => { throw new TypeError("Cannot read properties of null (reading 'stakerPublicKey')"); } })), null);
+  assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => '' })), null);
   assert.strictEqual(await SR.findDelegation(M.makeCtx({ stakerPublicKey: () => { throw new Error('no wallet'); } })), null);
+  await assert.rejects(
+    SR.findDelegation(M.makeCtx({
+      stakerPublicKey: () => { throw new TypeError("Cannot read properties of undefined (reading 'key')"); },
+    })),
+    TypeError,
+  );
+  assert.strictEqual(await SR.findDelegation(M.makeCtx({
+    stakerPublicKey: () => { const e = new Error('signer absent'); e.code = 'NO_WALLET'; throw e; },
+  })), null);
+  assert.deepStrictEqual(await SR.findStakes(M.makeCtx({ stakerPublicKey: () => null }), SR.TIME_CSV), []);
   await assert.rejects(
     SR.findDelegation(M.makeCtx({ stakerPublicKey: () => { throw new Error('wasm signer unreachable'); } })),
     /wasm signer unreachable/,
@@ -2326,4 +2336,49 @@ test('delegation route: real SEQDEL script bytes parsed by production regex and 
     delegation: async () => jsonResp(404, 'Not Found'),
   }));
   assert.ok(called >= 1 && d3 && d3.vout === 2 && d3.signer === realSigner);
+});
+
+test('waitingRecords: rejects when 50 unconfirmed transactions saturate page 1, succeeds below 50', async () => {
+  const sh = await explorerScriptHash(KEY_SPK);
+  const dust = (i) => ({
+    txid: 'd' + i.toString(16).padStart(63, '0'),
+    vin: [{ prevout: { scriptpubkey: '0014' + 'ee'.repeat(20) } }],
+    vout: [{ scriptpubkey: KEY_SPK, value: 1000 }],
+    status: { confirmed: false },
+  });
+  const joinHex = fakeTx({ records: [{ controller: ME, signer: Q, vout: 0, value: '100000' }] });
+  const joinId = 'e' + '0'.repeat(63);
+  const joinTx = {
+    txid: joinId,
+    vin: [{ prevout: { scriptpubkey: KEY_SPK } }],
+    vout: [{ scriptpubkey: lwk.sequentiaDelegationScript(ME, Q), value: 100000 }],
+    status: { confirmed: false },
+  };
+  const confirmedTx = {
+    txid: 'c' + '0'.repeat(63),
+    vin: [{ prevout: { scriptpubkey: KEY_SPK } }],
+    vout: [{ scriptpubkey: KEY_SPK, value: 50000 }],
+    status: { confirmed: true, block_height: 12 },
+  };
+
+  // 50 unconfirmed dust transactions (no join visible) -> must reject.
+  const fullDust = Array.from({ length: 50 }, (_, i) => dust(i));
+  await assert.rejects(
+    SR.waitingRecords(ctx({ esplora: explorer({ [`/scripthash/${sh}/txs`]: fullDust }) })),
+    /saturated/i,
+  );
+
+  // 50 unconfirmed transactions including 1 visible waiting join -> still rejects because another join could sit beyond 50.
+  const fullWithJoin = [joinTx, ...Array.from({ length: 49 }, (_, i) => dust(i + 1))];
+  await assert.rejects(
+    SR.waitingRecords(ctx({ esplora: explorer({ [`/scripthash/${sh}/txs`]: fullWithJoin, [`/tx/${joinId}/hex`]: joinHex }) })),
+    /saturated/i,
+  );
+
+  // 49 unconfirmed transactions (including 1 waiting join) + 1 confirmed transaction -> succeeds and returns the waiting join.
+  const underCap = [joinTx, ...Array.from({ length: 48 }, (_, i) => dust(i + 1)), confirmedTx];
+  const found = await SR.waitingRecords(ctx({
+    esplora: explorer({ [`/scripthash/${sh}/txs`]: underCap, [`/tx/${joinId}/hex`]: joinHex }),
+  }));
+  assert.deepStrictEqual(found, [{ txid: joinId, vout: 0, signer: Q, atoms: 100000n, expiry: null, kind: 'join' }]);
 });
