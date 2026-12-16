@@ -1186,29 +1186,30 @@ async function paymentCoinCases(node, producer, W, P) {
   log('  after the join it holds: ' + held(Q))
   await leaveNow(node, producer, Q, 'leave')
 
-  // At the exact floor (the kit's figure leaves out the payment's own fee), following either sentence
-  // can still leave the join short: so they say "try again", and the next try says what is short.
+  // At the exact floor (the kit's figure includes the fee for the input it tried, not the next
+  // input's or a consolidation send's), following either sentence can still leave the join short:
+  // so they say "try again", and the next try says what is short.
   const A = await wallet(node, W.url, LWK, LWK.Mnemonic.fromRandom(12).toString())
   await W.sync()
   await inBlock(node, producer, [await send(W, pay(W, new LWK.Address(A.address()), 50_000n))], 'a wallet paid 50,000')
   await W.sync()
-  const aRest = await send(W, pay(W, new LWK.Address(A.wollet.address(1).address().toUnconfidential().toString()), 50_742n))
+  const aRest = await send(W, pay(W, new LWK.Address(A.wollet.address(1).address().toUnconfidential().toString()), 51_122n))
   await A.sync()
   const aNeed = await needOf(A)
-  check(aNeed === 100_742n && SR.joinCoinsShort(A.joinCoins(), W.policy, aNeed) === 'arriving', `  and 50,742 not in a block yet: "not in a block yet" (the kit says ${aNeed})`)
-  await inBlock(node, producer, [aRest], '  that 50,742, in a block')
+  check(aNeed === 101_122n && SR.joinCoinsShort(A.joinCoins(), W.policy, aNeed) === 'arriving', `  and 51,122 not in a block yet: "not in a block yet" (the kit says ${aNeed})`)
+  await inBlock(node, producer, [aRest], '  that 51,122, in a block')
   await A.sync()
   const aNeed2 = await needOf(A)
   check(aNeed2 != null && aNeed2 > aNeed && SR.joinCoinsShort(A.joinCoins(), W.policy, aNeed2) === 'short',
-    `  the next try is still ${aNeed2 - 100_742n} short: "at least … short" (so the sentence said "try again", not "you can join")`)
+    `  the next try is still ${aNeed2 - 101_122n} short: "at least … short" (so the sentence said "try again", not "you can join")`)
   const C = await wallet(node, W.url, LWK, LWK.Mnemonic.fromRandom(12).toString())
   await W.sync()
   await inBlock(node, producer, [await send(W, pay(W, new LWK.Address(C.address()), 50_000n))], 'a wallet paid 50,000')
   await W.sync()
-  await inBlock(node, producer, [await send(W, pay(W, C.wollet.address(1).address(), 50_742n, true))], '  and 50,742 to its confidential address')
+  await inBlock(node, producer, [await send(W, pay(W, C.wollet.address(1).address(), 51_122n, true))], '  and 51,122 to its confidential address')
   await C.sync()
   const cNeed = await needOf(C)
-  check(cNeed === 100_742n && SR.joinCoinsShort(C.joinCoins(), W.policy, cNeed) === 'confidential', '  "held in confidential coins"')
+  check(cNeed === 101_122n && SR.joinCoinsShort(C.joinCoins(), W.policy, cNeed) === 'confidential', '  "held in confidential coins"')
   const cAll = await send(C, C.network.txBuilder().drainLbtcWallet().drainLbtcTo(new LWK.Address(C.address())).feeRate(FEE_RATE).finish(C.wollet))
   await inBlock(node, producer, [cAll], '  it sends all of its tSEQ to its usual address')
   await C.sync()
