@@ -295,6 +295,16 @@ function shim(node) {
       try { return [200, await node.rpc('sendrawtransaction', body.trim())] }
       catch (e) { return [400, String(e.message).trim().split('\n').pop()] }
     }
+    if (req.method === 'GET' && (m0 = p.match(/^\/delegation\/([^/]+)$/))) {
+      if (!/^0[23][0-9a-f]{64}$/.test(m0[1])) return [400, { error: 'invalid controller' }]
+      const before = await node.rpc('getbestblockhash')
+      const map = await node.rpc('getdelegationinfo')
+      const after = await node.rpc('getbestblockhash')
+      if (before !== after) return [502, { error: 'tip moved during delegation snapshot' }]
+      const height = await node.rpc('getblockcount')
+      const signer = map && typeof map === 'object' && typeof map[m0[1]] === 'string' ? map[m0[1]].toLowerCase() : null
+      return [200, { controller: m0[1], signer, tip: { height, hash: after }, age_s: 0 }]
+    }
     // A transaction the explorer has not shown yet (`hide`): as if it were not there.
     // (As the explorer answers for an id it does not know: /status and /outspend answer, the rest is 404.)
     if ((m0 = p.match(/^\/tx\/([0-9a-f]{64})(\/.*)?$/)) && hidden.has(m0[1]))
@@ -457,6 +467,7 @@ async function wallet(node, esploraUrl, lwk = LWK, mnemonic = MNEMONIC) {
     stakerPublicKey: () => signer.stakerPublicKey(),
     stakerScript: () => '0014' + hex(createHash('ripemd160').update(sha256(Buffer.from(signer.stakerPublicKey(), 'hex'))).digest()),
     esplora: (path) => fetch(esploraUrl + path),
+    delegation: (controller) => fetch(SR.explorerOrigin(esploraUrl) + '/delegation/' + controller),
     broadcast: W.broadcast,
     signAuthorization: async (pubkey, atoms) => {
       // A join's payment is built after a scan, as the page's review makes one (index.html
@@ -1829,9 +1840,11 @@ async function recordsFromBlockOne() {
     check(mv.feeAtoms >= SR.feeForSize({ feeRate: FEE_RATE }, sizes.move), `move fee ${mv.feeAtoms} covers ${sizes.move} vB`)
     check((await node.rpc('getdelegationinfo'))[me] === Q, 'node: delegated to Q')
     d = await SR.findDelegation(W.ctx({ hints: () => [[Q], []] }))
-    check(d && d.signer === Q && d.txid === mv.txid, 'the moved record is found by the probe for Q')
-    const followed = await SR.findDelegation(W.ctx({ hints: () => [[], []] }))
-    check(followed && followed.txid === mv.txid && followed.signer === Q, 'with no signer to probe, the spent record is followed to the move')
+    check(d && d.signer === Q && d.txid === mv.txid, 'the moved record is found via /delegation/<controller>')
+    const probed = await SR.findDelegation(W.ctx({ delegation: undefined, hints: () => [[Q], []] }))
+    check(probed && probed.signer === Q && probed.txid === mv.txid, 'fallback: the moved record is found by the probe for Q')
+    const followed = await SR.findDelegation(W.ctx({ delegation: undefined, hints: () => [[], []] }))
+    check(followed && followed.txid === mv.txid && followed.signer === Q, 'fallback: with no signer to probe, the spent record is followed to the move')
 
     // --- the kit's ceiling on a statement's expiry: 10,080 blocks past the tip builds and is
     // mined; one more is refused before anything is signed. (A three-byte expiry, as at testnet

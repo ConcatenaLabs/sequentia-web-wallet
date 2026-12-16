@@ -34,12 +34,15 @@
 // keeps is the id and expiry of the last record it sent (LAST_RECORD_KEY).
 //
 // Since the record's transaction spends the staking key's coin and not the
-// wallet's, the wallet's own history never contains it. Records are found
-// through the staking key's P2WPKH history, through the explorer's unspent
-// outputs at the record script for every pool this device knows (hints, never
-// the source of what is shown), and, for a record paid for by wallet coins
-// before the chain required the staking key's coin, through the wallet's own
-// history.
+// wallet's, the wallet's own history never contains it. The explorer's
+// `/delegation/<controller>` route answers which pool signer holds the key's
+// confirmed delegation record at the chain tip, and the wallet verifies that
+// record on the chain at the bare delegation script (`sequentiaDelegationScript`)
+// and follows it forward along its own spend chain. When an explorer does not
+// serve `/delegation/<controller>` (404 or 405), the wallet checks the record
+// last read in force, probes the bare delegation script for known pool signers,
+// checks confirmed records in the wallet's own transactions, and scans the
+// staking key's P2WPKH history newest first.
 //
 // Everything is injected, so the same code runs in the page and under Node
 // against a regtest node (tooling/stake-records-regtest.mjs).
@@ -51,6 +54,8 @@
 //   stakerPublicKey()   33-byte hex, m/2/0
 //   stakerScript()      hex of the P2WPKH of that key
 //   esplora(path)       GET on the explorer API, a fetch Response
+//   delegation(pubkey)  optional: GET on /delegation/<pubkey> at the explorer origin
+//   knownRecord()       optional: { txid, vout } of the record last read in force
 //   broadcast(hex)      -> txid; throws with the node's reason on refusal
 //   planAuthorization(pubkey, atoms) / signPlannedAuthorization(plan)
 //                       the wallet's own payment of `atoms` of the Sequence
@@ -505,161 +510,678 @@ function writeStore(ctx, key, value){
 
 // ---------------------------------------------------------------- finding
 
-// Up to this many pages (25 confirmed transactions each) of the staking key's
-// P2WPKH history are read. That script also receives every block reward a solo
-// staker earns, so the history can be long; a record created within the last
-// couple of hundred transactions there is found by this pass, and an older one
-// by the explorer probe.
-const KEY_HISTORY_PAGES = 8;
+const HEX64 = /^[0-9a-f]{64}$/;
+const PUB33 = /^0[23][0-9a-f]{64}$/;
+const TXID_SAFE = /^[0-9a-z]+$/;
+const SEQDEL_SCRIPT = /^0653455144454c7521(0[23][0-9a-f]{64})7521(0[23][0-9a-f]{64})ac$/i;
 
-// Records created by spending a coin of the staking key: every transaction in
-// that key's P2WPKH history that spends from it, read for record outputs.
-async function recordsFromKeyHistory(ctx, mine, strict = false){
-  const spk = ctx.stakerScript();
-  const sh = await explorerScriptHash(spk);
-  const out = [];
-  let path = `/scripthash/${sh}/txs`, lastConfirmed = null;
-  for (let page = 0; page < KEY_HISTORY_PAGES; page++){
-    const txs = await json(ctx, path);
-    if (!Array.isArray(txs) || !txs.length) break;
-    for (const t of txs){
-      const spends = (t.vin || []).some(v => !v.is_coinbase && v.prevout && v.prevout.scriptpubkey === spk);
-      if (!spends) continue;
-      let hex; try { hex = await text(ctx, `/tx/${t.txid}/hex`); } catch (e) { if (strict) throw e; continue; }
-      let found; try { found = ctx.lwk.findDelegationRecords(hex, mine); } catch (e) { if (strict) throw e; continue; }
-      for (const f of found || [])
-        out.push({ txid: t.txid, vout: f.vout, signer: f.signer, atoms: BigInt(f.value), join: true,
-                   height: t.status && t.status.confirmed ? t.status.block_height : null });
+// Pages of the staking address's P2WPKH history read at most in the fallback
+// scan (25 confirmed transactions each, 1,000 confirmed transactions in all).
+// Reaching this cap throws HISTORY_TOO_LONG rather than claiming no pool.
+export const KEY_HISTORY_PAGES = 40;
+
+// Steps followed forward along one membership at most (a join and its moves).
+// Reaching this cap throws HISTORY_TOO_LONG rather than claiming no pool.
+export const MEMBERSHIP_HOPS = 1000;
+
+export const HISTORY_TOO_LONG = 'This wallet\u2019s staking history is too long to read here.';
+
+// The explorer's origin derived from its Esplora API base: trailing slashes and
+// a trailing `/api` segment stripped (`https://sequentiatestnet.com/api` ->
+// `https://sequentiatestnet.com`).
+export function explorerOrigin(esploraUrl){
+  return String(esploraUrl || '').replace(/\/+$/, '').replace(/\/api$/, '').replace(/\/+$/, '');
+}
+
+// Parse a bare delegation output script (`OP_PUSHBYTES_6 "SEQDEL" OP_DROP
+// <33-byte signer> OP_DROP <33-byte controller> OP_CHECKSIG`), returning the
+// 66-hex lowercase signer when its controller is `mine`, else null.
+function parseDelegationOutputScript(ctx, spk, mine){
+  if (typeof spk !== 'string' || !spk.length) return null;
+  if (ctx.lwk && typeof ctx.lwk.parseDelegationScript === 'function'){
+    let p = null;
+    try { p = ctx.lwk.parseDelegationScript(spk); } catch { p = null; }
+    if (!p || String(p.controller || '').toLowerCase() !== mine) return null;
+    const sg = String(p.signer || '').toLowerCase();
+    return PUB33.test(sg) ? sg : null;
+  }
+  const m = SEQDEL_SCRIPT.exec(spk);
+  if (m && m[2].toLowerCase() === mine) return m[1].toLowerCase();
+  if (spk.length === 134 && spk.slice(2, 68).toLowerCase() === mine){
+    const sg = spk.slice(68).toLowerCase();
+    if (PUB33.test(sg)){
+      try { if (String(ctx.lwk.sequentiaDelegationScript(mine, sg)).toLowerCase() === spk.toLowerCase()) return sg; } catch {}
     }
-    const confirmed = txs.filter(t => t.status && t.status.confirmed);
-    if (confirmed.length < 25) break;
-    lastConfirmed = confirmed[confirmed.length - 1].txid;
-    path = `/scripthash/${sh}/txs/chain/${lastConfirmed}`;
+  }
+  return null;
+}
+
+// The block height named by an explorer transaction object, or null when it is
+// unconfirmed. Any missing or malformed status throws.
+function blockHeightOf(tx){
+  const st = tx && typeof tx === 'object' ? tx.status : null;
+  if (!st || typeof st !== 'object' || typeof st.confirmed !== 'boolean')
+    throw new Error('a transaction with no readable status');
+  if (!st.confirmed) return null;
+  const h = st.block_height;
+  if (!Number.isInteger(h) || h < 0)
+    throw new Error('a transaction in a block with no height');
+  return h;
+}
+
+// Fetch `/tx/<txid>` JSON, returning null on 404 and validating `v.txid === txid`.
+async function txJson(ctx, txid){
+  if (typeof txid !== 'string' || !TXID_SAFE.test(txid))
+    throw new Error('invalid transaction id');
+  const r = await ctx.esplora(`/tx/${txid}`);
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`explorer /tx/${txid}: HTTP ${r.status}`);
+  const v = await r.json();
+  if (!v || typeof v !== 'object' || Array.isArray(v) || v.txid !== txid)
+    throw new Error(`the explorer\u2019s answer for ${txid} is not that transaction`);
+  return v;
+}
+
+// Who spends `txid:vout` according to `/tx/<txid>/outspend/<vout>`: spender txid
+// or null when unspent. Malformed answers throw.
+async function spenderOf(ctx, txid, vout){
+  const r = await ctx.esplora(`/tx/${txid}/outspend/${vout}`);
+  if (!r.ok) throw new Error(`explorer /tx/${txid}/outspend/${vout}: HTTP ${r.status}`);
+  const v = await r.json();
+  if (!v || typeof v !== 'object' || typeof v.spent !== 'boolean')
+    throw new Error(`the explorer\u2019s answer for ${txid}:${vout} says nothing of its spender`);
+  if (!v.spent) return null;
+  if (typeof v.txid !== 'string' || !TXID_SAFE.test(v.txid))
+    throw new Error(`the explorer names no spender of ${txid}:${vout}`);
+  return v.txid;
+}
+
+function spendsOutpoint(tx, txid, vout){
+  return Array.isArray(tx.vin) && tx.vin.some((i) => i && i.txid === txid && Number(i.vout) === Number(vout));
+}
+
+function spendsFromScript(tx, spk){
+  return Array.isArray(tx.vin) && tx.vin.some((v) => v && !v.is_coinbase && v.prevout && v.prevout.scriptpubkey === spk);
+}
+
+// Records of `mine` in an explorer transaction object `tx`. Reads explicit
+// outputs directly from `tx.vout` when present, falling back to `/tx/<id>/hex`
+// only for test stubs that omit `vout`.
+async function recordsInTx(ctx, tx, mine, fallbackStart = null){
+  if (!tx || typeof tx.txid !== 'string' || !TXID_SAFE.test(tx.txid)) return [];
+  const height = (tx.status && typeof tx.status.confirmed === 'boolean') ? blockHeightOf(tx) : null;
+  if (Array.isArray(tx.vout) && tx.vout.length > 0){
+    const found = [];
+    for (let vout = 0; vout < tx.vout.length; vout++){
+      const out = tx.vout[vout];
+      if (!out || typeof out !== 'object') continue;
+      const signer = parseDelegationOutputScript(ctx, out.scriptpubkey, mine);
+      if (!signer) continue;
+      if (!Number.isSafeInteger(out.value) || out.value < 0) continue;
+      found.push({ txid: tx.txid, vout, signer, atoms: BigInt(out.value), confirmed: height != null, height });
+    }
+    return found;
+  }
+  const r = await ctx.esplora(`/tx/${tx.txid}/hex`);
+  if (r.status === 404 && fallbackStart && fallbackStart.fromUtxo && (!ctx.lwk || typeof ctx.lwk.parseDelegationScript !== 'function')){
+    return [{ txid: tx.txid, vout: Number(fallbackStart.vout), signer: fallbackStart.signer,
+              atoms: BigInt(fallbackStart.atoms), confirmed: height != null, height }];
+  }
+  if (!r.ok) throw new Error(`explorer /tx/${tx.txid}/hex: HTTP ${r.status}`);
+  const hex = (await r.text()).trim();
+  const list = ctx.lwk.findDelegationRecords(hex, mine) || [];
+  return list.map((f) => ({
+    txid: tx.txid, vout: Number(f.vout), signer: String(f.signer).toLowerCase(),
+    atoms: BigInt(f.value), confirmed: height != null, height,
+  }));
+}
+
+// Records of `mine` spent by `tx`, read from its inputs' previous outputs.
+function recordsSpentBy(ctx, tx, mine){
+  const out = [];
+  for (const i of (tx && Array.isArray(tx.vin) ? tx.vin : [])){
+    if (!i || i.is_coinbase || typeof i.txid !== 'string' || !TXID_SAFE.test(i.txid) || !Number.isInteger(i.vout) || i.vout < 0) continue;
+    const prev = i.prevout;
+    if (!prev || typeof prev !== 'object') continue;
+    const signer = parseDelegationOutputScript(ctx, prev.scriptpubkey, mine);
+    if (!signer || !Number.isSafeInteger(prev.value) || prev.value < 0) continue;
+    out.push({ txid: i.txid, vout: i.vout, signer, atoms: BigInt(prev.value), confirmed: false });
   }
   return out;
 }
 
-// Find this wallet's live delegation record: { txid, vout, atoms, signer,
-// confirmed } or null. Every source is a candidate; the explorer decides which
-// one is unspent and most recent. With `strict`, any lookup that did not answer
-// (a history page, a transaction, a probe, an outspend) throws instead of
-// reading as "no delegation": what decides to ask the owner of an idle stake
-// must not take a failed read for one.
-export async function findDelegation(ctx, { strict = false } = {}){
-  let mine;
-  try { mine = ctx.stakerPublicKey(); } catch { return null; }
-  const byOutpoint = new Map();
-  const add = (c) => byOutpoint.set(c.txid + ':' + c.vout, { ...byOutpoint.get(c.txid + ':' + c.vout), ...c });
-
-  try { for (const c of await recordsFromKeyHistory(ctx, mine, strict)) add(c); }
-  catch (e) { if (strict) throw e; /* an unreadable history must not stop the probe below */ }
-
-  // A record paid for by the wallet's own coins, as records were made before
-  // the chain required the staking key's coin. It stays live until moved or
-  // reclaimed, so it is looked for whatever pool it names.
-  try {
-    for (const t of (ctx.walletTxs ? ctx.walletTxs() : [])) {
-      let found; try { found = ctx.lwk.findDelegationRecords(t.hex, mine); } catch (e) { if (strict) throw e; continue; }
-      // Only records the explorer did not name: the wallet's own history may be older than the
-      // explorer's reading, and its "unconfirmed" must not override a height the explorer gave.
-      for (const f of found || [])
-        if (!byOutpoint.has(t.txid + ':' + f.vout))
-          add({ txid: t.txid, vout: f.vout, signer: f.signer, atoms: BigInt(f.value), height: t.height ?? null });
+function parseScripthashUtxos(list){
+  if (!Array.isArray(list)) throw new Error('the explorer\u2019s coin list is not a list');
+  const out = [];
+  for (const u of list){
+    if (!u || typeof u !== 'object') throw new Error('a coin in the explorer\u2019s list is not an object');
+    if (typeof u.txid !== 'string' || !HEX64.test(u.txid))
+      throw new Error('a coin in the explorer\u2019s list has an invalid txid');
+    if (!Number.isInteger(u.vout) || u.vout < 0)
+      throw new Error('a coin in the explorer\u2019s list has no vout');
+    if (!Number.isSafeInteger(u.value) || u.value < 0)
+      throw new Error('a coin in the explorer\u2019s list has no value');
+    const st = u.status;
+    if (!st || typeof st !== 'object' || typeof st.confirmed !== 'boolean')
+      throw new Error('a coin in the explorer\u2019s list has no confirmed status');
+    let height = null;
+    if (st.confirmed){
+      if (!Number.isInteger(st.block_height) || st.block_height < 0)
+        throw new Error('a confirmed coin in the explorer\u2019s list has no block height');
+      height = st.block_height;
     }
-  } catch (e) { if (strict) throw e; /* an unreadable history must not stop the probe below */ }
-
-  // The explorer's unspent outputs at the record script for each known signer.
-  // This finds a record whatever created it, including a re-point (which
-  // spends only the old record) and a record from before the staking key's
-  // coin was required, and survives a restore onto a browser that remembers
-  // nothing. Signers come first from this browser's hints, then the board.
-  let probed = 0;
-  for (const group of ctx.hints()){
-    if (probed) break;
-    for (const sg of group){
-      let spk; try { spk = ctx.lwk.sequentiaDelegationScript(mine, sg); } catch { continue; }
-      try {
-        const utxos = await json(ctx, `/scripthash/${await explorerScriptHash(spk)}/utxo`);
-        for (const u of utxos || []){
-          add({ txid: u.txid, vout: u.vout, signer: sg, atoms: BigInt(u.value),
-                height: (u.status && u.status.confirmed) ? u.status.block_height : null, unspent: true });
-          probed++;
-        }
-      } catch (e) { if (strict) throw e; /* transient: the other signers still get their turn */ }
-    }
+    out.push({ txid: u.txid, vout: u.vout, atoms: BigInt(u.value), height });
   }
-
-  const candidates = [...byOutpoint.values()];
-  if (!candidates.length) return null;
-  // Unconfirmed first (it is the most recent thing that happened), then by
-  // height descending: a move spends the old record and creates a new one, so
-  // the most recent unspent record is the one in force.
-  candidates.sort((a, b) => {
-    const au = a.height == null, bu = b.height == null;
-    if (au !== bu) return au ? -1 : 1;
-    if (au) return 0;
-    return b.height - a.height;
-  });
-  // A spent record is followed to what spent it: a move spends the old record
-  // and creates the new one in the same transaction, so the record in force is
-  // found even when no hint names the pool it moved to.
-  const seen = new Set();
-  while (candidates.length){
-    const c = candidates.shift();
-    if (seen.has(c.txid + ':' + c.vout)) continue;
-    seen.add(c.txid + ':' + c.vout);
-    try {
-      if (!c.unspent){
-        const j = await json(ctx, `/tx/${c.txid}/outspend/${c.vout}`);
-        if (j && j.spent){                          // superseded, or already reclaimed
-          let found = [];
-          if (j.txid && seen.size < 64){
-            try { found = ctx.lwk.findDelegationRecords(await text(ctx, `/tx/${j.txid}/hex`), mine) || []; }
-            catch (e) { if (strict) throw e; }
-            for (const f of found)
-              candidates.unshift({ txid: j.txid, vout: f.vout, signer: f.signer, atoms: BigInt(f.value), height: null });
-          }
-          // Spent by a leave still waiting for the network: the membership is as it was until the
-          // leave is mined, so the record is reported, marked `leaving`.
-          if (!found.length && j.txid && !(j.status && j.status.confirmed)){
-            const st = await json(ctx, `/tx/${c.txid}/status`);
-            if (st && st.confirmed) return { ...c, confirmed: true, leaving: j.txid };
-          }
-          continue;
-        }
-      }
-      // Whether the network has it, from the transaction (the explorer's /status answers for any id).
-      const t = await json(ctx, `/tx/${c.txid}`);
-      if (!t) continue;                             // not on chain nor in the mempool
-      c.confirmed = !!(t.status && t.status.confirmed);
-      // A record still in the mempool beside a confirmed live record of this key
-      // can never be mined (one live record per key) while that one is: another
-      // join of this key was mined first, and the confirmed one is in force. (A waiting move spends
-      // its record, so that record is not live and is never taken for this.)
-      if (!c.confirmed){
-        const other = await confirmedLive(ctx, candidates, seen, strict);
-        if (other) return other;
-      }
-      return c;
-    } catch (e) { if (strict) throw e; /* transient: try the next candidate */ }
-  }
-  return null;
+  return out;
 }
 
-// The first of `rest` that is confirmed and unspent, or null.
-async function confirmedLive(ctx, rest, seen, strict){
-  for (const c of rest){
-    if (seen.has(c.txid + ':' + c.vout) || c.height == null) continue;
-    try {
-      if (!c.unspent){
-        const j = await json(ctx, `/tx/${c.txid}/outspend/${c.vout}`);
-        if (j && j.spent) continue;
-      }
-      const st = await json(ctx, `/tx/${c.txid}/status`);
-      if (st && st.confirmed) return { ...c, confirmed: true };
-    } catch (e) { if (strict) throw e; }
+async function scripthashUtxos(ctx, sh){
+  const r = await ctx.esplora(`/scripthash/${sh}/utxo`);
+  if (!r.ok) throw new Error(`explorer /scripthash/${sh}/utxo: HTTP ${r.status}`);
+  return parseScripthashUtxos(await r.json());
+}
+
+async function rawHistoryPage(ctx, path, { allow404 = false } = {}){
+  const r = await ctx.esplora(path);
+  if (allow404 && r.status === 404) return { txs: [], unconfirmed: 0 };
+  if (!r.ok) throw new Error(`explorer ${path}: HTTP ${r.status}`);
+  const txs = await r.json();
+  if (!Array.isArray(txs)) throw new Error('the explorer\u2019s history is not a list');
+  let unconfirmed = 0;
+  for (const tx of txs){
+    if (!tx || typeof tx !== 'object' || typeof tx.txid !== 'string' || !TXID_SAFE.test(tx.txid))
+      throw new Error('a transaction in the history has no valid id');
+    if (blockHeightOf(tx) == null) unconfirmed++;
   }
-  return null;
+  return { txs, unconfirmed };
+}
+
+async function chainTipSnapshot(ctx){
+  const hash = await text(ctx, '/blocks/tip/hash');
+  if (!HEX64.test(hash)) throw new Error('the explorer\u2019s tip hash is invalid');
+  const heightRaw = await text(ctx, '/blocks/tip/height');
+  if (!/^\d+$/.test(heightRaw)) throw new Error('the explorer\u2019s tip height is not a number');
+  const height = Number(heightRaw);
+  if (!Number.isSafeInteger(height) || height < 0) throw new Error('the explorer\u2019s tip height is invalid');
+  return { hash, height };
+}
+
+async function verifyBlockHashAt(ctx, height, expectedHash){
+  let served = null;
+  try { served = await text(ctx, `/block-height/${height}`); } catch { served = null; }
+  if (served !== expectedHash)
+    throw new Error('the explorer\u2019s delegation map names a replaced block');
+}
+
+function parseDelegationAnswer(v, mine){
+  if (!v || typeof v !== 'object' || Array.isArray(v))
+    throw new Error('the explorer\u2019s delegation answer is not an object');
+  if (v.controller !== mine)
+    throw new Error(`the explorer\u2019s delegation answer is not for ${mine}`);
+  const tip = v.tip;
+  if (!tip || typeof tip !== 'object' || Array.isArray(tip))
+    throw new Error('the explorer\u2019s delegation answer has no tip');
+  if (!Number.isInteger(tip.height) || tip.height < 0)
+    throw new Error('the explorer\u2019s delegation answer has no tip height');
+  if (typeof tip.hash !== 'string' || !HEX64.test(tip.hash))
+    throw new Error('the explorer\u2019s delegation answer has no tip hash');
+  if ('age_s' in v && v.age_s !== undefined && (!Number.isInteger(v.age_s) || v.age_s < 0))
+    throw new Error('the explorer\u2019s delegation answer has an unreadable age');
+  if (!('signer' in v))
+    throw new Error('the explorer\u2019s delegation answer has no signer field');
+  let signer = null;
+  if (v.signer !== null){
+    if (typeof v.signer !== 'string' || !PUB33.test(v.signer))
+      throw new Error('the explorer\u2019s delegation answer has an invalid signer key');
+    // Verify the compressed key decodes as a valid secp256k1 delegation pubkey when SWK is loaded.
+    ctxCheckSignerKey(v.signer);
+    signer = v.signer;
+  }
+  return { signer, tipHeight: tip.height, tipHash: tip.hash };
+}
+
+let _lastLwkForKeyCheck = null;
+function ctxCheckSignerKey(signerHex){
+  if (_lastLwkForKeyCheck && typeof _lastLwkForKeyCheck.sequentiaDelegationScript === 'function'){
+    _lastLwkForKeyCheck.sequentiaDelegationScript(signerHex, signerHex);
+  }
+}
+
+async function delegationAtOrigin(ctx, mine){
+  if (typeof ctx.delegation !== 'function') return { route: 'absent' };
+  const r = await ctx.delegation(mine);
+  if (!r || typeof r.status !== 'number') throw new Error('explorer /delegation gave no response');
+  if (r.status === 404 || r.status === 405) return { route: 'absent' };
+  if (r.status !== 200) throw new Error(`explorer /delegation/${mine}: HTTP ${r.status}`);
+  _lastLwkForKeyCheck = ctx.lwk || null;
+  try {
+    const v = await r.json();
+    return { route: 'answered', answer: parseDelegationAnswer(v, mine) };
+  } finally {
+    _lastLwkForKeyCheck = null;
+  }
+}
+
+// Follow one confirmed membership forward from `start` along its spend chain
+// (up to MEMBERSHIP_HOPS, cycle-safe). Unconfirmed spends are followed to the
+// mempool tip while keeping the confirmed record as `record`. Spender 404 or
+// an uncorroborated spender always throws.
+async function membershipFrom(ctx, mine, start){
+  const tx = await txJson(ctx, start.txid);
+  if (!tx) return { kind: 'not-in-block' };
+  if (blockHeightOf(tx) == null) return { kind: 'not-in-block' };
+  const recs = await recordsInTx(ctx, tx, mine, start);
+  const hit = recs.find((r) => Number(r.vout) === Number(start.vout));
+  if (!hit) return { kind: 'not-in-block' };
+  let rec = { txid: hit.txid, vout: Number(hit.vout), signer: hit.signer, atoms: BigInt(hit.atoms), confirmed: true };
+  const visited = new Set([`${rec.txid}:${rec.vout}`]);
+  let mempoolCur = null;
+  let mempoolSpend = null;
+  for (let hop = 0; hop < MEMBERSHIP_HOPS; hop++){
+    const cur = mempoolCur || rec;
+    const spender = await spenderOf(ctx, cur.txid, cur.vout);
+    if (!spender) return { kind: 'in-force', record: rec, mempoolSpend };
+    const stx = await txJson(ctx, spender);
+    if (!stx)
+      throw new Error(`the explorer named spender ${spender} for ${cur.txid}:${cur.vout} but returned 404`);
+    if (!spendsOutpoint(stx, cur.txid, cur.vout))
+      throw new Error(`the transaction named as the spender does not spend ${cur.txid}:${cur.vout}`);
+    const sh = blockHeightOf(stx);
+    const next = (await recordsInTx(ctx, stx, mine))[0] || null;
+    if (sh == null){
+      if (next){
+        const key = `${next.txid}:${next.vout}`;
+        if (visited.has(key)) throw new Error(`the explorer\u2019s spend chain loops at ${key}`);
+        visited.add(key);
+        const mrec = { txid: next.txid, vout: Number(next.vout), signer: next.signer, atoms: BigInt(next.atoms), confirmed: false };
+        mempoolSpend = { txid: spender, record: mrec };
+        mempoolCur = mrec;
+      } else {
+        return { kind: 'in-force', record: rec, mempoolSpend: { txid: spender, record: null } };
+      }
+    } else {
+      mempoolCur = null;
+      mempoolSpend = null;
+      if (next){
+        const key = `${next.txid}:${next.vout}`;
+        if (visited.has(key)) throw new Error(`the explorer\u2019s spend chain loops at ${key}`);
+        visited.add(key);
+        rec = { txid: next.txid, vout: Number(next.vout), signer: next.signer, atoms: BigInt(next.atoms), confirmed: true };
+      } else {
+        return { kind: 'ended', height: sh };
+      }
+    }
+  }
+  throw new Error(HISTORY_TOO_LONG);
+}
+
+// Follow a waiting record forward along any unconfirmed moves in the mempool:
+// returns the unspent waiting record at the tip, or null if spent by a block
+// or an unconfirmed leave.
+async function unspentWaitingTip(ctx, mine, start){
+  let cur = start;
+  const visited = new Set([`${cur.txid}:${cur.vout}`]);
+  for (let hop = 0; hop < MEMBERSHIP_HOPS; hop++){
+    const spender = await spenderOf(ctx, cur.txid, cur.vout);
+    if (!spender) return cur;
+    const stx = await txJson(ctx, spender);
+    if (!stx)
+      throw new Error(`the explorer named spender ${spender} for ${cur.txid}:${cur.vout} but returned 404`);
+    if (!spendsOutpoint(stx, cur.txid, cur.vout))
+      throw new Error(`the transaction named as the spender does not spend ${cur.txid}:${cur.vout}`);
+    if (blockHeightOf(stx) != null) return null;
+    const next = (await recordsInTx(ctx, stx, mine))[0] || null;
+    if (!next) return null;
+    const key = `${next.txid}:${next.vout}`;
+    if (visited.has(key)) throw new Error(`the explorer\u2019s spend chain loops at ${key}`);
+    visited.add(key);
+    cur = { txid: next.txid, vout: Number(next.vout), signer: next.signer, atoms: BigInt(next.atoms), confirmed: false };
+  }
+  throw new Error(HISTORY_TOO_LONG);
+}
+
+// Scan the staking key's P2WPKH confirmed history newest-first down to
+// `minHeight` (inclusive; null scans the whole history up to KEY_HISTORY_PAGES),
+// finishing every transaction at `endedHeight` before stopping so same-block
+// Join1 -> Leave1 -> Join2 finds Join2, and corroborating page anchors and the
+// pre-page-1 tip snapshot across page boundaries before every multi-page return.
+async function scanKeyHistoryForLive(ctx, mine, p2wpkhSpk, p2wpkhSh, firstPage, minHeight, tipBefore, follow){
+  let page = firstPage;
+  let pages = 1;
+  let endedHeight = null;
+  let prevAnchor = null;
+
+  const verifyPaging = async () => {
+    if (prevAnchor){
+      const ltx = await txJson(ctx, prevAnchor.txid);
+      if (!ltx) throw new Error(`history page anchor ${prevAnchor.txid} vanished`);
+      if (blockHeightOf(ltx) !== prevAnchor.height)
+        throw new Error(`history page anchor ${prevAnchor.txid} moved out of its block`);
+      if (prevAnchor.blockHash != null && (!ltx.status || ltx.status.block_hash !== prevAnchor.blockHash))
+        throw new Error(`history page anchor ${prevAnchor.txid} changed block`);
+    }
+    const nowTip = await chainTipSnapshot(ctx);
+    if (nowTip.hash !== tipBefore.hash || nowTip.height !== tipBefore.height)
+      throw new Error('the chain tip changed across history pages');
+  };
+
+  for (;;){
+    let lastConfirmed = null;
+    let confirmedCount = 0;
+    let stopCleanly = false;
+    for (const tx of page){
+      const txH = blockHeightOf(tx);
+      if (txH == null) continue;
+      confirmedCount++;
+      const bhash = tx.status && typeof tx.status.block_hash === 'string' ? tx.status.block_hash : null;
+      lastConfirmed = { txid: tx.txid, height: txH, blockHash: bhash };
+      if ((minHeight != null && txH < minHeight) || (endedHeight != null && txH < endedHeight)){
+        stopCleanly = true;
+        break;
+      }
+      if ((!Array.isArray(tx.vout) || tx.vout.length === 0) && !spendsFromScript(tx, p2wpkhSpk)) continue;
+      for (const join of await recordsInTx(ctx, tx, mine)){
+        const m = await follow(join);
+        if (!m) continue;
+        if (m.kind === 'in-force'){
+          if (pages > 1) await verifyPaging();
+          return { record: m.record, mempoolSpend: m.mempoolSpend };
+        }
+        if (m.kind === 'ended'){
+          endedHeight = endedHeight == null ? txH : Math.max(endedHeight, txH);
+        } else if (m.kind === 'not-in-block'){
+          throw new Error('the explorer\u2019s history and its transaction disagree');
+        }
+      }
+    }
+    if (stopCleanly || confirmedCount < 25){
+      if (pages > 1) await verifyPaging();
+      return null;
+    }
+    if (pages >= KEY_HISTORY_PAGES) throw new Error(HISTORY_TOO_LONG);
+    if (!lastConfirmed) throw new Error('a history page with no transaction in a block');
+    const next = await rawHistoryPage(ctx, `/scripthash/${p2wpkhSh}/txs/chain/${lastConfirmed.txid}`);
+    prevAnchor = lastConfirmed;
+    page = next.txs;
+    pages++;
+  }
+}
+
+function readKnownHint(ctx){
+  if (typeof ctx.knownRecord !== 'function') return null;
+  let k = null;
+  try { k = ctx.knownRecord(); } catch { k = null; }
+  if (!k || typeof k !== 'object') return null;
+  if (typeof k.txid !== 'string' || !TXID_SAFE.test(k.txid) || !Number.isInteger(k.vout) || k.vout < 0) return null;
+  return { txid: k.txid, vout: k.vout, atoms: 0n, signer: '', confirmed: false };
+}
+
+function flattenProbeSigners(ctx){
+  const seen = new Set(), out = [];
+  const groups = typeof ctx.hints === 'function' ? (ctx.hints() || []) : [];
+  for (const g of groups){
+    for (const sg of (Array.isArray(g) ? g : [])){
+      const s = String(sg || '').toLowerCase();
+      if (PUB33.test(s) && !seen.has(s)){ seen.add(s); out.push(s); }
+    }
+  }
+  return out;
+}
+
+// Determine where `mine` stands:
+//  * Primary lookup via `ctx.delegation(mine)` (`GET /delegation/<controller>`):
+//    verifies the named `signer` on-chain via `/scripthash/<sh>/utxo` (and
+//    `/scripthash/<sh>/txs` when an unconfirmed Move/Leave hides the confirmed
+//    UTXO or a Leave confirmed past `tip.height`), followed forward via
+//    `membershipFrom`. Once `live` is verified, waiting-join discovery on
+//    `P2WPKH(mine)` is best-effort so long payout histories, 50+ unconfirmed
+//    dust transactions, or a broken P2WPKH `/txs` page never block Move or Leave.
+//  * Fallback (`ctx.delegation` absent or answering 404/405):
+//    known record hint -> `hints()` probes -> newest confirmed in `walletTxs` ->
+//    `P2WPKH(mine)` confirmed history newest-first (`KEY_HISTORY_PAGES = 40`).
+// Any 5xx, malformed answer, disagreement between explorer endpoints, spender
+// 404, or cap reached throws rather than claiming the wallet is in no pool.
+async function findWhereItStands(ctx, { needWaiting = false } = {}){
+  const mine = String(ctx.stakerPublicKey()).toLowerCase();
+  if (!PUB33.test(mine)) throw new Error('controller must be a 33-byte compressed public key');
+
+  const waiting = [];
+  const noteWaiting = (r) => {
+    if (!waiting.some((w) => w.txid === r.txid && Number(w.vout) === Number(r.vout)))
+      waiting.push({ txid: r.txid, vout: Number(r.vout), signer: r.signer, atoms: BigInt(r.atoms), confirmed: false });
+  };
+
+  const own = [];
+  for (const t of (ctx.walletTxs ? ctx.walletTxs() : []) || []){
+    if (!t || typeof t.hex !== 'string' || !t.hex.length) continue;
+    const found = ctx.lwk.findDelegationRecords(t.hex, mine) || [];
+    if (!found.length) continue;
+    let h = Number.isInteger(t.height) && t.height >= 0 ? t.height : null;
+    if (h == null){
+      const etx = await txJson(ctx, t.txid);
+      if (!etx) continue;
+      if (etx.status && typeof etx.status.confirmed === 'boolean') h = blockHeightOf(etx);
+    }
+    for (const f of found){
+      const rec = { txid: t.txid, vout: Number(f.vout), signer: String(f.signer).toLowerCase(), atoms: BigInt(f.value), confirmed: h != null };
+      if (h != null) own.push({ height: h, record: rec });
+      else noteWaiting(rec);
+    }
+  }
+  own.sort((a, b) => b.height - a.height);
+
+  let live = null;
+  const tried = new Set();
+  const follow = async (start) => {
+    const key = `${start.txid}:${Number(start.vout)}`;
+    if (tried.has(key)) return null;
+    tried.add(key);
+    return membershipFrom(ctx, mine, start);
+  };
+
+  const p2wpkhSpk = ctx.stakerScript();
+  const p2wpkhSh = await explorerScriptHash(p2wpkhSpk);
+  let p2wpkhCache = null;
+  const loadP2wpkhFirst = async () => {
+    if (p2wpkhCache) return p2wpkhCache;
+    const fetched = await rawHistoryPage(ctx, `/scripthash/${p2wpkhSh}/txs`, { allow404: true });
+    for (const tx of fetched.txs){
+      if (blockHeightOf(tx) == null){
+        if ((!Array.isArray(tx.vout) || tx.vout.length === 0) && !spendsFromScript(tx, p2wpkhSpk)) continue;
+        for (const r of await recordsInTx(ctx, tx, mine)) noteWaiting(r);
+      }
+    }
+    p2wpkhCache = fetched;
+    return fetched;
+  };
+  const tryBestEffortWaiting = async () => {
+    if (!needWaiting) return;
+    try { await loadP2wpkhFirst(); } catch {}
+  };
+
+  const known = readKnownHint(ctx);
+  const del = await delegationAtOrigin(ctx, mine);
+
+  if (del.route === 'answered'){
+    const ans = del.answer;
+    if (ans.signer !== null){
+      const spk = ctx.lwk.sequentiaDelegationScript(mine, ans.signer);
+      const sh = await explorerScriptHash(spk);
+      let endedAt = null;
+      for (const u of await scripthashUtxos(ctx, sh)){
+        const rec = { txid: u.txid, vout: u.vout, atoms: u.atoms, signer: ans.signer, confirmed: u.height != null, fromUtxo: true };
+        if (u.height != null){
+          const m = await follow(rec);
+          if (!m) continue;
+          if (m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
+          if (m.kind === 'ended') endedAt = endedAt == null ? m.height : Math.max(endedAt, m.height);
+          else if (m.kind === 'not-in-block') throw new Error('the explorer\u2019s coin list and its transaction disagree');
+        } else {
+          noteWaiting(rec);
+        }
+      }
+      if (!live && endedAt == null){
+        const { txs } = await rawHistoryPage(ctx, `/scripthash/${sh}/txs`);
+        let topEndedH = null;
+        scriptTxs: for (const tx of txs){
+          const txH = blockHeightOf(tx);
+          if (txH == null){
+            for (const r of await recordsInTx(ctx, tx, mine)) noteWaiting(r);
+          } else {
+            if (topEndedH != null && txH < topEndedH) break;
+            for (const r of await recordsInTx(ctx, tx, mine)){
+              const m = await follow(r);
+              if (!m) continue;
+              if (m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break scriptTxs; }
+              if (m.kind === 'ended'){
+                endedAt = endedAt == null ? m.height : Math.max(endedAt, m.height);
+                topEndedH = topEndedH == null ? txH : Math.max(topEndedH, txH);
+              } else if (m.kind === 'not-in-block'){
+                throw new Error('the explorer\u2019s history and its transaction disagree');
+              }
+            }
+          }
+        }
+      }
+      if (!live){
+        if (endedAt == null || endedAt <= ans.tipHeight)
+          throw new Error(`the explorer\u2019s delegation map and its index disagree at block ${ans.tipHeight}`);
+        await verifyBlockHashAt(ctx, ans.tipHeight, ans.tipHash);
+        if (known){
+          const m = await follow(known);
+          if (m && m.kind === 'in-force') live = { record: m.record, mempoolSpend: m.mempoolSpend };
+        }
+        if (!live){
+          for (const { height, record } of own){
+            if (height < endedAt) break;
+            const m = await follow(record);
+            if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
+          }
+        }
+        if (!live){
+          const tipBefore = await chainTipSnapshot(ctx);
+          const first = await loadP2wpkhFirst();
+          live = await scanKeyHistoryForLive(ctx, mine, p2wpkhSpk, p2wpkhSh, first.txs, endedAt, tipBefore, follow);
+          if (!live && first.unconfirmed >= 50)
+            throw new Error('the staking address has too many transactions waiting to read them all');
+        } else {
+          await tryBestEffortWaiting();
+        }
+      } else {
+        await tryBestEffortWaiting();
+      }
+    } else {
+      await verifyBlockHashAt(ctx, ans.tipHeight, ans.tipHash);
+      if (known){
+        const m = await follow(known);
+        if (m && m.kind === 'in-force') live = { record: m.record, mempoolSpend: m.mempoolSpend };
+      }
+      if (!live){
+        for (const { height, record } of own){
+          if (height <= ans.tipHeight) break;
+          const m = await follow(record);
+          if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
+        }
+      }
+      if (!live){
+        const tipBefore = await chainTipSnapshot(ctx);
+        const first = await loadP2wpkhFirst();
+        live = await scanKeyHistoryForLive(ctx, mine, p2wpkhSpk, p2wpkhSh, first.txs, ans.tipHeight + 1, tipBefore, follow);
+        if (!live && first.unconfirmed >= 50)
+          throw new Error('the staking address has too many transactions waiting to read them all');
+      } else {
+        await tryBestEffortWaiting();
+      }
+    }
+  } else {
+    // 1. The record this session last read in force.
+    if (known){
+      const m = await follow(known);
+      if (m && m.kind === 'in-force') live = { record: m.record, mempoolSpend: m.mempoolSpend };
+    }
+    // 2. Probes of known pool signers.
+    if (!live){
+      probes: for (const signerHex of flattenProbeSigners(ctx)){
+        let spk;
+        try { spk = ctx.lwk.sequentiaDelegationScript(mine, signerHex); } catch { continue; }
+        const sh = await explorerScriptHash(spk);
+        for (const u of await scripthashUtxos(ctx, sh)){
+          const rec = { txid: u.txid, vout: u.vout, atoms: u.atoms, signer: signerHex, confirmed: u.height != null, fromUtxo: true };
+          let starts;
+          if (u.height != null){
+            starts = [rec];
+          } else {
+            const tx = await txJson(ctx, u.txid);
+            if (!tx) throw new Error('a waiting record the explorer does not hold');
+            noteWaiting(rec);
+            starts = recordsSpentBy(ctx, tx, mine);
+          }
+          for (const start of starts){
+            const m = await follow(start);
+            if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break probes; }
+          }
+        }
+      }
+    }
+    // 3. The newest confirmed record(s) in the wallet's own transactions.
+    if (!live && own.length){
+      const topH = own[0].height;
+      for (const { height, record } of own){
+        if (height < topH) break;
+        const m = await follow(record);
+        if (m && m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
+      }
+    }
+    // 4. The staking address's P2WPKH history newest-first.
+    if (!live){
+      const tipBefore = await chainTipSnapshot(ctx);
+      const first = await loadP2wpkhFirst();
+      live = await scanKeyHistoryForLive(ctx, mine, p2wpkhSpk, p2wpkhSh, first.txs, null, tipBefore, follow);
+      if (!live && first.unconfirmed >= 50)
+        throw new Error('the staking address has too many transactions waiting to read them all');
+    } else {
+      await tryBestEffortWaiting();
+    }
+  }
+
+  if (!needWaiting){
+    return { live, waiting: [], p2wpkhFirstPage: p2wpkhCache ? p2wpkhCache.txs : null };
+  }
+  const still = [];
+  const isSameAs = (a, b) => !!a && !!b && a.txid === b.txid && Number(a.vout) === Number(b.vout);
+  const liveRec = live ? live.record : null;
+  const moveRec = live && live.mempoolSpend ? live.mempoolSpend.record : null;
+  for (const r of waiting){
+    if (isSameAs(liveRec, r) || isSameAs(moveRec, r)) continue;
+    let tipRec = null;
+    try {
+      tipRec = await unspentWaitingTip(ctx, mine, r);
+    } catch (e) {
+      if (live) continue;
+      throw e;
+    }
+    if (!tipRec || isSameAs(liveRec, tipRec) || isSameAs(moveRec, tipRec)) continue;
+    if (!still.some((w) => isSameAs(w, tipRec))) still.push(tipRec);
+  }
+  return { live, waiting: still, p2wpkhFirstPage: p2wpkhCache ? p2wpkhCache.txs : null };
+}
+
+// Find this wallet's confirmed delegation record in force:
+// `{ txid, vout, atoms, signer, confirmed: true }` (with `leaving` or `moving`
+// noted when an unconfirmed spend is in the mempool), or null when no record is
+// in force or the wallet has no staking key. Fails closed on any lookup,
+// validation, or explorer-consistency error so a failed read is never taken for
+// "not in a pool".
+export async function findDelegation(ctx, _opts = {}){
+  try { ctx.stakerPublicKey(); } catch { return null; }
+  const { live } = await findWhereItStands(ctx, { needWaiting: false });
+  if (!live) return null;
+  const out = { ...live.record, confirmed: true };
+  if (live.mempoolSpend){
+    if (live.mempoolSpend.record) out.moving = { ...live.mempoolSpend.record };
+    else out.leaving = live.mempoolSpend.txid;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- stakes
@@ -970,7 +1492,6 @@ export function forgetStakeNotes(store, stakerPublicKey){
   for (const k of [NOTES_KEY, LAST_RECORD_KEY, EARLIER_RECORDS_KEY, NOTICE_KEY, `${NOTICE_KEY}.given`, WITHDRAWN_KEY, ANSWER_KEY])
     try { store.removeItem(`${k}.${stakerPublicKey}`); } catch {}
 }
-const HEX64 = /^[0-9a-f]{64}$/;
 const validCoin = (c) => !!c && HEX64.test(String(c.txid)) && Number.isInteger(c.vout) && c.vout >= 0;
 // A note as R1 writes it. One that does not name its coin cannot be checked against anything, and
 // is not kept.
@@ -1360,10 +1881,18 @@ async function makesRecord(ctx, txid){
 // wallet's coins (`ctx.spendsOnlyOwn(txid)`: every input is the wallet's, down to a block), whose
 // coin there no record spends yet: another device's join, or this one's before a reinstall. It is
 // taken for a noted join (its coins are in its bytes). One that spends anyone else's coin never is.
-async function heldPayments(ctx, named, tip){
+async function heldPayments(ctx, named, tip, { cachedPage = null, bestEffort = false } = {}){
   if (typeof ctx.spendsOnlyOwn !== 'function') return [];
   const spk = ctx.stakerScript();
-  const txs = (await json(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`)) || [];
+  let txs = cachedPage;
+  if (!txs){
+    try {
+      txs = (await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`, { allow404: true })).txs;
+    } catch (e) {
+      if (bestEffort) return [];
+      throw e;
+    }
+  }
   const out = [];
   for (const t of txs){
     if ((t.status && t.status.confirmed) || named.has(t.txid)) continue;
@@ -1373,10 +1902,12 @@ async function heldPayments(ctx, named, tip){
     if (!Number.isSafeInteger(t.vout[vout].value)) continue;
     // Whether it spends only this wallet's coins: true, false, or null when the wallet cannot tell
     // yet (it has not read that transaction): then nothing is concluded.
-    const own = await ctx.spendsOnlyOwn(t.txid, t);
-    if (own == null) throw new Error('a payment to the staking address this wallet has not read yet');
+    let own = null;
+    try { own = await ctx.spendsOnlyOwn(t.txid, t); } catch (e) { if (bestEffort) continue; throw e; }
+    if (own == null){ if (bestEffort) continue; throw new Error('a payment to the staking address this wallet has not read yet'); }
     if (!own) continue;
-    const os = (await json(ctx, `/tx/${t.txid}/outspend/${vout}`)) || { spent: false };
+    let os = { spent: false };
+    try { os = (await json(ctx, `/tx/${t.txid}/outspend/${vout}`)) || { spent: false }; } catch (e) { if (bestEffort) continue; throw e; }
     if (os.spent) continue;
     out.push({ txid: null, kind: 'join', signer: null, at: Number(tip), expiry: null, spends: { txid: t.txid, vout },
                pay: t.txid, payIns: t.vin.map((v) => ({ txid: v.txid, vout: Number(v.vout) })), held: true,
@@ -1411,8 +1942,9 @@ export async function stakingState(ctx){
 function keep(settled, f){ try { f(); } catch { settled.unsaved = true; } }
 async function readStakingState(ctx, settled){
   const tip = await chainTip(ctx);
-  const live = await findDelegation(ctx, { strict: true });
-  const waiting = await waitingRecords(ctx, { except: live ? live.txid : undefined });
+  const found = await findWhereItStands(ctx, { needWaiting: true });
+  const live = found.live ? found.live.record : null;
+  const mempoolSpend = found.live ? found.live.mempoolSpend : null;
   // Every note, read again: what ends it, and what undoes an ending.
   const facts = new Map();
   for (const n of readNotes(ctx)) facts.set(n.txid, await readNote(ctx, n));
@@ -1447,7 +1979,7 @@ async function readStakingState(ctx, settled){
     }
   }
   const named = new Set(notes.flatMap((n) => [n.txid, n.pay].filter(Boolean)));
-  const heldPays = await heldPayments(ctx, named, tip);
+  const heldPays = await heldPayments(ctx, named, tip, { cachedPage: found.p2wpkhFirstPage, bestEffort: live != null });
   const all = [...notes, ...heldPays];
   const factOf = (n) => n.facts || facts.get(n.txid);
   const liveFams = familiesOf(all).filter((f) => f.notes.some((n) => !n.ended));
@@ -1459,22 +1991,26 @@ async function readStakingState(ctx, settled){
   await readyEarlier(ctx, settled);
 
   // Row 2: a move or a leave of this wallet in the mempool.
-  if (live && live.confirmed && live.leaving)
-    return { ...base, state: 'leaving', row: 2, record: live, waiting: { kind: 'leave', txid: live.leaving, signer: live.signer } };
-  let pending = null;
-  if (live && !live.confirmed){
-    pending = await waitingOf(ctx, live);
-    if (pending.kind === 'move') return { ...base, state: 'waiting', row: 2, record: null, waiting: pending };
+  if (live && mempoolSpend && !mempoolSpend.record){
+    const leavingRec = { ...live, leaving: mempoolSpend.txid };
+    return { ...base, state: 'leaving', row: 2, record: leavingRec, waiting: { kind: 'leave', txid: mempoolSpend.txid, signer: live.signer } };
+  }
+  if (live && mempoolSpend && mempoolSpend.record){
+    const pendingMove = await waitingOf(ctx, mempoolSpend.record, 'move');
+    return { ...base, state: 'waiting', row: 2, record: null, waiting: pendingMove };
   }
   // Row 3: a move or a leave noted, live, and shown nowhere, beside the membership it spends.
-  if (live && live.confirmed){
+  if (live){
     const unseen = stepFamilies.map((f) => f.notes[0]).find((n) => !n.ended && !factOf(n).rec && ck(n.spends) === `${live.txid}:${Number(live.vout)}`);
     if (unseen) return { ...base, state: 'in-pool', row: 3, record: live,
       waiting: { kind: unseen.kind, txid: unseen.txid, signer: unseen.signer, unseen: true } };
     return { ...base, state: 'in-pool', row: 4, record: live, waiting: null };
   }
   // Row 5: a join's record in the mempool.
-  if (pending || waiting.length) return { ...base, state: 'waiting', row: 5, record: null, waiting: pending || waiting[0] };
+  if (found.waiting.length){
+    const pendingJoin = await waitingOf(ctx, found.waiting[0]);
+    return { ...base, state: 'waiting', row: 5, record: null, waiting: pendingJoin };
+  }
   // Rows 6 to 9: the newest live join family.
   // (`families`: every live join family, newest first; a join again spends a coin of each.)
   if (joinFamilies.length){
@@ -1556,24 +2092,35 @@ async function readyEarlier(ctx, settled){
 // A waiting record as the page shows it: its pool, the expiry read from the
 // record itself, and whether it joins (spends a coin of the staking address)
 // or moves (spends a record).
-async function waitingOf(ctx, r){
-  const hex = await text(ctx, `/tx/${r.txid}/hex`);
-  const tx = await json(ctx, `/tx/${r.txid}`);
-  const spk = ctx.stakerScript();
-  const join = !!(tx && (tx.vin || []).some((v) => v.prevout && v.prevout.scriptpubkey === spk));
-  return { txid: r.txid, signer: r.signer, atoms: r.atoms != null ? BigInt(r.atoms) : null, expiry: statementExpiryIn(hex), kind: join ? 'join' : 'move' };
+async function waitingOf(ctx, r, forceKind = null){
+  const hr = await ctx.esplora(`/tx/${r.txid}/hex`);
+  let expiry = null;
+  if (hr.status !== 404){
+    if (!hr.ok) throw new Error(`explorer /tx/${r.txid}/hex: HTTP ${hr.status}`);
+    expiry = statementExpiryIn((await hr.text()).trim(), r.vout);
+  }
+  let kind = forceKind;
+  if (!kind){
+    const tx = await txJson(ctx, r.txid);
+    const spk = ctx.stakerScript();
+    const join = !tx || !Array.isArray(tx.vin) || !tx.vin.length || tx.vin.some((v) => v && v.prevout && v.prevout.scriptpubkey === spk);
+    kind = join ? 'join' : 'move';
+  }
+  return { txid: r.txid, signer: r.signer, atoms: r.atoms != null ? BigInt(r.atoms) : null, expiry, kind };
 }
 
 // The expiry height signed into a record transaction's statement
 // (OP_RETURN "SEQREC" <record output> <expiry> <signature>), or null when it
 // carries none or cannot be read.
 const STATEMENT_PREFIX = '6a06' + '534551524543';
-export function statementExpiryIn(hex){
+export function statementExpiryIn(hex, vout = null){
   let outputs; try { outputs = parseTx(hex).outputs; } catch { return null; }
   for (const o of outputs){
     if (!o.script.startsWith(STATEMENT_PREFIX)) continue;
     const pushes = scriptPushes(o.script.slice(STATEMENT_PREFIX.length));
     if (!pushes || pushes.length !== 3 || pushes[2] == null || pushes[2].length !== 64) continue;
+    const recVout = scriptNum(pushes[0]);
+    if (vout != null && recVout !== Number(vout)) continue;
     const expiry = scriptNum(pushes[1]);
     if (expiry != null && expiry > 0) return expiry;
   }
@@ -1618,8 +2165,8 @@ function spendRecipe(ctx, deleg, tip){
 }
 
 // The record a step was planned on is still the live one, unchanged.
-const sameRecord = (plan, deleg) => !!deleg && !!deleg.confirmed && deleg.txid === plan.record.txid
-  && Number(deleg.vout) === Number(plan.record.vout) && BigInt(deleg.atoms) === plan.record.atoms;
+const sameRecord = (plan, deleg) => !!deleg && !!deleg.confirmed && !deleg.leaving && !deleg.moving
+  && deleg.txid === plan.record.txid && Number(deleg.vout) === Number(plan.record.vout) && BigInt(deleg.atoms) === plan.record.atoms;
 const recordOf = (deleg) => ({ txid: deleg.txid, vout: Number(deleg.vout), atoms: BigInt(deleg.atoms), signer: deleg.signer });
 
 // Re-point the record at another pool: one transaction spending the old record
@@ -1685,19 +2232,24 @@ export async function buildLeave(ctx, deleg, address){
 
 // Joins of this wallet still waiting for the network, other than `except`: the
 // unconfirmed transactions in the staking key's history that create a record of
-// its key. A leave says so before it is signed, since such a join, once the
-// record left is gone, puts the wallet in its pool. Any lookup that does not
-// answer throws.
+// its key, followed to any unspent mempool move tip. A leave says so before it
+// is signed, since such a join, once the record left is gone, puts the wallet
+// in its pool. Any lookup that does not answer throws.
 export async function waitingRecords(ctx, { except } = {}){
-  const mine = ctx.stakerPublicKey(), spk = ctx.stakerScript();
-  const txs = (await json(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`)) || [];
+  const mine = String(ctx.stakerPublicKey()).toLowerCase(), spk = ctx.stakerScript();
+  const { txs } = await rawHistoryPage(ctx, `/scripthash/${await explorerScriptHash(spk)}/txs`, { allow404: true });
   const out = [];
   for (const t of txs){
-    if ((t.status && t.status.confirmed) || t.txid === except) continue;
-    if (!(t.vin || []).some(v => !v.is_coinbase && v.prevout && v.prevout.scriptpubkey === spk)) continue;
-    const hex = await text(ctx, `/tx/${t.txid}/hex`);
-    for (const f of ctx.lwk.findDelegationRecords(hex, mine) || [])
-      out.push({ txid: t.txid, vout: f.vout, signer: f.signer, atoms: BigInt(f.value), expiry: statementExpiryIn(hex), kind: 'join' });
+    if (blockHeightOf(t) != null || t.txid === except) continue;
+    if (!spendsFromScript(t, spk)) continue;
+    for (const rec of await recordsInTx(ctx, t, mine)){
+      const tipRec = await unspentWaitingTip(ctx, mine, rec);
+      if (!tipRec || tipRec.txid === except) continue;
+      if (out.some((o) => o.txid === tipRec.txid && Number(o.vout) === Number(tipRec.vout))) continue;
+      const hex = await text(ctx, `/tx/${tipRec.txid}/hex`);
+      out.push({ txid: tipRec.txid, vout: tipRec.vout, signer: tipRec.signer, atoms: BigInt(tipRec.atoms),
+                 expiry: statementExpiryIn(hex, tipRec.vout), kind: 'join' });
+    }
   }
   return out;
 }
@@ -1840,4 +2392,4 @@ export async function broadcastStep(ctx, entryTxid, step, built){
   return ctx.broadcast(built.rawHex);
 }
 
-export const __test__ = { recordsFromKeyHistory, spendRecipe, buildCreate, sha256, familiesOf };
+export const __test__ = { spendRecipe, buildCreate, sha256, familiesOf, membershipFrom, findWhereItStands, parseDelegationAnswer, parseScripthashUtxos };

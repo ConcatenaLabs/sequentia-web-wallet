@@ -147,6 +147,12 @@ async function main () {
         res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'text/plain' })
         return res.end(Buffer.from(await r.arrayBuffer()))
       }
+      if (u.pathname.startsWith('/delegation/')) {
+        if (apiFail) { res.writeHead(503); return res.end('unavailable') }
+        const r = await fetch(es.url + u.pathname + u.search)
+        res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'application/json' })
+        return res.end(Buffer.from(await r.arrayBuffer()))
+      }
       // The node's fee exchange rates, as the testnet's /feerates serves them.
       if (u.pathname === '/feerates') {
         if (feeRatesServe.mode === 'hold') await new Promise((ok) => { const prev = releaseHeld; releaseHeld = () => { prev(); ok() } })

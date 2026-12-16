@@ -170,6 +170,16 @@ export function startEsploraShim({ rpc, port, pools = null }) {
       log.push(`${req.method} ${p}`);
       let m;
       if (p === '/pools/pools.json' && pools) return json(pools);
+      if (req.method === 'GET' && (m = p.match(/^\/delegation\/([^/]+)$/))) {
+        if (!/^0[23][0-9a-f]{64}$/.test(m[1])) return send(400, JSON.stringify({ error: 'invalid controller' }), 'application/json');
+        const before = await call('getbestblockhash');
+        const map = await call('getdelegationinfo');
+        const after = await call('getbestblockhash');
+        if (before !== after) return send(502, JSON.stringify({ error: 'tip moved during delegation snapshot' }), 'application/json');
+        const height = await call('getblockcount');
+        const signer = map && typeof map === 'object' && typeof map[m[1]] === 'string' ? map[m[1]].toLowerCase() : null;
+        return json({ controller: m[1], signer, tip: { height, hash: after }, age_s: 0 });
+      }
       if (req.method === 'POST' && p === '/tx') {
         if (postsUntilFailure > 0 && --postsUntilFailure === 0) {
           return send(400, 'sendrawtransaction RPC error: {"code":-26,"message":"refused by the regtest shim on request"}');

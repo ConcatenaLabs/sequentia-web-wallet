@@ -13530,6 +13530,13 @@ function stakeCtx(){
       return [...btc.p2wpkh(bytes).script].map(b=>b.toString(16).padStart(2,'0')).join('');
     },
     esplora: (path) => fetch(ESPLORA + path, {cache:'no-store'}),
+    delegation: (controller) => fetch((stakeRecords.explorerOrigin((DEV_CHAIN && DEV_CHAIN.esplora) || ESPLORA) || location.origin) + '/delegation/' + controller, {cache:'no-store'}),
+    knownRecord: () => {
+      const r = DELEG || (STAKING && STAKING.record) || (keptReading() && keptReading().record);
+      return r && /^[0-9a-f]{64}$/.test(String(r.txid)) && Number.isInteger(Number(r.vout)) && Number(r.vout) >= 0
+        ? { txid: String(r.txid), vout: Number(r.vout) }
+        : null;
+    },
     broadcast: broadcastSeqRaw,
     signAuthorization, planAuthorization, signPlannedAuthorization,
     // The coins at the staking address, from the wallet itself (built with the staking key): those
@@ -13594,12 +13601,12 @@ function stakeCtx(){
   };
 }
 
-// This wallet's delegation record, from the chain (stake-records.js says where
-// it looks: the staking key's P2WPKH history, the record script for every known
-// pool, and the join this browser has in flight). The record is a bare script,
-// so the wallet's own history cannot answer by itself.
+// This wallet's delegation record in force, read from the chain via
+// `/delegation/<controller>` and the bare delegation script (falling back when
+// an explorer does not serve that route; see stake-records.js findDelegation).
+// Any lookup failure throws rather than claiming the wallet is in no pool.
 async function discoverDelegation(){
-  return stakeRecords.findDelegation(stakeCtx());
+  return stakeRecords.findDelegation(stakeCtx(), { strict: true });
 }
 
 // The wallet's half of a join: pay this wallet's own staking key the record's
@@ -14183,8 +14190,10 @@ async function reviewLeave(note){
   // Explicit, not confidential: what comes back is an unblinded output of this wallet.
   const addr = wollet.address(undefined).address().toUnconfidential().toString();
   // A join of this wallet still waiting for the network (another device's) would put the wallet in
-  // its pool once this record is gone: read before the review, and said on it.
-  const waiting = await stakeRecords.waitingRecords(ctx, { except: DELEG.txid });
+  // its pool once this record is gone: read before the review on a best-effort basis so an
+  // unavailable staking-address history page cannot block leaving a verified membership.
+  let waiting = [];
+  try{ waiting = await stakeRecords.waitingRecords(ctx, { except: DELEG.txid }); }catch{}
   const plan = stakeRecords.planLeave(ctx, DELEG);
   const W = STAKE_WORDS;
   const {m, ok, st} = modalRows({plain: true, title: W.leaveTitle, kv:[

@@ -365,8 +365,12 @@ Root is flat: production modules and tests sit side by side.
   built in, read strictly at Confirm. The size of a built transaction is measured by the wallet
   itself (`parseTx`, checked against the node's `vsize`). `VBYTES` holds the sizes measured
   at the testnet's heights (create 370, move 413, leave 235 vB), which every threshold decided
-  before a build is priced from; every Sequentia wallet prices them from the same three. A strict `findDelegation` fails
-  on any lookup that did not answer. `tooling/stake-records-regtest.mjs` runs it against a real
+  before a build is priced from; every Sequentia wallet prices them from the same three. `findDelegation` reads
+  `/delegation/<controller>` (`ctx.delegation`), verifies the named signer on-chain at the bare delegation script and
+  follows the membership forward (`membershipFrom`, bounded by `MEMBERSHIP_HOPS`), falling back on `404`/`405` through
+  the remembered record, signer probes, wallet transactions, and the staking address's P2WPKH history
+  (`KEY_HISTORY_PAGES`); any lookup or consistency failure throws rather than claiming the wallet is in no pool.
+  `tooling/stake-records-regtest.mjs` runs it against a real
   node.
 - `stake-words.js` — the Stake tab's words for its steps and reviews, with Ambra's names for the
   steps (**Take back**, **Return to wallet**) and pools named `Pool <first 8 hex>`, never by their

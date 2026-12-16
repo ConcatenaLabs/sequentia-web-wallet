@@ -102,7 +102,7 @@ function memStore() {
 // {"confirmed":false} for an id it does not know, and /tx/<id> gives 404; a transaction given here as
 // /tx/<id> carries its status, read for /status too.
 function explorer(table) {
-  table = { '/block-height/0': GENESIS, ...table };
+  table = { '/block-height/0': GENESIS, '/blocks/tip/hash': '00'.repeat(32), '/blocks/tip/height': '100', ...table };
   return async (path) => {
     const st = /^\/tx\/([0-9a-f]+|[a-z0-9]+)\/status$/.exec(path);
     if (st && !(path in table)) {
@@ -404,32 +404,33 @@ test('a spent record is not taken for the live one; the probe finds the moved re
   const spk = '0014' + 'ab'.repeat(20);
   const sh = await explorerScriptHash(spk);
   const qsh = await explorerScriptHash('cc' + ME + Q);
+  const CREATE = 'c1'.repeat(32), MOVE = 'c2'.repeat(32);
   const table = {
-    [`/scripthash/${sh}/txs`]: [{ txid: 'create', vin: [{ prevout: { scriptpubkey: spk } }], status: { confirmed: true, block_height: 8 } }],
-    '/tx/create/hex': fakeTx({ records: [{ controller: ME, signer: P, vout: 0, value: '99480' }] }),
-    '/tx/create/outspend/0': { spent: true, txid: 'move' },
-    [`/scripthash/${qsh}/utxo`]: [{ txid: 'move', vout: 0, value: 98880, status: { confirmed: true, block_height: 9 } }],
-    '/tx/move': { txid: 'move', status: { confirmed: true } },
+    [`/scripthash/${sh}/txs`]: [{ txid: CREATE, vin: [{ prevout: { scriptpubkey: spk } }], status: { confirmed: true, block_height: 8 } }],
+    [`/tx/${CREATE}`]: { txid: CREATE, vin: [{ prevout: { scriptpubkey: spk } }], status: { confirmed: true, block_height: 8 } },
+    [`/tx/${CREATE}/hex`]: fakeTx({ records: [{ controller: ME, signer: P, vout: 0, value: '99480' }] }),
+    [`/tx/${CREATE}/outspend/0`]: { spent: true, txid: MOVE },
+    [`/scripthash/${qsh}/utxo`]: [{ txid: MOVE, vout: 0, value: 98880, status: { confirmed: true, block_height: 9 } }],
+    [`/tx/${MOVE}`]: { txid: MOVE, vin: [{ txid: CREATE, vout: 0 }], status: { confirmed: true, block_height: 9 } },
   };
-  assert.strictEqual(await SR.findDelegation(ctx({ esplora: explorer(table) })), null);
+  await assert.rejects(SR.findDelegation(ctx({ esplora: explorer(table) })), /HTTP 404/);
   const d = await SR.findDelegation(ctx({ esplora: explorer(table), hints: () => [[Q], []] }));
-  assert.strictEqual(d.txid, 'move');
+  assert.strictEqual(d.txid, MOVE);
   assert.strictEqual(d.signer, Q);
   // With the move's transaction readable, the spent record is followed to it: no hint needed.
-  table['/tx/move/hex'] = fakeTx({ records: [{ controller: ME, signer: Q, vout: 0, value: '98880' }] });
-  table['/tx/move/outspend/0'] = { spent: false };
+  table[`/tx/${MOVE}/hex`] = fakeTx({ records: [{ controller: ME, signer: Q, vout: 0, value: '98880' }] });
+  table[`/tx/${MOVE}/outspend/0`] = { spent: false };
   const followed = await SR.findDelegation(ctx({ esplora: explorer(table) }));
-  assert.deepStrictEqual([followed.txid, followed.signer, followed.atoms], ['move', Q, 98880n]);
-  // A read that fails is not taken for "no delegation" when asked strictly: not the record's
-  // spender, not a transaction in the key's history, not a probe.
+  assert.deepStrictEqual([followed.txid, followed.signer, followed.atoms], [MOVE, Q, 98880n]);
+  // Every read that fails rejects rather than claiming no delegation: spender, key history, probe, or wallet history.
   const broken = explorer(table);
   const failing = (bad) => async (path) => (path === bad ? { ok: false, status: 500 } : broken(path));
-  await assert.rejects(SR.findDelegation(ctx({ esplora: failing('/tx/move/hex') }), { strict: true }), /HTTP 500/);
-  await assert.rejects(SR.findDelegation(ctx({ esplora: failing('/tx/create/hex') }), { strict: true }), /HTTP 500/);
-  await assert.rejects(SR.findDelegation(ctx({ esplora: failing(`/scripthash/${qsh}/utxo`), hints: () => [[Q], []] }), { strict: true }), /HTTP 500/);
-  await assert.rejects(SR.findDelegation(ctx({ esplora: broken, walletTxs: () => { throw new Error('wallet busy'); } }), { strict: true }), /wallet busy/);
-  // Not strict, the same failures read as best they can.
-  assert.strictEqual((await SR.findDelegation(ctx({ esplora: failing('/tx/create/hex'), hints: () => [[Q], []] }))).txid, 'move');
+  await assert.rejects(SR.findDelegation(ctx({ esplora: failing(`/tx/${MOVE}/hex`) })), /HTTP 500/);
+  await assert.rejects(SR.findDelegation(ctx({ esplora: failing(`/tx/${CREATE}/hex`) })), /HTTP 500/);
+  await assert.rejects(SR.findDelegation(ctx({ esplora: failing(`/scripthash/${qsh}/utxo`), hints: () => [[Q], []] })), /HTTP 500/);
+  await assert.rejects(SR.findDelegation(ctx({ esplora: broken, walletTxs: () => { throw new Error('wallet busy'); } })), /wallet busy/);
+  // When a probe finds the live record first, an unreadable older history transaction is not needed.
+  assert.strictEqual((await SR.findDelegation(ctx({ esplora: failing(`/tx/${CREATE}/hex`), hints: () => [[Q], []] }))).txid, MOVE);
 });
 
 test('a stake goes bonded, unbondable, unbonding, claimable, claiming, claimed', async () => {
@@ -814,7 +815,7 @@ async function chainOf({ created = [], leaves = {} } = {}) {
     const hex = recordTx({ expiry: r.expiry ?? 300, records: [{ controller: ME, signer: r.signer, vout: 0, value: '100000' }] });
     table[`/scripthash/${sh}/txs`].push({ txid: r.txid, vin: [{ prevout: { scriptpubkey: KEY_SPK } }], status: { confirmed: r.confirmed, ...(r.confirmed ? { block_height: 9 } : {}) } });
     table[`/tx/${r.txid}/hex`] = hex;
-    table[`/tx/${r.txid}`] = { txid: r.txid, vin: [{ prevout: { scriptpubkey: KEY_SPK } }], vout: [] };
+    table[`/tx/${r.txid}`] = { txid: r.txid, vin: [{ prevout: { scriptpubkey: KEY_SPK } }], vout: [], status: { confirmed: r.confirmed, ...(r.confirmed ? { block_height: 9 } : {}) } };
     table[`/tx/${r.txid}/status`] = { confirmed: r.confirmed };
     table[`/tx/${r.txid}/outspend/0`] = r.spentBy ? { spent: true, txid: r.spentBy, status: { confirmed: false } } : { spent: false };
   }
@@ -1455,4 +1456,574 @@ test('R2: a note ended by its own transaction in a block is live again when that
   facts = joinFacts(j, { rec: 'mempool', pay: 'mempool' });
   await SR.stakingState(c);
   assert.deepStrictEqual(notesIn(store).map((n) => n.ended || null), [null], 'live again: read from the chain, not from what was written');
-})
+});
+
+// ------------------------------------------------------------------ GET /delegation/<controller> & hardened lookup
+
+const R_POOL = '03' + '44'.repeat(32);
+const txid64 = (prefix, n = 0) => (prefix + n.toString(16).padStart(64, '0')).slice(0, 64);
+const jsonResp = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => (typeof body === 'string' ? JSON.parse(body) : body),
+  text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+});
+
+// Build a fake Esplora + /delegation harness with confirmed blocks, mempool, 25-tx scripthash paging,
+// and exact request logging.
+async function makeModel({ delegation = 'enabled' } = {}) {
+  const keySh = await explorerScriptHash(KEY_SPK);
+  const blocks = [{ height: 0, hash: GENESIS, txs: [] }];
+  const mempool = [];
+  const txs = new Map();       // txid -> { tx, hex, height }
+  const spends = new Map();    // "txid:vout" -> spenderTxid
+  const requests = [];
+  let seq = 0;
+  let p2wpkhOverride = null;   // { status, body }
+  let utxoOverride = null;     // { status, body }
+  let tipHashFail = false;
+  let onChainPage = null;      // hook fired right when /txs/chain/:anchor is requested
+
+  const shOf = (spk) => explorerScriptHash(spk);
+  const nextId = (tag = 'a') => tag + (++seq).toString(16).padStart(63, '0');
+  const tipBlock = () => blocks[blocks.length - 1];
+
+  function addTx({ id = nextId('a'), vin = [], vout = [], records = [], expiry = null, confirmed = false }) {
+    const hex = recordTx({ expiry, records });
+    const entry = {
+      txid: id,
+      hex,
+      vin: vin.map((i) => ({
+        txid: i.txid,
+        vout: i.vout,
+        is_coinbase: !!i.is_coinbase,
+        prevout: i.prevout || (txs.has(i.txid) ? txs.get(i.txid).vout[i.vout] : { scriptpubkey: '0014' + 'dd'.repeat(20), value: 200000 }),
+      })),
+      vout: vout.map((o) => ({ scriptpubkey: o.scriptpubkey, value: Number(o.value) })),
+      height: null,
+      blockHash: null,
+    };
+    for (const i of entry.vin) if (!i.is_coinbase && i.txid) spends.set(`${i.txid}:${i.vout}`, id);
+    txs.set(id, entry);
+    if (confirmed) {
+      const b = tipBlock();
+      entry.height = b.height;
+      entry.blockHash = b.hash;
+      b.txs.push(id);
+    } else {
+      mempool.push(id);
+    }
+    return entry;
+  }
+
+  function mine(hash = nextId('b')) {
+    const height = blocks.length;
+    const ids = mempool.splice(0, mempool.length);
+    for (const id of ids) {
+      const e = txs.get(id);
+      e.height = height;
+      e.blockHash = hash;
+    }
+    blocks.push({ height, hash, txs: ids });
+    return { height, hash };
+  }
+
+  function reorgPopTip() {
+    if (blocks.length <= 1) return;
+    const popped = blocks.pop();
+    for (const id of popped.txs) {
+      const e = txs.get(id);
+      if (!e) continue;
+      for (const i of e.vin) if (!i.is_coinbase && i.txid && spends.get(`${i.txid}:${i.vout}`) === id) spends.delete(`${i.txid}:${i.vout}`);
+      txs.delete(id);
+    }
+  }
+
+  function join(signer, { atoms = 99480, expiry = 250, controller = ME } = {}) {
+    const payId = nextId('c');
+    addTx({ id: payId, vin: [{ txid: nextId('d'), vout: 0 }], vout: [{ scriptpubkey: KEY_SPK, value: atoms + 520 }] });
+    const spk = lwk.sequentiaDelegationScript(controller, signer);
+    const outs = [{ scriptpubkey: spk, value: atoms }];
+    if (expiry != null) outs.push({ scriptpubkey: statement(expiry, 0), value: 0 });
+    return addTx({
+      id: nextId('e'),
+      vin: [{ txid: payId, vout: 0, prevout: { scriptpubkey: KEY_SPK, value: atoms + 520 } }],
+      vout: outs,
+      records: [{ controller, signer, vout: 0, value: String(atoms) }],
+      expiry,
+    });
+  }
+
+  function move(prev, signer, { atoms = 98600, expiry = 260, controller = ME } = {}) {
+    const prevSpk = lwk.sequentiaDelegationScript(controller, prev.signer);
+    const spk = lwk.sequentiaDelegationScript(controller, signer);
+    const outs = [{ scriptpubkey: spk, value: atoms }];
+    if (expiry != null) outs.push({ scriptpubkey: statement(expiry, 0), value: 0 });
+    return addTx({
+      id: nextId('f'),
+      vin: [{ txid: prev.txid, vout: prev.vout ?? 0, prevout: { scriptpubkey: prevSpk, value: Number(prev.atoms ?? 99480) } }],
+      vout: outs,
+      records: [{ controller, signer, vout: 0, value: String(atoms) }],
+      expiry,
+    });
+  }
+
+  function leave(prev, { atoms = 98000, controller = ME } = {}) {
+    const prevSpk = lwk.sequentiaDelegationScript(controller, prev.signer);
+    return addTx({
+      id: nextId('9'),
+      vin: [{ txid: prev.txid, vout: prev.vout ?? 0, prevout: { scriptpubkey: prevSpk, value: Number(prev.atoms ?? 99480) } }],
+      vout: [{ scriptpubkey: '0014' + 'ee'.repeat(20), value: atoms }],
+      records: [],
+    });
+  }
+
+  function payout({ atoms = 50000 } = {}) {
+    return addTx({
+      id: nextId('7'),
+      vin: [{ txid: nextId('8'), vout: 0, prevout: { scriptpubkey: '0014' + 'cc'.repeat(20), value: atoms + 500 } }],
+      vout: [{ scriptpubkey: KEY_SPK, value: atoms }],
+    });
+  }
+
+  function statusOf(e) {
+    return e.height != null
+      ? { confirmed: true, block_height: e.height, block_hash: e.blockHash }
+      : { confirmed: false };
+  }
+
+  function txBody(e) {
+    return { txid: e.txid, vin: e.vin, vout: e.vout, status: statusOf(e) };
+  }
+
+  async function historyForScript(sh, forwardWithinBlock = false) {
+    const hit = [];
+    const orderedIds = [
+      ...blocks.flatMap((b) => (forwardWithinBlock ? [...b.txs].reverse() : b.txs)),
+      ...mempool,
+    ];
+    for (const id of orderedIds) {
+      const e = txs.get(id);
+      if (!e) continue;
+      let touches = false;
+      for (const o of e.vout) if ((await shOf(o.scriptpubkey)) === sh) { touches = true; break; }
+      if (!touches) {
+        for (const i of e.vin) if (i.prevout && (await shOf(i.prevout.scriptpubkey)) === sh) { touches = true; break; }
+      }
+      if (touches) hit.push(txBody(e));
+    }
+    hit.reverse();
+    const unconf = hit.filter((t) => !t.status.confirmed);
+    const conf = hit.filter((t) => t.status.confirmed);
+    return { unconf, conf };
+  }
+
+  let forwardWithinBlock = false;
+  const phantomSpenders = new Map(); // "txid:vout" -> phantomTxid
+
+  async function delegationFn(controller) {
+    requests.push(`/delegation/${controller}`);
+    if (typeof delegation === 'function') return delegation(controller, { tipBlock });
+    if (typeof delegation === 'number') return jsonResp(delegation, 'Not Found');
+    if (delegation && typeof delegation === 'object') return jsonResp(delegation.status, delegation.body);
+    // 'enabled': compute confirmed chainstate delegation just like sequentiad getdelegationinfo
+    let activeSigner = null;
+    for (const b of blocks) {
+      for (const id of b.txs) {
+        const e = txs.get(id);
+        if (!e) continue;
+        const spent = spends.get(`${id}:0`);
+        if (spent && txs.has(spent) && txs.get(spent).height != null) continue;
+        const recs = lwk.findDelegationRecords(e.hex, controller);
+        if (recs.length) activeSigner = recs[0].signer;
+      }
+    }
+    const tip = tipBlock();
+    return jsonResp(200, { controller, signer: activeSigner, tip: { height: tip.height, hash: tip.hash }, age_s: 1 });
+  }
+
+  async function esploraFn(path) {
+    requests.push(path);
+    let m;
+    if (path === '/blocks/tip/hash') return tipHashFail ? jsonResp(500, 'Internal Server Error') : jsonResp(200, tipBlock().hash);
+    if (path === '/blocks/tip/height') return jsonResp(200, String(tipBlock().height));
+    if ((m = /^\/block-height\/(\d+)$/.exec(path))) {
+      const h = Number(m[1]);
+      return h >= 0 && h < blocks.length ? jsonResp(200, blocks[h].hash) : jsonResp(404, 'Block not found');
+    }
+    if ((m = /^\/tx\/([0-9a-f]{64})\/hex$/.exec(path))) {
+      const e = txs.get(m[1]);
+      return e ? jsonResp(200, e.hex) : jsonResp(404, 'Transaction not found');
+    }
+    if ((m = /^\/tx\/([0-9a-f]{64})\/status$/.exec(path))) {
+      const e = txs.get(m[1]);
+      return jsonResp(200, e ? statusOf(e) : { confirmed: false });
+    }
+    if ((m = /^\/tx\/([0-9a-f]{64})\/outspend\/(\d+)$/.exec(path))) {
+      const key = `${m[1]}:${m[2]}`;
+      if (phantomSpenders.has(key)) return jsonResp(200, { spent: true, txid: phantomSpenders.get(key), status: { confirmed: false } });
+      const sp = spends.get(key);
+      if (sp && txs.has(sp)) return jsonResp(200, { spent: true, txid: sp, status: statusOf(txs.get(sp)) });
+      return jsonResp(200, { spent: false });
+    }
+    if ((m = /^\/tx\/([0-9a-f]{64})$/.exec(path))) {
+      const e = txs.get(m[1]);
+      return e ? jsonResp(200, txBody(e)) : jsonResp(404, 'Transaction not found');
+    }
+    if ((m = /^\/scripthash\/([0-9a-f]{64})\/utxo$/.exec(path))) {
+      if (utxoOverride) return jsonResp(utxoOverride.status, utxoOverride.body);
+      const out = [];
+      for (const e of txs.values()) {
+        for (let n = 0; n < e.vout.length; n++) {
+          if ((await shOf(e.vout[n].scriptpubkey)) !== m[1]) continue;
+          const sp = spends.get(`${e.txid}:${n}`);
+          if (sp && txs.has(sp)) continue; // Esplora omits confirmed outputs spent in mempool!
+          out.push({ txid: e.txid, vout: n, value: e.vout[n].value, status: statusOf(e) });
+        }
+      }
+      return jsonResp(200, out);
+    }
+    if ((m = /^\/scripthash\/([0-9a-f]{64})\/txs$/.exec(path))) {
+      if (p2wpkhOverride && m[1] === keySh) return jsonResp(p2wpkhOverride.status, p2wpkhOverride.body);
+      const { unconf, conf } = await historyForScript(m[1], forwardWithinBlock);
+      // Esplora caps unconfirmed mempool txs at 50 + up to 25 confirmed txs on page 1.
+      return jsonResp(200, [...unconf.slice(0, 50), ...conf.slice(0, 25)]);
+    }
+    if ((m = /^\/scripthash\/([0-9a-f]{64})\/txs\/chain\/([0-9a-f]{64})$/.exec(path))) {
+      if (onChainPage) { const fn = onChainPage; onChainPage = null; fn(); }
+      const { conf } = await historyForScript(m[1], forwardWithinBlock);
+      const at = conf.findIndex((t) => t.txid === m[2]);
+      return jsonResp(200, at < 0 ? [] : conf.slice(at + 1, at + 26));
+    }
+    return jsonResp(404, 'Not Found');
+  }
+
+  return {
+    keySh, blocks, mempool, txs, spends, requests, phantomSpenders,
+    join, move, leave, payout, mine, reorgPopTip, tipBlock, nextId,
+    setP2wpkhOverride: (v) => { p2wpkhOverride = v; },
+    setUtxoOverride: (v) => { utxoOverride = v; },
+    setTipHashFail: (v) => { tipHashFail = v; },
+    setOnChainPage: (fn) => { onChainPage = fn; },
+    setForwardWithinBlock: (v) => { forwardWithinBlock = v; },
+    makeCtx: (over = {}) => ctx({
+      esplora: esploraFn,
+      ...(delegation === 'omitted' ? {} : { delegation: delegationFn }),
+      tipHeight: async () => Math.max(1, tipBlock().height),
+      ...over,
+    }),
+  };
+}
+
+test('delegation route: primary /delegation/<controller> resolves in 2 discovery requests despite 3,000 confirmed payouts, 60 unconfirmed dust txs, and HTTP 500 on P2WPKH /txs', async () => {
+  const M = await makeModel({ delegation: 'enabled' });
+  const j = M.join(P);
+  M.mine();
+  const mv = M.move({ txid: j.txid, vout: 0, signer: P, atoms: 99480 }, R_POOL);
+  M.mine();
+  for (let i = 0; i < 3000; i++) M.payout();
+  M.mine();
+  for (let i = 0; i < 60; i++) M.payout(); // 60 unconfirmed dust txs flooding P2WPKH(ME)
+  M.requests.length = 0;
+
+  // R_POOL is NOT in hints() and NOT in walletTxs()!
+  const d = await SR.findDelegation(M.makeCtx());
+  assert.ok(d && d.confirmed, 'found live delegation record');
+  assert.strictEqual(d.txid, mv.txid);
+  assert.strictEqual(d.signer, R_POOL);
+  assert.strictEqual(M.requests[0], `/delegation/${ME}`);
+  const discovery = M.requests.filter((p) => p.startsWith('/delegation/') || p.startsWith('/scripthash/'));
+  assert.strictEqual(discovery.length, 2, `2 discovery requests (/delegation + /scripthash/utxo): ${JSON.stringify(M.requests)}`);
+  assert.ok(M.requests.length <= 4, `resolved in <= 4 total requests: ${JSON.stringify(M.requests)}`);
+
+  // Even when P2WPKH /txs returns HTTP 500 or non-array JSON, stakingState still succeeds (row 4) once live is verified!
+  for (const bad of [{ status: 500, body: 'Internal Server Error' }, { status: 200, body: { error: 'busy' } }]) {
+    M.setP2wpkhOverride(bad);
+    const st = await SR.stakingState(M.makeCtx({ spendsOnlyOwn: async () => false }));
+    assert.strictEqual(st.row, 4, `P2WPKH /txs ${bad.status} must not block Move/Leave once live is verified`);
+    assert.strictEqual(st.record.txid, mv.txid);
+  }
+  M.setP2wpkhOverride(null);
+
+  // After confirmed Leave, signer is null while 60 unconfirmed dust txs remain -> must reject (row 1), never "not in a pool"!
+  M.mempool.splice(0, M.mempool.length);
+  M.leave({ txid: mv.txid, vout: 0, signer: R_POOL, atoms: 98600 });
+  M.mine();
+  for (let i = 0; i < 60; i++) M.payout();
+  await assert.rejects(SR.findDelegation(M.makeCtx()), /50|unconfirmed|waiting|could not read/i);
+  assert.strictEqual((await SR.stakingState(M.makeCtx())).row, 1);
+});
+
+test('delegation route: confirmed record spent by unconfirmed Move or unconfirmed Leave when /scripthash/{sh}/utxo returns []', async () => {
+  for (const isLeave of [false, true]) {
+    const M = await makeModel({ delegation: 'enabled' });
+    const j = M.join(P);
+    M.mine();
+    for (let i = 0; i < 3000; i++) M.payout();
+    M.mine();
+    const shP = await explorerScriptHash(lwk.sequentiaDelegationScript(ME, P));
+    const sp = isLeave
+      ? M.leave({ txid: j.txid, vout: 0, signer: P, atoms: 99480 })
+      : M.move({ txid: j.txid, vout: 0, signer: P, atoms: 99480 }, Q, { expiry: 410 });
+    // Verify Esplora /scripthash/{shP}/utxo really is [] while unconfirmed spend is in mempool.
+    const utxoCheck = await (await M.makeCtx().esplora(`/scripthash/${shP}/utxo`)).json();
+    assert.deepStrictEqual(utxoCheck, []);
+    M.requests.length = 0;
+
+    const st = await SR.stakingState(M.makeCtx());
+    assert.strictEqual(st.row, 2);
+    if (isLeave) {
+      assert.strictEqual(st.state, 'leaving');
+      assert.strictEqual(st.record.txid, j.txid);
+      assert.strictEqual(st.waiting.txid, sp.txid);
+      assert.strictEqual(st.waiting.kind, 'leave');
+    } else {
+      assert.strictEqual(st.state, 'waiting');
+      assert.strictEqual(st.record, null);
+      assert.strictEqual(st.waiting.txid, sp.txid);
+      assert.strictEqual(st.waiting.signer, Q);
+      assert.strictEqual(st.waiting.kind, 'move');
+    }
+    const discovery = M.requests.filter((p) => p.startsWith('/delegation/') || p.includes(shP));
+    assert.strictEqual(discovery.length, 3, `3 discovery requests (/delegation + /utxo + /txs): ${JSON.stringify(M.requests)}`);
+  }
+});
+
+test('delegation route: chained mempool spends (unconfirmed Move -> unconfirmed Leave, and Move1 -> Move2) follow to mempool tip', async () => {
+  for (const mode of ['enabled', 404]) {
+    const M = await makeModel({ delegation: mode });
+    const j = M.join(P);
+    M.mine();
+    const m1 = M.move({ txid: j.txid, vout: 0, signer: P, atoms: 99480 }, Q);
+    const l1 = M.leave({ txid: m1.txid, vout: 0, signer: Q, atoms: 98600 });
+
+    const c = M.makeCtx({ hints: () => [[P, Q], []] });
+    const d = await SR.findDelegation(c);
+    assert.ok(d && d.confirmed);
+    assert.strictEqual(d.txid, j.txid);
+    assert.strictEqual(d.leaving, l1.txid, `mode ${mode}: Leave after Move must report leaving`);
+
+    const st = await SR.stakingState(c);
+    assert.strictEqual(st.row, 2);
+    assert.strictEqual(st.state, 'leaving');
+    assert.strictEqual(st.waiting.txid, l1.txid);
+    assert.strictEqual(st.waiting.kind, 'leave');
+
+    // Move1 -> Move2 chain reports Move2 at the mempool tip.
+    const M2 = await makeModel({ delegation: mode });
+    const j2 = M2.join(P);
+    M2.mine();
+    const ma = M2.move({ txid: j2.txid, vout: 0, signer: P, atoms: 99480 }, Q);
+    const mb = M2.move({ txid: ma.txid, vout: 0, signer: Q, atoms: 98600 }, R_POOL, { atoms: 97800, expiry: 500 });
+    const st2 = await SR.stakingState(M2.makeCtx({ hints: () => [[P], []] }));
+    assert.strictEqual(st2.row, 2);
+    assert.strictEqual(st2.state, 'waiting');
+    assert.strictEqual(st2.waiting.txid, mb.txid);
+    assert.strictEqual(st2.waiting.signer, R_POOL);
+  }
+});
+
+test('delegation route: GET /delegation 502/500/network/malformed/wrong-controller/uppercase-tip-hash/mismatched-height-0-genesis always rejects', async () => {
+  const h = 'ab'.repeat(32);
+  const cases = [
+    ['502', { status: 502, body: { error: 'bad gateway' } }],
+    ['500', { status: 500, body: 'Internal Server Error' }],
+    ['503', { status: 503, body: '' }],
+    ['400', { status: 400, body: { error: 'bad controller' } }],
+    ['network error', async () => { throw new TypeError('Failed to fetch'); }],
+    ['malformed json', { status: 200, body: '{not json' }],
+    ['array json', { status: 200, body: [] }],
+    ['wrong controller', { status: 200, body: { controller: P, signer: null, tip: { height: 0, hash: GENESIS } } }],
+    ['missing signer', { status: 200, body: { controller: ME, tip: { height: 0, hash: GENESIS } } }],
+    ['invalid signer', { status: 200, body: { controller: ME, signer: '04' + '22'.repeat(64), tip: { height: 0, hash: GENESIS } } }],
+    ['uppercase signer', { status: 200, body: { controller: ME, signer: '03' + 'AB'.repeat(32), tip: { height: 0, hash: GENESIS } } }],
+    ['negative tip.height', { status: 200, body: { controller: ME, signer: null, tip: { height: -1, hash: GENESIS } } }],
+    ['uppercase tip.hash (signer null)', { status: 200, body: { controller: ME, signer: null, tip: { height: 0, hash: GENESIS.toUpperCase() } } }],
+    ['uppercase tip.hash (signer live)', { status: 200, body: { controller: ME, signer: P, tip: { height: 1, hash: h.toUpperCase() } } }],
+    ['short tip.hash', { status: 200, body: { controller: ME, signer: null, tip: { height: 0, hash: 'abcd' } } }],
+    ['negative age_s', { status: 200, body: { controller: ME, signer: null, tip: { height: 0, hash: GENESIS }, age_s: -1 } }],
+    ['mismatched height-0 genesis hash', { status: 200, body: { controller: ME, signer: null, tip: { height: 0, hash: 'cd'.repeat(32) } } }],
+  ];
+  for (const [label, del] of cases) {
+    const M = await makeModel({ delegation: del });
+    M.join(P);
+    M.mine();
+    await assert.rejects(SR.findDelegation(M.makeCtx()), () => true, `${label}: findDelegation must reject`);
+    assert.strictEqual((await SR.stakingState(M.makeCtx())).row, 1, `${label}: stakingState must return row 1`);
+  }
+});
+
+test('delegation route: 404/405 fallback handles same-block Join1->Leave1->Join2, page-boundary reorgs, 40-page cap, 80-hop move chain, and page-1 confirmed before 50-unconfirmed check', async () => {
+  for (const code of [404, 405]) {
+    // (a) Same-block Join1 -> Leave1 -> Join2 (forward block order: Join1 scanned before Join2).
+    const M = await makeModel({ delegation: code });
+    M.setForwardWithinBlock(true);
+    const j1 = M.join(P);
+    M.leave({ txid: j1.txid, vout: 0, signer: P, atoms: 99480 });
+    const j2 = M.join(Q);
+    M.mine();
+    const d = await SR.findDelegation(M.makeCtx());
+    assert.ok(d && d.confirmed, `HTTP ${code}: same-block Join2 found`);
+    assert.strictEqual(d.txid, j2.txid);
+    assert.strictEqual(d.signer, Q);
+
+    // (b) Confirmed Join on page 1 alongside 60 unconfirmed dust txs succeeds; after Leave, 60 unconfirmed rejects!
+    const M2 = await makeModel({ delegation: code });
+    const jLive = M2.join(P);
+    M2.mine();
+    for (let i = 0; i < 60; i++) M2.payout();
+    const dLive = await SR.findDelegation(M2.makeCtx());
+    assert.strictEqual(dLive && dLive.txid, jLive.txid, `HTTP ${code}: page 1 scanned before 50-unconfirmed rejection`);
+    M2.mempool.splice(0, M2.mempool.length);
+    M2.leave({ txid: jLive.txid, vout: 0, signer: P, atoms: 99480 });
+    M2.mine();
+    for (let i = 0; i < 60; i++) M2.payout();
+    await assert.rejects(SR.findDelegation(M2.makeCtx()), /50|unconfirmed|waiting|could not read/i);
+  }
+
+  // (c) Page-boundary reorg after page 1 (anchor block popped when /txs/chain/:anchor is fetched) -> rejects!
+  const Mreorg = await makeModel({ delegation: 404 });
+  Mreorg.join(P);
+  Mreorg.mine();
+  for (let i = 0; i < 25; i++) Mreorg.payout();
+  Mreorg.mine();
+  Mreorg.setOnChainPage(() => Mreorg.reorgPopTip());
+  await assert.rejects(SR.findDelegation(Mreorg.makeCtx()), /anchor|tip|reorg|changed|vanished/i);
+
+  // (d) Same-height reorg after page 1 where anchor stays intact in block 1, but block 2 changes tip hash -> rejects (both null and InForce)!
+  for (const hasJoinOnPage2 of [false, true]) {
+    const Msame = await makeModel({ delegation: 404 });
+    if (hasJoinOnPage2) Msame.join(P);
+    Msame.payout(); // tx #25 anchor in block 1
+    Msame.mine();
+    for (let i = 0; i < 24; i++) Msame.payout();
+    Msame.mine();
+    Msame.setOnChainPage(() => {
+      Msame.blocks[Msame.blocks.length - 1].hash = 'ff'.repeat(32);
+    });
+    await assert.rejects(SR.findDelegation(Msame.makeCtx()), /tip|changed/i);
+  }
+
+  // (e) 40-page cap (1,000 confirmed payouts, no join) throws instead of returning null!
+  const Mcap = await makeModel({ delegation: 404 });
+  for (let i = 0; i < 1000; i++) Mcap.payout();
+  Mcap.mine();
+  await assert.rejects(SR.findDelegation(Mcap.makeCtx()), /too long/i);
+
+  // (f) Per-membership 1,000-hop follow (80 consecutive moves) resolves cleanly.
+  const Mhops = await makeModel({ delegation: 404 });
+  let cur = Mhops.join(P, { atoms: 200000 });
+  let curSigner = P;
+  Mhops.mine();
+  for (let i = 0; i < 80; i++) {
+    const nextSigner = curSigner === P ? Q : P;
+    cur = Mhops.move({ txid: cur.txid, vout: 0, signer: curSigner, atoms: 200000 - i * 500 }, nextSigner, { atoms: 200000 - (i + 1) * 500 });
+    curSigner = nextSigner;
+    Mhops.mine();
+  }
+  const d80 = await SR.findDelegation(Mhops.makeCtx());
+  assert.ok(d80 && d80.txid === cur.txid && d80.signer === curSigner, '80 consecutive moves followed cleanly');
+});
+
+test('delegation route: stale /delegation cache (confirmed Join or Leave past tip.height) and explorer disagreement at <= tip.height', async () => {
+  // (a) Stale signer: null at H while Join confirmed at H + 1.
+  const Ma = await makeModel({});
+  const staleA = { ...Ma.tipBlock() };
+  const ja = Ma.join(P);
+  Ma.mine();
+  const delStaleNull = () => jsonResp(200, { controller: ME, signer: null, tip: { height: staleA.height, hash: staleA.hash }, age_s: 3 });
+  const da = await SR.findDelegation(Ma.makeCtx({ delegation: delStaleNull }));
+  assert.ok(da && da.txid === ja.txid && da.signer === P, 'fresh Join above cached null tip.height found');
+
+  // (b) Stale signer: P at H right after Leave confirmed at H + 1 (even with 3,000 older payouts!).
+  const Mb = await makeModel({});
+  const jb = Mb.join(P);
+  Mb.mine();
+  for (let i = 0; i < 3000; i++) Mb.payout();
+  Mb.mine();
+  const staleB = { ...Mb.tipBlock() };
+  Mb.leave({ txid: jb.txid, vout: 0, signer: P, atoms: 99480 });
+  Mb.mine();
+  const delStaleP = () => jsonResp(200, { controller: ME, signer: P, tip: { height: staleB.height, hash: staleB.hash }, age_s: 2 });
+  assert.strictEqual(await SR.findDelegation(Mb.makeCtx({ delegation: delStaleP })), null, 'Leave after cached tip.height returns null without scanning 3,000 payouts');
+
+  // And if a newer Join2 to Q ALSO confirmed after that Leave, it is found!
+  const jb2 = Mb.join(Q);
+  Mb.mine();
+  const db2 = await SR.findDelegation(Mb.makeCtx({ delegation: delStaleP }));
+  assert.ok(db2 && db2.txid === jb2.txid && db2.signer === Q, 'Join2 after Leave past cached tip.height found');
+
+  // (c) Explorer disagreement: /delegation claims signer: P at current tip H while Esplora has no record (or ended at <= H) -> rejects!
+  const Mc = await makeModel({});
+  const jc = Mc.join(P);
+  Mc.mine();
+  Mc.leave({ txid: jc.txid, vout: 0, signer: P, atoms: 99480 });
+  const curTip = Mc.mine();
+  const delDisagree = () => jsonResp(200, { controller: ME, signer: P, tip: { height: curTip.height, hash: curTip.hash }, age_s: 0 });
+  await assert.rejects(SR.findDelegation(Mc.makeCtx({ delegation: delDisagree })), /disagree/i);
+});
+
+test('delegation route: spender 404 always rejects (never returns spent record or null)', async () => {
+  for (const mode of ['enabled', 404]) {
+    const M = await makeModel({ delegation: mode });
+    const j = M.join(P);
+    M.mine();
+    M.phantomSpenders.set(`${j.txid}:0`, txid64('dead'));
+    const c = M.makeCtx({ hints: () => [[P], []] });
+    await assert.rejects(SR.findDelegation(c), /404|spender/i, `mode ${mode}: default findDelegation must reject on spender 404`);
+    await assert.rejects(SR.findDelegation(c, { strict: true }), /404|spender/i, `mode ${mode}: strict findDelegation must reject on spender 404`);
+    assert.strictEqual((await SR.stakingState(c)).row, 1, `mode ${mode}: stakingState must return row 1 on spender 404`);
+  }
+});
+
+test('delegation route: strict /scripthash/{sh}/utxo validation rejects malformed payloads and non-64-hex txids', async () => {
+  const valid = 'aa'.repeat(32);
+  const badPayloads = [
+    { error: 'busy' },
+    'not-an-array',
+    [{}],
+    [{ vout: 0, value: 1000, status: { confirmed: false } }],
+    [{ txid: valid, value: 1000, status: { confirmed: false } }],
+    [{ txid: valid, vout: 0, status: { confirmed: false } }],
+    [{ txid: valid, vout: 0, value: 1000 }],
+    [{ txid: valid, vout: 0, value: 1000, status: { confirmed: true } }],
+    [{ txid: 'x', vout: 0, value: 1000, status: { confirmed: true, block_height: 1 } }],
+    [{ txid: 'x', vout: 0, value: 1000, status: { confirmed: false } }],
+    [{ txid: '../foo', vout: 0, value: 1000, status: { confirmed: true, block_height: 1 } }],
+    [{ txid: '../foo', vout: 0, value: 1000, status: { confirmed: false } }],
+    [{ txid: valid.toUpperCase(), vout: 0, value: 1000, status: { confirmed: true, block_height: 1 } }],
+    [{ txid: 'aa'.repeat(31), vout: 0, value: 1000, status: { confirmed: false } }],
+    [{ txid: 'aa'.repeat(33), vout: 0, value: 1000, status: { confirmed: false } }],
+  ];
+  for (const mode of ['enabled', 404]) {
+    for (const body of badPayloads) {
+      const M = await makeModel({ delegation: mode });
+      M.join(P);
+      M.mine();
+      M.setUtxoOverride({ status: 200, body });
+      const c = M.makeCtx({ hints: () => [[P], []] });
+      await assert.rejects(SR.findDelegation(c), () => true, `mode ${mode} bad /utxo ${JSON.stringify(body)} must reject`);
+    }
+  }
+});
+
+test('delegation route: explorerOrigin strips /api cleanly and knownRecord shortcut resolves before probes or history', async () => {
+  assert.strictEqual(SR.explorerOrigin('https://sequentiatestnet.com/api'), 'https://sequentiatestnet.com');
+  assert.strictEqual(SR.explorerOrigin('https://sequentiatestnet.com/api/'), 'https://sequentiatestnet.com');
+  assert.strictEqual(SR.explorerOrigin('http://127.0.0.1:18443/api///'), 'http://127.0.0.1:18443');
+  assert.strictEqual(SR.explorerOrigin('http://127.0.0.1:18443/'), 'http://127.0.0.1:18443');
+  assert.strictEqual(SR.explorerOrigin('/api'), '');
+
+  // knownRecord shortcut in 404 fallback resolves a moved record past 2,000 payouts without hints or P2WPKH scan.
+  const M = await makeModel({ delegation: 404 });
+  const j = M.join(P);
+  M.mine();
+  for (let i = 0; i < 2000; i++) M.payout();
+  M.mine();
+  const mv = M.move({ txid: j.txid, vout: 0, signer: P, atoms: 99480 }, R_POOL);
+  M.mine();
+  M.requests.length = 0;
+  const d = await SR.findDelegation(M.makeCtx({ knownRecord: () => ({ txid: j.txid, vout: 0 }) }));
+  assert.ok(d && d.txid === mv.txid && d.signer === R_POOL);
+  assert.ok(!M.requests.some((p) => p.startsWith('/scripthash/')), `knownRecord avoided scripthash scans: ${JSON.stringify(M.requests)}`);
+});
