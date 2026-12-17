@@ -82,11 +82,11 @@ export function makeUserOnchain (ctx) {
   // node has not heard of it.
   async function status (txid) {
     let res
-    try { res = await ctx.esploraFetch(`/tx/${txid}/status`) } catch { return 'unknown' }
+    try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unknown' }
     if (!res || !res.ok) return 'unknown'
-    const s = await res.json().catch(() => null)
-    if (!s) return 'unknown'
-    return s.confirmed ? 'final' : 'pending'
+    const tx = await res.json().catch(() => null)
+    if (!tx) return 'unknown'
+    return tx.status && tx.status.confirmed ? 'final' : 'pending'
   }
 
   return { balance: (asset) => ctx.balance(asset), fee, take, status }

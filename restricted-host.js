@@ -141,7 +141,7 @@ export function makeRestrictedHost (ctx) {
     // A transaction's state on the chain: 'confirmed' once in a block, 'pending' while the
     // explorer holds it unconfirmed, 'unknown' otherwise.
     async status (txid) {
-      try { const s = await ctx.esplora(`/tx/${txid}/status`); return s && s.confirmed ? 'confirmed' : 'pending' } catch { return 'unknown' }
+      try { const tx = await ctx.esplora(`/tx/${txid}`); if (!tx) return 'unknown'; return tx.status && tx.status.confirmed ? 'confirmed' : 'pending' } catch { return 'unknown' }
     },
     readTx,
   }

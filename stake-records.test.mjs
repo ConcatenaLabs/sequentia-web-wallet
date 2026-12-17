@@ -31,10 +31,17 @@ function memStore() {
   return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m };
 }
 
-// An explorer answering from a table of path -> body (404 when absent).
+// An explorer answering from a table of path -> body (404 when absent, except /tx/<id>/status
+// which answers 200 { confirmed: false } for any unknown id, matching the real explorer).
 function explorer(table) {
   return async (path) => {
-    if (!(path in table)) return { ok: false, status: 404, json: async () => null, text: async () => '' };
+    if (!(path in table)) {
+      if (/^\/tx\/[^/]+\/status$/.test(path)) {
+        const v = { confirmed: false };
+        return { ok: true, status: 200, json: async () => v, text: async () => JSON.stringify(v) };
+      }
+      return { ok: false, status: 404, json: async () => null, text: async () => '' };
+    }
     const v = table[path];
     return { ok: true, status: 200, json: async () => v, text: async () => (typeof v === 'string' ? v : JSON.stringify(v)) };
   };
@@ -104,11 +111,11 @@ test('a join in flight: rebroadcast, retired once confirmed, abandoned when it c
   const sent = [];
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async (h) => { sent.push(h); return 'x'; } })), 'rebroadcast');
   assert.deepStrictEqual(sent, ['auth', '{}']);
-  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c/status': { confirmed: false } }) })), 'waiting');
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { status: { confirmed: false } } }) })), 'waiting');
   assert.strictEqual(await SR.resumeJoin(ctx({ store, broadcast: async () => { throw new Error('bad-txns-inputs-missingorspent'); } })), 'abandoned');
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
   store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ createTxid: 'c', time: 0 }));
-  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c/status': { confirmed: true } }) })), 'confirmed');
+  assert.strictEqual(await SR.resumeJoin(ctx({ store, esplora: explorer({ '/tx/c': { status: { confirmed: true } } }) })), 'confirmed');
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
 });
 
@@ -124,7 +131,7 @@ test('the record created from the staking key coin is found through that key his
     ],
     '/tx/create/hex': createHex,
     '/tx/create/outspend/0': { spent: false },
-    '/tx/create/status': { confirmed: true, block_height: 8 },
+    '/tx/create': { txid: 'create', status: { confirmed: true, block_height: 8 } },
   }) });
   const d = await SR.findDelegation(c);
   assert.deepStrictEqual({ txid: d.txid, vout: d.vout, signer: d.signer, atoms: d.atoms, confirmed: d.confirmed },
@@ -140,12 +147,16 @@ test('a spent record is not taken for the live one; the probe finds the moved re
     '/tx/create/hex': JSON.stringify({ records: [{ controller: ME, signer: P, vout: 0, value: '99480' }] }),
     '/tx/create/outspend/0': { spent: true, txid: 'move' },
     [`/scripthash/${qsh}/utxo`]: [{ txid: 'move', vout: 0, value: 98880, status: { confirmed: true, block_height: 9 } }],
-    '/tx/move/status': { confirmed: true },
+    '/tx/move': { txid: 'move', status: { confirmed: true } },
   };
   assert.strictEqual(await SR.findDelegation(ctx({ esplora: explorer(table) })), null);
   const d = await SR.findDelegation(ctx({ esplora: explorer(table), hints: () => [[Q], []] }));
   assert.strictEqual(d.txid, 'move');
   assert.strictEqual(d.signer, Q);
+  // A pending join candidate unknown to the explorer (/tx/<id> is 404 while /tx/<id>/status is 200 {confirmed:false}) is NOT returned as live.
+  const store = memStore();
+  store.setItem(SR.PENDING_JOIN_KEY, JSON.stringify({ createTxid: 'ghost', createHex: JSON.stringify({ records: [{ controller: ME, signer: P, vout: 0, value: '100000' }] }) }));
+  assert.strictEqual(await SR.findDelegation(ctx({ store, esplora: explorer({}) })), null);
 });
 
 test('a stake goes bonded, unbondable, unbonding, claimable, claiming, claimed', async () => {

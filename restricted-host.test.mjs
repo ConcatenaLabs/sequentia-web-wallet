@@ -33,3 +33,27 @@ test('the coins at the wallet\'s enclave are read where the explorer lists them 
   const coins = await makeRestrictedHost(ctx).enclaveCoins(RSTB)
   assert.deepEqual(coins.map((c) => [c.asset, c.value]), [[RSTB, 100n]], 'asked: ' + asked.join(' '))
 })
+
+test('status checks /tx/<id> for existence: unknown is unknown even when /tx/<id>/status answers 200 {confirmed:false} (#888)', async () => {
+  const known = {
+    ['11'.repeat(32)]: { confirmed: true, block_height: 10 },
+    ['22'.repeat(32)]: { confirmed: false },
+  }
+  const asked = []
+  const host = makeRestrictedHost({
+    esplora: async (path) => {
+      asked.push(path)
+      let m
+      if ((m = path.match(/^\/tx\/([0-9a-f]{64})\/status$/))) return known[m[1]] || { confirmed: false }
+      if ((m = path.match(/^\/tx\/([0-9a-f]{64})$/))) {
+        if (!known[m[1]]) throw new Error('HTTP 404')
+        return { txid: m[1], status: known[m[1]] }
+      }
+      throw new Error('unexpected ' + path)
+    },
+  })
+  assert.equal(await host.status('11'.repeat(32)), 'confirmed')
+  assert.equal(await host.status('22'.repeat(32)), 'pending')
+  assert.equal(await host.status('33'.repeat(32)), 'unknown')
+  assert.ok(asked.every((p) => !p.endsWith('/status')), 'must query /tx/<id>, not /status: ' + asked.join(', '))
+})

@@ -6561,9 +6561,10 @@ async function lnRebroadcastFunding(){
   const f = lnPendingFunding();
   if(!f || !f.hex) return;
   try{
-    const api = f.chain==='btc' ? T4_API : ESPLORA;
-    const r = await fetch(api+'/tx/'+f.txid+'/status');
+    const url = f.chain==='btc' ? T4_API+'/tx/'+f.txid+'/status' : ESPLORA+'/tx/'+f.txid;
+    const r = await fetch(url);
     if(r.ok){ lnClearFunding(f.txid); return; }
+    if(f.chain!=='btc' && r.status!==404) throw new Error('HTTP '+r.status);
     if(f.chain==='btc'){
       const b = await fetch(`${T4_API}/tx`, { method:'POST', body: f.hex });
       if(!b.ok) throw new Error((await b.text()).trim() || ('HTTP '+b.status));
@@ -12359,9 +12360,9 @@ async function refreshStakes(){
   const tip = await tipHeight();
   for(const s of st){
     try{
-      const r=await fetch(`/api/tx/${s.txid}/status`);
-      if(r.status===404){ if(Date.now()-(s.time||0) > GRACE) continue; s.confirmed=false; keep.push(s); continue; }
-      if(r.ok){ const j=await r.json(); s.confirmed=!!j.confirmed; }
+      const r=await fetch(`/api/tx/${s.txid}`);
+      if(r.status===404){ if(Date.now()-(s.time||0) > GRACE){ STAKE_STATES.delete(s.txid); continue; } s.confirmed=false; keep.push(s); continue; }
+      if(r.ok){ const j=await r.json(); s.confirmed=!!(j && j.status && j.status.confirmed); if(!s.confirmed) STAKE_STATES.delete(s.txid); }
       if(s.confirmed && tip>0 && stakeRecords.unbondingSupported(lwk)){
         try{
           const state = await stakeRecords.stakeState(ctx, s, tip);
