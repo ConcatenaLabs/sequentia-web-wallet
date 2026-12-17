@@ -1,10 +1,12 @@
-// Swap lock finality checks (buyer side) and non-replaceable PSETv2 rewriting (sender side).
+// Swap lock finality checks (buyer side), BIP-125 replaceability inspection, and
+// non-replaceable PSETv2 rewriting (sender side).
 //
-// Part A — checkLockTxFinality (staged for buyer-side enforcement behind seqdex#155):
-//   Inspects a counterparty's Sequentia lock transaction from wire bytes and refuses any lock
-//   that carries a non-zero nLockTime or signals BIP-125 opt-in RBF (any input with
-//   nSequence < 0xfffffffe). A Sequentia reorg returns valid transactions to the mempool, where
-//   a replaceable or timelocked lock can be double-spent or withheld while the buyer's secret is
+// Part A — checkLockTxFinality & checkLockChainFinality (active on buyer-side swap paths):
+//   Inspects a counterparty's Sequentia lock transaction and its unanchored ancestor chain from
+//   wire bytes, refusing any transaction that carries a non-zero nLockTime or signals BIP-125
+//   opt-in RBF (any input with nSequence < 0xfffffffe). A Sequentia reorg returns valid
+//   transactions to the mempool, where a replaceable or timelocked lock (or an unanchored
+//   replaceable parent funding it) can be double-spent or withheld while the buyer's secret is
 //   already public. Returns three distinct verdicts: ok, unreadable/malformed (unreadable: true,
 //   unsafe: false), or terminal policy refusal (unsafe: true, unreadable: false).
 //
@@ -61,7 +63,7 @@ function computeTxidFromNoWit(noWit) {
 // refusals (unsafe: true, unreadable: false for RBF-signaling sequence, non-zero nLockTime, or
 // txid mismatch).
 export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
-  const hasExpectedTxid = expectedTxid !== undefined && expectedTxid !== null;
+  const hasExpectedTxid = arguments.length >= 2 && expectedTxid !== undefined;
   let tx;
   if (typeof txHexOrParsed === 'string') {
     const hex = txHexOrParsed.trim();
@@ -166,6 +168,282 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
   return verifiedTxid
     ? { ok: true, locktime: 0, inputs: tx.inputs.length, txid: verifiedTxid }
     : { ok: true, locktime: 0, inputs: tx.inputs.length };
+}
+
+const ZERO_TXID = '00'.repeat(32);
+
+function hasCoinbaseInput(parsed) {
+  if (!parsed || !Array.isArray(parsed.inputs)) return false;
+  for (const inp of parsed.inputs) {
+    if (!inp || typeof inp.txid !== 'string') continue;
+    if (inp.txid.trim().toLowerCase() === ZERO_TXID && (inp.vout >>> 0) === 0xffffffff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function enqueueNonRootInputs(parsed, depth, visited, queue) {
+  if (!parsed || !Array.isArray(parsed.inputs)) return;
+  for (const inp of parsed.inputs) {
+    if (!inp || typeof inp.txid !== 'string') continue;
+    const pid = inp.txid.trim().toLowerCase();
+    if (!HEX64.test(pid)) continue;
+    // Skip coinbase (all-zero txid + 0xffffffff vout) and peg-in inputs.
+    if (pid === ZERO_TXID && (inp.vout >>> 0) === 0xffffffff) continue;
+    if (inp.isPegin || inp.pegin) continue;
+    if (visited.has(pid)) continue;
+    visited.add(pid);
+    queue.push({ txid: pid, depth });
+  }
+}
+
+// Recursively (iteratively via BFS) verify that a counterparty's Sequentia lock transaction AND
+// every ancestor that could re-enter the mempool during a Bitcoin reorg are final (nLockTime === 0
+// and all inputs nSequence >= 0xfffffffe).
+//
+// opts: {
+//   safeAnchorHeight?: number | null,
+//   fetchTxHex: (txid: string) => Promise<string | null>,
+//   fetchTxAnchor: (txid: string) => Promise<{ confirmed: boolean, anchorHeight: number | null, statusKnown?: boolean } | null>,
+//   maxDepth?: number (default 8),
+//   maxTxs?: number (default 32),
+//   maxLookups?: number (default 32),
+//   lockHex?: string,
+// }
+export async function checkLockChainFinality(txid, opts = {}) {
+  if (typeof txid !== 'string' || !HEX64.test(txid.trim())) {
+    return { ok: false, unsafe: false, unreadable: true, reason: 'expected txid is invalid' };
+  }
+  const rootTxid = txid.trim().toLowerCase();
+  const {
+    safeAnchorHeight = null,
+    fetchTxHex,
+    fetchTxAnchor,
+    maxDepth = 8,
+    maxTxs = 32,
+    maxLookups = 32,
+    lockHex,
+  } = opts || {};
+
+  if (typeof fetchTxHex !== 'function') {
+    return { ok: false, unsafe: false, unreadable: true, reason: 'fetchTxHex callback is required' };
+  }
+  if (typeof fetchTxAnchor !== 'function') {
+    return { ok: false, unsafe: false, unreadable: true, reason: 'fetchTxAnchor callback is required' };
+  }
+  if (safeAnchorHeight != null && (typeof safeAnchorHeight !== 'number' || !Number.isFinite(safeAnchorHeight))) {
+    return { ok: false, unsafe: false, unreadable: true, reason: 'safeAnchorHeight is invalid' };
+  }
+  const depthCap = Number.isInteger(maxDepth) && maxDepth >= 0 ? maxDepth : 8;
+  const txCap = Number.isInteger(maxTxs) && maxTxs >= 1 ? maxTxs : 32;
+  const lookupCap = Number.isInteger(maxLookups) && maxLookups >= 1 ? maxLookups : 32;
+
+  let rootHex = lockHex;
+  if (rootHex === undefined) {
+    try {
+      rootHex = await fetchTxHex(rootTxid);
+    } catch (e) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        txid: rootTxid,
+        reason: 'could not fetch lock transaction hex: ' + ((e && e.message) || String(e)),
+      };
+    }
+  }
+  if (typeof rootHex !== 'string' || !rootHex.trim()) {
+    return { ok: false, unsafe: false, unreadable: true, txid: rootTxid, reason: 'lock transaction hex is unavailable' };
+  }
+
+  const rootRes = checkLockTxFinality(rootHex, rootTxid);
+  if (!rootRes.ok) return rootRes;
+
+  let rootParsed;
+  try {
+    rootParsed = parseElementsTx(rootHex.trim());
+  } catch (e) {
+    return {
+      ok: false,
+      unsafe: false,
+      unreadable: true,
+      txid: rootTxid,
+      reason: 'could not parse lock transaction hex: ' + ((e && e.message) || String(e)),
+    };
+  }
+
+  const visited = new Set([rootTxid]);
+  const queue = [];
+  enqueueNonRootInputs(rootParsed, 1, visited, queue);
+
+  let checkedTxs = 1;
+  let anchorLookups = 0;
+  let head = 0;
+  while (head < queue.length) {
+    const { txid: parentTxid, depth } = queue[head++];
+
+    if (anchorLookups >= lookupCap) {
+      const retryable = safeAnchorHeight == null;
+      return {
+        ok: false,
+        unsafe: !retryable,
+        unreadable: retryable,
+        txid: parentTxid,
+        reason: 'lock ancestor chain exceeds finality lookup limit',
+      };
+    }
+    anchorLookups++;
+
+    let info;
+    try {
+      info = await fetchTxAnchor(parentTxid);
+    } catch (e) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        txid: parentTxid,
+        reason: 'could not read anchor status for ancestor ' + parentTxid + ': ' + ((e && e.message) || String(e)),
+      };
+    }
+    if (!info || typeof info !== 'object' || info.statusKnown === false || typeof info.confirmed !== 'boolean') {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        txid: parentTxid,
+        reason: 'confirmation status is unavailable for ancestor ' + parentTxid,
+      };
+    }
+
+    if (safeAnchorHeight != null) {
+      if (info.confirmed) {
+        if (
+          typeof info.anchorHeight !== 'number' ||
+          !Number.isFinite(info.anchorHeight) ||
+          (info.anchorHeight === 0 && info.statusKnown !== true)
+        ) {
+          return {
+            ok: false,
+            unsafe: false,
+            unreadable: true,
+            txid: parentTxid,
+            reason: 'anchor height is unavailable for confirmed ancestor ' + parentTxid,
+          };
+        }
+        if (info.anchorHeight < safeAnchorHeight) {
+          // Confirmed strictly below the parent-chain reorg boundary: safe to stop walking this branch.
+          continue;
+        }
+      }
+    } else if (info.confirmed) {
+      // No parent-chain reorg boundary provided: confirmed ancestor terminates this branch.
+      continue;
+    }
+
+    if (depth > depthCap || checkedTxs >= txCap) {
+      const retryable = safeAnchorHeight == null;
+      return {
+        ok: false,
+        unsafe: !retryable,
+        unreadable: retryable,
+        txid: parentTxid,
+        reason: 'lock ancestor chain exceeds finality check limit',
+      };
+    }
+    checkedTxs++;
+
+    let parentHex;
+    try {
+      parentHex = await fetchTxHex(parentTxid);
+    } catch (e) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        txid: parentTxid,
+        reason: 'could not fetch ancestor ' + parentTxid + ' hex: ' + ((e && e.message) || String(e)),
+      };
+    }
+    if (typeof parentHex !== 'string' || !parentHex.trim()) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        txid: parentTxid,
+        reason: 'ancestor ' + parentTxid + ' hex is unavailable',
+      };
+    }
+
+    const parentRes = checkLockTxFinality(parentHex, parentTxid);
+    if (!parentRes.ok) {
+      return {
+        ok: false,
+        unsafe: !!parentRes.unsafe,
+        unreadable: !!parentRes.unreadable,
+        txid: parentTxid,
+        reason: 'ancestor ' + parentTxid + ': ' + parentRes.reason,
+      };
+    }
+
+    let parentParsed;
+    try {
+      parentParsed = parseElementsTx(parentHex.trim());
+    } catch (e) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        txid: parentTxid,
+        reason: 'could not parse ancestor ' + parentTxid + ' hex: ' + ((e && e.message) || String(e)),
+      };
+    }
+    if (safeAnchorHeight != null && info.confirmed && hasCoinbaseInput(parentParsed)) {
+      return {
+        ok: false,
+        unsafe: true,
+        unreadable: false,
+        txid: parentTxid,
+        reason: 'ancestor ' + parentTxid + ' is a coinbase transaction in the reorg window',
+      };
+    }
+    enqueueNonRootInputs(parentParsed, depth + 1, visited, queue);
+  }
+
+  return { ok: true, txid: rootTxid, locktime: 0, inputs: rootRes.inputs, checkedTxs, anchorLookups };
+}
+
+// Return true iff a Sequentia/Elements transaction explicitly signals BIP-125 opt-in RBF
+// (at least one input carries nSequence < 0xfffffffe). Fails closed (false) on unreadable input
+// or non-replaceable transactions (all inputs >= 0xfffffffe, where CPFP applies instead).
+export function isTxRbfReplaceable(txHexOrParsed) {
+  let tx;
+  if (typeof txHexOrParsed === 'string') {
+    const hex = txHexOrParsed.trim();
+    if (!hex) return false;
+    try {
+      tx = parseElementsTx(hex);
+    } catch {
+      return false;
+    }
+  } else if (txHexOrParsed && typeof txHexOrParsed === 'object') {
+    tx = txHexOrParsed;
+  } else {
+    return false;
+  }
+
+  if (!Array.isArray(tx.inputs) || tx.inputs.length === 0) return false;
+  let replaceable = false;
+  for (let i = 0; i < tx.inputs.length; i++) {
+    const inp = tx.inputs[i];
+    const rawSeq = inp && inp.sequence;
+    if (typeof rawSeq !== 'number' || !Number.isInteger(rawSeq) || rawSeq < 0 || rawSeq > 0xffffffff) {
+      return false;
+    }
+    if ((rawSeq >>> 0) < NON_RBF_SEQUENCE) replaceable = true;
+  }
+  return replaceable;
 }
 
 // ---------------------------------------------------------------------------

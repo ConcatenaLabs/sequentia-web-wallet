@@ -19,6 +19,30 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { __test__ as FWD, initXswap } from './xswap.js';
 import { __test__ as REV } from './xrswap.js';
+import { parseElementsTx } from './own-txs.js';
+import { sha256 } from './btc.js';
+
+function makeFinalSeqTx(parentTxid = '12'.repeat(32)) {
+  const fromHex = (h) => Uint8Array.from({ length: h.length / 2 }, (_, i) => parseInt(h.slice(i * 2, i * 2 + 2), 16));
+  const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const parts = [
+    Uint8Array.of(2, 0, 0, 0, 0, 1),
+    fromHex(parentTxid).reverse(),
+    Uint8Array.of(0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff),
+    Uint8Array.of(1, 1),
+    fromHex('aa'.repeat(32)).reverse(),
+    Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0x03, 0xe8),
+    Uint8Array.of(0, 0),
+    Uint8Array.of(0, 0, 0, 0),
+  ];
+  let n = 0; for (const p of parts) n += p.length;
+  const raw = new Uint8Array(n); let o = 0; for (const p of parts) { raw.set(p, o); o += p.length; }
+  const hex = toHex(raw);
+  const d = sha256(sha256(parseElementsTx(hex).noWit));
+  let txid = ''; for (let i = d.length - 1; i >= 0; i--) txid += d[i].toString(16).padStart(2, '0');
+  return { txid, hex };
+}
+const FWD_FINAL_LOCK = makeFinalSeqTx();
 
 const big = (v) => BigInt(v);
 
@@ -39,7 +63,9 @@ function installEnv(){
   // NOT ok: the gate fails closed and waits rather than assume a healthy anchor.)
   globalThis.fetch = async (url) => {
     const u = String(url);
-    if (u.includes('/anchor?')) return { ok: true, json: async () => ({ ok: true, anchor_height: 142600, anchor_status: 'ok', poscertified: true }) };
+    if (u.includes('/tx/' + FWD_FINAL_LOCK.txid + '/hex')) return { ok: true, text: async () => FWD_FINAL_LOCK.hex };
+    if (u.includes('/anchor?tx=' + FWD_FINAL_LOCK.txid)) return { ok: true, json: async () => ({ ok: true, anchor_height: 142600, anchor_status: 'ok', poscertified: true }) };
+    if (u.includes('/anchor?')) return { ok: true, json: async () => ({ ok: true, anchor_height: 142590, anchor_status: 'ok', poscertified: true }) };
     if (u.endsWith('/anchor'))   return { ok: true, json: async () => ({ ok: true, height: 16500, anchor_status: 'ok' }) };
     // The testnet4 tip: T_BTC sits 380 blocks past it, inside the 400 a taker accepts.
     if (u.endsWith('/blocks/tip/height')) return { ok: true, text: async () => '142520' };
@@ -105,7 +131,7 @@ function forwardTermsMsg(takeSeq){
     btc_locktime: T_BTC, seq_locktime: T_SEQ, maker_btc_claim_pub: MAKER_BTC_CLAIM, maker_refund_pub: MAKER_SEQ_REFUND };
 }
 function forwardSeqLockedMsg(lockedAtoms){
-  return { type: 'seq_leg_locked', leg: { txid: 'seqfund', vout: 0, amount: Number(lockedAtoms), asset: ASSET,
+  return { type: 'seq_leg_locked', leg: { txid: FWD_FINAL_LOCK.txid, vout: 0, amount: Number(lockedAtoms), asset: ASSET,
     redeem_script: FWD_SEQ_REDEEM, locktime: T_SEQ, block_hash: 'seqblk', anchor_height: CONF_H } };
 }
 

@@ -1,5 +1,8 @@
 // Unit tests for #873:
-//   Part A — checkLockTxFinality (locktime, RBF sequence, and expectedTxid double-SHA256 verification)
+//   Part A — checkLockTxFinality (locktime, RBF sequence, expectedTxid verification including null),
+//            checkLockChainFinality (recursive BFS parent-chain finality verification),
+//            buyer-path wiring (xswap.js, xmaker.js, subswap.js, swap.js),
+//            and BIP-125 RBF UI replaceability gating (isTxRbfReplaceable, index.html).
 //   Part B — Non-replaceable PSETv2 rewriter (makePsetNonReplaceable, BIP-370 key ordering,
 //            finishNonReplaceablePset, and real lwk_wasm Pset round-trip)
 //
@@ -12,12 +15,23 @@ import {
   NON_RBF_SEQUENCE,
   FINAL_SEQUENCE,
   checkLockTxFinality,
+  checkLockChainFinality,
+  isTxRbfReplaceable,
   makePsetNonReplaceable,
   finishNonReplaceablePset,
 } from './swap-lock-finality.js';
 import { parseElementsTx } from './own-txs.js';
 import { sha256 } from './btc.js';
 import { psetOf } from './restricted-trade.js';
+import { __test__ as XSWAP, initXswap } from './xswap.js';
+import { __test__ as XMAKER, initXmaker } from './xmaker.js';
+import {
+  verifySeqLeg,
+  verifyConfirmedLockFinality,
+  runTakerReverseSubmarine,
+  resumeReversePay,
+  runLspPayerBridge,
+} from './subswap.js';
 
 // ---------------------------------------------------------------------------
 // Helpers to encode real Elements/Sequentia wire transactions and PSETv2 binaries
@@ -66,7 +80,8 @@ function encodeElementsTx({
   };
   const parts = [u32le(version), Uint8Array.of(witness ? 1 : 0), compact(inputs.length)];
   for (const inp of inputs) {
-    parts.push(fromHex(inp.txid).reverse(), u32le(inp.vout), Uint8Array.of(0), u32le(inp.sequence >>> 0));
+    const rawVout = inp.pegin ? ((inp.vout >>> 0) | 0x40000000) >>> 0 : (inp.vout >>> 0);
+    parts.push(fromHex(inp.txid).reverse(), u32le(rawVout), Uint8Array.of(0), u32le(inp.sequence >>> 0));
   }
   parts.push(compact(outputs.length));
   for (const o of outputs) {
@@ -229,13 +244,20 @@ test('checkLockTxFinality verifies expectedTxid via double-SHA256 of witness-str
   assert.equal(mismatch.expectedTxid, otherTxid);
   assert.match(mismatch.reason, /txid mismatch/i);
 
-  // Invalid expectedTxid values fail closed as unreadable (never terminal policy refusal).
-  for (const bad of ['', '   ', '1234', 'zz'.repeat(32), 12345, {}]) {
+  // Invalid expectedTxid values (including explicit null!) fail closed as unreadable (never terminal policy refusal).
+  for (const bad of [null, '', '   ', '1234', 'zz'.repeat(32), 12345, {}]) {
     const r = checkLockTxFinality(FINAL_TX_HEX, bad);
     assert.equal(r.ok, false, `expectedTxid=${String(bad)} must fail closed`);
     assert.equal(r.unsafe, false, `invalid expectedTxid=${String(bad)} must not set unsafe=true`);
     assert.equal(r.unreadable, true, `invalid expectedTxid=${String(bad)} must set unreadable=true`);
   }
+
+  // Explicit expectedTxid: null with a parsed object must NOT bypass the wire-byte requirement.
+  const rObjNull = checkLockTxFinality({ locktime: 0, inputs: [{ sequence: FINAL_SEQUENCE }] }, null);
+  assert.equal(rObjNull.ok, false, 'parsed object with explicit expectedTxid: null must fail closed');
+  assert.equal(rObjNull.unsafe, false);
+  assert.equal(rObjNull.unreadable, true);
+  assert.match(rObjNull.reason, /raw transaction hex is required/i);
 
   // Parsed-object overload is rejected whenever expectedTxid is supplied (even if noWit is
   // provided alongside fabricated locktime/inputs), preventing split-truth bypass.
@@ -508,4 +530,1106 @@ test('lwk_wasm Pset round-trip: patched PSET (including [0x0e, 0x0f, 0xfc] inser
   assert.equal(parsedProp.locktime, 0);
   assert.equal(parsedProp.inputs[0].sequence, FINAL_SEQUENCE);
   assert.equal(checkLockTxFinality(extractedPropHex, extractedPropTx.txid().toString()).ok, true);
+});
+
+// ===========================================================================
+// Part A.2 — checkLockChainFinality (recursive BFS parent-chain verification)
+// ===========================================================================
+function makeChainTx({ inputs, locktime = 0 }) {
+  const hex = encodeElementsTx({ inputs, locktime });
+  return { hex, txid: txidOfHex(hex) };
+}
+
+test('checkLockChainFinality: final lock with parent confirmed < safeAnchorHeight passes without fetching parent/grandparent hex', async () => {
+  const grand = makeChainTx({ inputs: [{ txid: 'aa'.repeat(32), vout: 0, sequence: 0xfffffffd }] }); // RBF grandparent
+  const parent = makeChainTx({ inputs: [{ txid: grand.txid, vout: 0, sequence: 0xfffffffd }] });    // RBF parent, but deeply anchored
+  const lock = makeChainTx({ inputs: [{ txid: parent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  const hexFetched = [];
+  const anchorFetched = [];
+  const res = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => {
+      hexFetched.push(id);
+      if (id === lock.txid) return lock.hex;
+      throw new Error('must not fetch hex for safely anchored parent/grandparent: ' + id);
+    },
+    fetchTxAnchor: async (id) => {
+      anchorFetched.push(id);
+      if (id === parent.txid) return { confirmed: true, anchorHeight: 142599, statusKnown: true };
+      throw new Error('must not query grandparent anchor: ' + id);
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(hexFetched, [lock.txid]);
+  assert.deepEqual(anchorFetched, [parent.txid]);
+});
+
+test('checkLockChainFinality: final lock with unconfirmed RBF parent fails as unsafe', async () => {
+  const parent = makeChainTx({ inputs: [{ txid: 'aa'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const lock = makeChainTx({ inputs: [{ txid: parent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const hexMap = new Map([[lock.txid, lock.hex], [parent.txid, parent.hex]]);
+
+  const res = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => hexMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: true }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.unsafe, true);
+  assert.equal(res.unreadable, false);
+  assert.match(res.reason, new RegExp(`ancestor ${parent.txid}.*replace-by-fee`, 'i'));
+});
+
+test('checkLockChainFinality: parent confirmed at anchorHeight >= safeAnchorHeight with RBF or non-zero nLockTime fails as unsafe', async () => {
+  const rbfParent = makeChainTx({ inputs: [{ txid: 'aa'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const lock1 = makeChainTx({ inputs: [{ txid: rbfParent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const hexMap1 = new Map([[lock1.txid, lock1.hex], [rbfParent.txid, rbfParent.hex]]);
+
+  const r1 = await checkLockChainFinality(lock1.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => hexMap1.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 142600, statusKnown: true }), // == safeAnchorHeight
+  });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.unsafe, true);
+  assert.equal(r1.unreadable, false);
+  assert.match(r1.reason, /replace-by-fee/i);
+
+  const locktimeParent = makeChainTx({ inputs: [{ txid: 'bb'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }], locktime: 180000 });
+  const lock2 = makeChainTx({ inputs: [{ txid: locktimeParent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const hexMap2 = new Map([[lock2.txid, lock2.hex], [locktimeParent.txid, locktimeParent.hex]]);
+
+  const r2 = await checkLockChainFinality(lock2.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => hexMap2.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 142605, statusKnown: true }), // > safeAnchorHeight
+  });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.unsafe, true);
+  assert.equal(r2.unreadable, false);
+  assert.match(r2.reason, /nLockTime/i);
+});
+
+test('checkLockChainFinality: multi-hop catches RBF grandparent >= safeAnchorHeight and passes when grandparent < safeAnchorHeight', async () => {
+  const rbfGrand = makeChainTx({ inputs: [{ txid: '11'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const finalParent = makeChainTx({ inputs: [{ txid: rbfGrand.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const lock = makeChainTx({ inputs: [{ txid: finalParent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const hexMap = new Map([[lock.txid, lock.hex], [finalParent.txid, finalParent.hex], [rbfGrand.txid, rbfGrand.hex]]);
+
+  // Grandparent anchored >= safeAnchorHeight -> inspected -> RBF -> unsafe: true
+  const rFail = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => hexMap.get(id) || null,
+    fetchTxAnchor: async (id) => ({
+      confirmed: true,
+      anchorHeight: id === finalParent.txid ? 142602 : 142600,
+      statusKnown: true,
+    }),
+  });
+  assert.equal(rFail.ok, false);
+  assert.equal(rFail.unsafe, true);
+  assert.equal(rFail.unreadable, false);
+  assert.match(rFail.reason, new RegExp(`ancestor ${rbfGrand.txid}`, 'i'));
+
+  // Grandparent anchored < safeAnchorHeight -> stops at grandparent -> ok: true
+  const fetchedHex = [];
+  const rOk = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => { fetchedHex.push(id); return hexMap.get(id) || null; },
+    fetchTxAnchor: async (id) => ({
+      confirmed: true,
+      anchorHeight: id === finalParent.txid ? 142602 : 142599,
+      statusKnown: true,
+    }),
+  });
+  assert.equal(rOk.ok, true);
+  assert.deepEqual(fetchedHex, [lock.txid, finalParent.txid]);
+});
+
+test('checkLockChainFinality: coinbase and peg-in inputs terminate cleanly without ancestor lookups', async () => {
+  const coinbaseAndPeginLock = makeChainTx({
+    inputs: [
+      { txid: '00'.repeat(32), vout: 0xffffffff, sequence: FINAL_SEQUENCE },
+      { txid: '44'.repeat(32), vout: 0, pegin: true, sequence: FINAL_SEQUENCE },
+    ],
+  });
+  const parsed = parseElementsTx(coinbaseAndPeginLock.hex);
+  assert.equal(parsed.inputs[0].vout, 0xffffffff);
+  assert.equal(parsed.inputs[1].isPegin, true);
+  assert.equal(parsed.inputs[1].pegin, true);
+
+  let anchorQueries = 0;
+  const res = await checkLockChainFinality(coinbaseAndPeginLock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => (id === coinbaseAndPeginLock.txid ? coinbaseAndPeginLock.hex : null),
+    fetchTxAnchor: async () => { anchorQueries++; return { confirmed: false, anchorHeight: null, statusKnown: true }; },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(anchorQueries, 0, 'coinbase and peg-in inputs must not trigger ancestor lookups');
+});
+
+test('checkLockChainFinality: transient fetchTxHex and fetchTxAnchor errors return unreadable: true, unsafe: false', async () => {
+  const parent = makeChainTx({ inputs: [{ txid: '55'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const lock = makeChainTx({ inputs: [{ txid: parent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  // Root hex fetch throws
+  const rRootThrow = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async () => { throw new Error('network down'); },
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 142500, statusKnown: true }),
+  });
+  assert.equal(rRootThrow.ok, false);
+  assert.equal(rRootThrow.unreadable, true);
+  assert.equal(rRootThrow.unsafe, false);
+
+  // Parent anchor lookup throws
+  const rAnchorThrow = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => (id === lock.txid ? lock.hex : parent.hex),
+    fetchTxAnchor: async () => { throw new Error('502 bad gateway'); },
+  });
+  assert.equal(rAnchorThrow.ok, false);
+  assert.equal(rAnchorThrow.unreadable, true);
+  assert.equal(rAnchorThrow.unsafe, false);
+
+  // Parent anchor statusKnown: false
+  const rStatusUnknown = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => (id === lock.txid ? lock.hex : parent.hex),
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: false }),
+  });
+  assert.equal(rStatusUnknown.ok, false);
+  assert.equal(rStatusUnknown.unreadable, true);
+  assert.equal(rStatusUnknown.unsafe, false);
+
+  // Parent hex unavailable (null)
+  const rParentHexNull = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => (id === lock.txid ? lock.hex : null),
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: true }),
+  });
+  assert.equal(rParentHexNull.ok, false);
+  assert.equal(rParentHexNull.unreadable, true);
+  assert.equal(rParentHexNull.unsafe, false);
+});
+
+test('checkLockChainFinality: maxDepth and maxTxs caps fail closed as unsafe: true', async () => {
+  // Build a 4-hop chain of final unconfirmed txs: t0 -> t1 -> t2 -> t3 -> t4
+  const t4 = makeChainTx({ inputs: [{ txid: '77'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t3 = makeChainTx({ inputs: [{ txid: t4.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t2 = makeChainTx({ inputs: [{ txid: t3.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t1 = makeChainTx({ inputs: [{ txid: t2.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t0 = makeChainTx({ inputs: [{ txid: t1.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const hexMap = new Map([t0, t1, t2, t3, t4].map((x) => [x.txid, x.hex]));
+
+  // Exceeds maxDepth=2 (t1 depth 1, t2 depth 2, t3 depth 3 > 2)
+  const rDepth = await checkLockChainFinality(t0.txid, {
+    safeAnchorHeight: 142600,
+    maxDepth: 2,
+    maxTxs: 32,
+    fetchTxHex: async (id) => hexMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: true }),
+  });
+  assert.equal(rDepth.ok, false);
+  assert.equal(rDepth.unsafe, true);
+  assert.equal(rDepth.unreadable, false);
+  assert.equal(rDepth.reason, 'lock ancestor chain exceeds finality check limit');
+
+  // Exceeds maxTxs=3 (wide fan-out at depth 1: 3 distinct unconfirmed parents -> t0 + 2 parents = 3, 3rd hits cap)
+  const pA = makeChainTx({ inputs: [{ txid: '81'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const pB = makeChainTx({ inputs: [{ txid: '82'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const pC = makeChainTx({ inputs: [{ txid: '83'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const wide = makeChainTx({
+    inputs: [
+      { txid: pA.txid, vout: 0, sequence: FINAL_SEQUENCE },
+      { txid: pB.txid, vout: 0, sequence: FINAL_SEQUENCE },
+      { txid: pC.txid, vout: 0, sequence: FINAL_SEQUENCE },
+    ],
+  });
+  const wideMap = new Map([wide, pA, pB, pC].map((x) => [x.txid, x.hex]));
+  const rTxs = await checkLockChainFinality(wide.txid, {
+    safeAnchorHeight: 142600,
+    maxDepth: 8,
+    maxTxs: 3,
+    fetchTxHex: async (id) => wideMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: true }),
+  });
+  assert.equal(rTxs.ok, false);
+  assert.equal(rTxs.unsafe, true);
+  assert.equal(rTxs.unreadable, false);
+  assert.equal(rTxs.reason, 'lock ancestor chain exceeds finality check limit');
+});
+
+// ===========================================================================
+// Part A.3 — Buyer-path wiring tests (unsafe aborts; unreadable retries!)
+// ===========================================================================
+test('xswap.js wiring: unsafe lock/ancestor aborts without claiming; unreadable retries and succeeds on next poll tick', async () => {
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  globalThis.document = { getElementById: () => null };
+
+  const parentRbf = makeChainTx({ inputs: [{ txid: 'a1'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const lockWithRbfParent = makeChainTx({ inputs: [{ txid: parentRbf.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const finalLock = makeChainTx({ inputs: [{ txid: 'a2'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  const CONF_H = 142600;
+  const T_BTC = 142900;
+  const T_SEQ = 16740;
+  const ASSET = 'GOLDASSET';
+  const HASH = 'cd'.repeat(32);
+  const SECRET = 'ab'.repeat(32);
+  const redeemOf = (h, c, r, l) => `R:${h}:${c}:${r}:${l}`;
+  const REDEEM = redeemOf(HASH, '02seqclaim', '02msr', T_SEQ);
+
+  const mkSwap = (txid) => ({
+    state: XSWAP.ST.SEQ_LOCKED,
+    courier: true,
+    market: { btc_asset: '', seq_asset: ASSET, name: 'BTC / GOLD' },
+    hash_hex: HASH,
+    secret_hex: SECRET,
+    seq_claim_pub: '02seqclaim',
+    seq_claim_secret: '11'.repeat(32),
+    maker_seq_refund_pub: '02msr',
+    btc_locktime: T_BTC,
+    seq_locktime: T_SEQ,
+    seq_amount: 1000000n,
+    btc_amount: 5000n,
+    btc_leg: { txid: 'btcfund', vout: 0, height: CONF_H, amount: 5000n },
+    seq_leg: { txid, vout: 0, amount: 1000000n, asset_id: ASSET, redeem_script: REDEEM, block_hash: 'seqblk', anchor_height: CONF_H },
+  });
+
+  // (1) Unanchored RBF parent -> terminal unsafe refusal, never broadcasts claim
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/anchor?')) return { ok: true, json: async () => ({ ok: true, anchor_height: CONF_H, anchor_status: 'ok', poscertified: true }) };
+    if (u.endsWith('/anchor')) return { ok: true, json: async () => ({ ok: true, height: 16500, anchor_status: 'ok' }) };
+    if (u.endsWith('/blocks/tip/height')) return { ok: true, text: async () => '142520' };
+    return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+  };
+  let claims1 = 0;
+  initXswap({
+    $: () => null, el: () => ({}), assetMeta: () => ({ ticker: 'GOLD', precision: 8 }),
+    fmtAtoms: String, prettyErr: String, toast: () => {},
+    feeRateFor: () => 1e8, DEFAULT_FEERATE: 1000, EXCHANGE_RATE_SCALE: 1e8,
+    anchorPollMs: 5,
+    broadcastSeqTx: async () => { claims1++; return 'claim1'; },
+    wasm: { buildSeqHtlcRedeemScript: redeemOf, buildSeqHtlcClaimTx: () => 'claimhex' },
+    wollet: { address: () => ({ address: () => ({ toUnconfidential: () => ({ scriptPubkey: () => ({ bytes: () => [0, 20, 1] }) }) }) }) },
+    seqLeg: { txHex: async (id) => (id === lockWithRbfParent.txid ? lockWithRbfParent.hex : id === parentRbf.txid ? parentRbf.hex : null) },
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: CONF_H, statusKnown: true }),
+  });
+  XSWAP.setSwap(mkSwap(lockWithRbfParent.txid));
+  const gateUnsafe = await XSWAP.verifyAnchorFull();
+  assert.equal(gateUnsafe.ok, false);
+  assert.equal(gateUnsafe.unsafe, true);
+  assert.equal(gateUnsafe.finalityRefused, true);
+  await XSWAP.resumeAnchorClaim();
+  assert.equal(claims1, 0, 'xswap must NEVER broadcast claim on unsafe lock/ancestor');
+  assert.equal(XSWAP.getSwap().state, XSWAP.ST.FAILED);
+
+  // (2) Transient unreadable hex on first poll -> retries without aborting, then claims on second poll
+  let hexAttempts = 0;
+  let claims2 = 0;
+  initXswap({
+    $: () => null, el: () => ({}), assetMeta: () => ({ ticker: 'GOLD', precision: 8 }),
+    fmtAtoms: String, prettyErr: String, toast: () => {},
+    feeRateFor: () => 1e8, DEFAULT_FEERATE: 1000, EXCHANGE_RATE_SCALE: 1e8,
+    anchorPollMs: 5,
+    broadcastSeqTx: async () => { claims2++; return 'claim2'; },
+    wasm: { buildSeqHtlcRedeemScript: redeemOf, buildSeqHtlcClaimTx: () => 'claimhex' },
+    wollet: { address: () => ({ address: () => ({ toUnconfidential: () => ({ scriptPubkey: () => ({ bytes: () => [0, 20, 1] }) }) }) }) },
+    seqLeg: {
+      txHex: async (id) => {
+        hexAttempts++;
+        if (hexAttempts === 1) throw new Error('transient esplora blip');
+        return id === finalLock.txid ? finalLock.hex : null;
+      },
+    },
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: CONF_H - 1, statusKnown: true }),
+  });
+  XSWAP.setSwap(mkSwap(finalLock.txid));
+  await XSWAP.resumeAnchorClaim();
+  assert.ok(hexAttempts >= 2, 'xswap must retry after transient unreadable finality error');
+  assert.equal(claims2, 1, 'xswap claims once the transient error clears');
+  assert.equal(XSWAP.getSwap().state, XSWAP.ST.SEQ_CLAIMED);
+  XSWAP.clearSwap();
+});
+
+test('xmaker.js wiring: RunMakerReverse refuses unsafe lock without revealing secret and retries on unreadable', async () => {
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  const secretR = 'dd'.repeat(32);
+  const hashR = XMAKER.sha256Hex(secretR);
+  const redeem = (h, claim, ref, lock) => `redeem:${h}:${claim}:${ref}:${lock}`;
+  const offerR = {
+    pair: { base_asset: 'GOLDHEX', quote_asset: 'BTC' },
+    offer_asset: 'BTC', offer_amount: '25000',
+    want_asset: 'GOLDHEX', want_amount: '5000000',
+    base_amount: '5000000', cross_chain: { direction: 1 },
+  };
+
+  const rbfLock = makeChainTx({ inputs: [{ txid: 'b1'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const finalLock = makeChainTx({ inputs: [{ txid: 'b2'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  const runReverseCase = async ({ lockTx, txHexFn }) => {
+    let claimed = false, refunded = false, btcNow = 142500;
+    const sent = [];
+    const C = {
+      SEQOB: '/seqob',
+      btcTip: async () => btcNow,
+      seqTip: async () => 16500,
+      anchorHeightOf: async () => 142600,
+      anchorStatusOk: async () => true,
+      posCertifiedOf: async () => true,
+      fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 142590, statusKnown: true }),
+      wasm: {
+        buildSeqHtlcRedeemScript: redeem,
+        generateSwapSecret: () => ({ secret_hex: secretR, hash_hex: hashR }),
+      },
+      signer: { htlcKeypair: () => ({ public_key: '02makerSeqClaim', secret_hex: 'ee'.repeat(32) }) },
+      btcLeg: {
+        refundKey: () => ({ public_key: '02makerBtcRefund', secret_hex: 'ff'.repeat(32) }),
+        fund: async (_r, amount) => {
+          btcNow = 142700; // past T_btc so refund path completes immediately if taken
+          return { txid: 'maker_btc_txid', vout: 0, height: 142600, amount };
+        },
+        findFunding: async () => ({ confirmed: true, height: 142600 }),
+        refund: async () => { refunded = true; return 'btc_refund_txid'; },
+      },
+      seqLeg: {
+        waitConf: async () => ({ vout: 0, height: 16700, block_hash: 'seqblkR' }),
+        readOutput: async () => ({ value: 5000000n, asset: 'GOLDHEX' }),
+        txHex: txHexFn,
+        claim: async () => { claimed = true; return 'seq_claim_txid'; },
+      },
+    };
+    initXmaker(C);
+    XMAKER.setC(C);
+    XMAKER.setTiming({ poll: 5 });
+    const msgs = [
+      { type: 'terms_request', taker_seq_refund_pub: '03takerSeqRefund', taker_btc_claim_pub: '03takerBtcClaim' },
+      { type: 'seq_leg_funded', leg: { txid: lockTx.txid, vout: 0, amount: 5000000, asset: 'GOLDHEX', block_hash: 'seqblkR', anchor_height: 142600 } },
+    ];
+    let idx = 0;
+    const session = {
+      send: async (m) => sent.push(m),
+      recv: async () => msgs[idx++],
+      fail: async (code, message) => sent.push({ type: 'fail', code, message }),
+      close: () => {},
+    };
+    const res = await XMAKER.RunMakerReverse(session, { sessionId: 'sess-' + lockTx.txid.slice(0, 8), offerId: 'offR', takeAmount: 5000000n }, offerR);
+    XMAKER.setTiming(null);
+    return { res, sent, claimed, refunded };
+  };
+
+  // (1) Unsafe RBF lock -> aborts with seq_leg_not_final, refunds BTC, never claims/reveals secret
+  const rUnsafe = await runReverseCase({
+    lockTx: rbfLock,
+    txHexFn: async (id) => (id === rbfLock.txid ? rbfLock.hex : null),
+  });
+  assert.equal(rUnsafe.claimed, false, 'RunMakerReverse must NOT claim unsafe RBF lock');
+  assert.equal(rUnsafe.refunded, true, 'RunMakerReverse must refund BTC leg on unsafe lock');
+  assert.ok(rUnsafe.sent.some((m) => m.type === 'fail' && m.code === 'seq_leg_not_final'));
+
+  // (2) Transient unreadable hex on first poll -> retries and settles on second poll
+  let attempts = 0;
+  const rRetry = await runReverseCase({
+    lockTx: finalLock,
+    txHexFn: async (id) => {
+      attempts++;
+      if (attempts === 1) return null;
+      return id === finalLock.txid ? finalLock.hex : null;
+    },
+  });
+  assert.equal(attempts, 2, 'RunMakerReverse must retry on unreadable finality error');
+  assert.equal(rRetry.claimed, true, 'RunMakerReverse claims once transient read error clears');
+  assert.equal(rRetry.res.settled, true);
+});
+
+test('subswap.js wiring: runTakerReverseSubmarine, resumeReversePay, and runLspPayerBridge refuse unsafe locks and retry unreadable', async () => {
+  const GOLD = 'aa'.repeat(32);
+  const HVEC = '0001020304050607080900010203040506070809000102030405060708090102';
+  const BOLT11_VEC = 'lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp';
+  const VEC_MSAT = 250000000n;
+  const P = '99'.repeat(32);
+  const MYCLAIM = '02' + 'a'.repeat(64);
+  const MAKERREFUND = '03' + 'b'.repeat(64);
+  const LOCK = 5000;
+  const buildRedeem = (h, c, r, l) => (String(h) + String(c) + String(r) + Number(l).toString(16)).toLowerCase();
+  const htlcSpkHex = (r) => 'a914' + r.slice(0, 40) + '87';
+  const redeem = buildRedeem(HVEC, MYCLAIM, MAKERREFUND, LOCK);
+
+  const rbfLock = makeChainTx({ inputs: [{ txid: 'c1'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const finalLock = makeChainTx({ inputs: [{ txid: 'c2'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  const mkSession = (leg) => {
+    const failed = [];
+    const q = [{ type: 'sub_asset_locked', hash_h: HVEC, maker_refund_pub: MAKERREFUND, seq_locktime: LOCK, bolt11: BOLT11_VEC, leg }];
+    return {
+      failed,
+      send: async () => {},
+      recv: async () => q.shift(),
+      fail: async (code, message) => { failed.push({ code, message }); },
+      close: () => {},
+    };
+  };
+
+  const LOCK_BLK = 'dd'.repeat(32);
+  const OLD_BLK = '00'.repeat(32);
+  const statusWithOldParent = (lockTxid) => async (id) => (
+    String(id).toLowerCase() === lockTxid
+      ? { confirmed: true, block_hash: LOCK_BLK, statusKnown: true }
+      : { confirmed: true, block_hash: OLD_BLK, statusKnown: true }
+  );
+  const anchorWithOldParent = async (bh) => (bh === OLD_BLK ? 99 : 100);
+
+  // (1a) runTakerReverseSubmarine: unsafe RBF lock -> aborts without paying
+  let paid1 = false;
+  const s1 = mkSession({ txid: rbfLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK });
+  await assert.rejects(
+    runTakerReverseSubmarine({
+      session: s1,
+      seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+      expect: { asset: GOLD, atoms: 1000n, msat: VEC_MSAT },
+      buildRedeem, htlcSpkHex,
+      readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(redeem) }),
+      fetchTxHex: async (id) => (id === rbfLock.txid ? rbfLock.hex : null),
+      txStatus: statusWithOldParent(rbfLock.txid),
+      anchorHeightOf: anchorWithOldParent, btcTip: async () => 106, seqTip: async () => 100,
+      sha256Hex: async () => HVEC,
+      payInvoice: async () => { paid1 = true; return P; },
+      claimSeq: async () => 'claimtx',
+      minAnchorDepth: 3, max0ConfAtoms: 0, claimMargin: 120, anchorWaitMs: 50, anchorPollMs: 1, sleep: async () => {},
+    }),
+    /finality|replace-by-fee/i,
+  );
+  assert.equal(paid1, false, 'runTakerReverseSubmarine must NEVER pay against an unsafe RBF lock');
+  assert.equal(s1.failed[0].code, 'SEQ_LEG_NOT_FINAL');
+
+  // (1b) runTakerReverseSubmarine: transient unreadable hex -> retries and settles
+  let hexTries = 0, paid2 = false;
+  const s2 = mkSession({ txid: finalLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK });
+  const rSubOk = await runTakerReverseSubmarine({
+    session: s2,
+    seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+    expect: { asset: GOLD, atoms: 1000n, msat: VEC_MSAT },
+    buildRedeem, htlcSpkHex,
+    readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(redeem) }),
+    fetchTxHex: async (id) => { hexTries++; return hexTries === 1 ? null : (id === finalLock.txid ? finalLock.hex : null); },
+    txStatus: statusWithOldParent(finalLock.txid),
+    anchorHeightOf: anchorWithOldParent, btcTip: async () => 106, seqTip: async () => 100,
+    sha256Hex: async () => HVEC,
+    payInvoice: async () => { paid2 = true; return P; },
+    claimSeq: async () => 'claimtx2',
+    minAnchorDepth: 3, max0ConfAtoms: 0, claimMargin: 120, anchorWaitMs: 500, anchorPollMs: 1, sleep: async () => {},
+  });
+  assert.ok(hexTries >= 2, 'must retry on transient unreadable hex');
+  assert.equal(paid2, true);
+  assert.equal(rSubOk.ok, true);
+
+  // (2) resumeReversePay: an already-'paying' record MUST recover its settled preimage and claim
+  //     even if an ancestor is RBF, unconfirmed, or txStatus/fetchTxHex fails — never terminally aborts.
+  let resumePaidRbf = false, resumeClaimedRbf = false;
+  const recRbf = { hash_h: HVEC, bolt11: BOLT11_VEC, asset: GOLD, leg: { txid: rbfLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK } };
+  const rrRbf = await resumeReversePay(recRbf, {
+    fetchTxHex: async (id) => (id === rbfLock.txid ? rbfLock.hex : null),
+    txStatus: async () => ({ confirmed: false, block_hash: null, statusKnown: false }),
+    anchorHeightOf: async () => null, btcTip: async () => null, seqTip: async () => 100, claimMargin: 120,
+    sha256Hex: async (hex) => (hex === P ? HVEC : 'ee'.repeat(32)),
+    payInvoice: async () => { resumePaidRbf = true; return P; },
+    seqClaimKey: { secret_hex: 'ff'.repeat(32) }, claimSeq: async () => { resumeClaimedRbf = true; return 'recovered-c'; },
+  });
+  assert.equal(rrRbf.ok, true, 'already-paying resume must still recover settled preimage and claim');
+  assert.equal(rrRbf.recovered, true);
+  assert.equal(rrRbf.unsafe, undefined);
+  assert.equal(resumePaidRbf, true, 'resumeReversePay must call idempotent payInvoice even on RBF/unconfirmed/status error');
+  assert.equal(resumeClaimedRbf, true, 'resumeReversePay must claim asset once preimage is recovered');
+
+  let resumePaidThrow = false;
+  const recFinal = { hash_h: HVEC, bolt11: BOLT11_VEC, asset: GOLD, leg: { txid: finalLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK } };
+  const rrUnsettled = await resumeReversePay(recFinal, {
+    fetchTxHex: async () => { throw new Error('blip'); },
+    txStatus: async () => { throw new Error('esplora down'); },
+    anchorHeightOf: async () => { throw new Error('anchor down'); }, btcTip: async () => null, seqTip: async () => 100, claimMargin: 120,
+    payInvoice: async () => { resumePaidThrow = true; return null; },
+    seqClaimKey: { secret_hex: 'ff'.repeat(32) }, claimSeq: async () => 'c',
+  });
+  assert.equal(resumePaidThrow, true, 'resumeReversePay still queries idempotent payInvoice when chain reads fail');
+  assert.equal(rrUnsettled.ok, false);
+  assert.equal(rrUnsettled.recovered, false);
+  assert.equal(rrUnsettled.unsafe, undefined, 'unsettled paying record must never be marked unsafe');
+
+  // (3) runLspPayerBridge: unsafe lock refuses without revealing P; unreadable retries and claims
+  const LSPNODE = '02' + 'd'.repeat(64);
+  const mkPayerDeps = (leg, fetchTxHex, extra = {}) => ({
+    asset: GOLD, assetAtoms: 1000, btcSats: 500n,
+    offer: { id: 'offer-1', maker: MAKERREFUND },
+    seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+    randomSecret: async () => P, sha256Hex: async () => HVEC,
+    buildRedeem, htlcSpkHex,
+    readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(redeem) }),
+    fetchTxHex,
+    txStatus: statusWithOldParent(leg.txid),
+    anchorHeightOf: anchorWithOldParent, btcTip: async () => 106, seqTip: async () => 100,
+    minAnchorDepth: 3, max0ConfAtoms: 0,
+    lspSwap: async () => ({ job_id: 'j1', poll: '/swap/j1' }),
+    lspSwapStatus: async () => ({ bridge_terms: { hash_h: HVEC, maker_seq_refund_pub: MAKERREFUND, seq_locktime: LOCK }, maker_seq_leg: leg }),
+    lspBridgeHold: async () => ({ ok: true, node_id: LSPNODE, payment_hash: HVEC, amount_msat: 500000, hold_min_final_cltv: 210 }),
+    payHold: async () => null,
+    pollMs: 1, handshakeWaitMs: 50, legWaitMs: 200, sleep: async () => {},
+    ...extra,
+  });
+
+  let bridgeClaimed1 = false;
+  await assert.rejects(
+    runLspPayerBridge({
+      ...mkPayerDeps(
+        { txid: rbfLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK },
+        async (id) => (id === rbfLock.txid ? rbfLock.hex : null),
+      ),
+      claimSeq: async () => { bridgeClaimed1 = true; return 'c1'; },
+    }),
+    /finality|replace-by-fee/i,
+  );
+  assert.equal(bridgeClaimed1, false, 'runLspPayerBridge must NOT claim (reveal P) against an unsafe lock');
+
+  let bridgeHexTries = 0, bridgeClaimed2 = false;
+  const rBridgeOk = await runLspPayerBridge({
+    ...mkPayerDeps(
+      { txid: finalLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK },
+      async (id) => { bridgeHexTries++; return bridgeHexTries === 1 ? null : (id === finalLock.txid ? finalLock.hex : null); },
+    ),
+    claimSeq: async () => { bridgeClaimed2 = true; return 'c2'; },
+  });
+  assert.ok(bridgeHexTries >= 2, 'runLspPayerBridge must retry on transient unreadable hex');
+  assert.equal(bridgeClaimed2, true);
+  assert.equal(rBridgeOk.ok, true);
+});
+
+test('subswap.js safeAnchorHeight: confirmed RBF/timelocked parent at >= lockAnchorHeight is refused on all buyer paths, accepted at < lockAnchorHeight', async () => {
+  const GOLD = 'aa'.repeat(32);
+  const HVEC = '0001020304050607080900010203040506070809000102030405060708090102';
+  const BOLT11_VEC = 'lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp';
+  const VEC_MSAT = 250000000n;
+  const P = '99'.repeat(32);
+  const MYCLAIM = '02' + 'a'.repeat(64);
+  const MAKERREFUND = '03' + 'b'.repeat(64);
+  const LSPNODE = '02' + 'd'.repeat(64);
+  const LOCK = 5000;
+  const buildRedeem = (h, c, r, l) => (String(h) + String(c) + String(r) + Number(l).toString(16)).toLowerCase();
+  const htlcSpkHex = (r) => 'a914' + r.slice(0, 40) + '87';
+  const redeem = buildRedeem(HVEC, MYCLAIM, MAKERREFUND, LOCK);
+
+  // Confirmed RBF parent and confirmed timelocked parent feeding final locks.
+  const rbfParent = makeChainTx({ inputs: [{ txid: 'e1'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
+  const lockFromRbfParent = makeChainTx({ inputs: [{ txid: rbfParent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const tlParent = makeChainTx({ locktime: 500, inputs: [{ txid: 'e2'.repeat(32), vout: 0, sequence: NON_RBF_SEQUENCE }] });
+  const lockFromTlParent = makeChainTx({ inputs: [{ txid: tlParent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  const hexMap = new Map([
+    [rbfParent.txid, rbfParent.hex],
+    [lockFromRbfParent.txid, lockFromRbfParent.hex],
+    [tlParent.txid, tlParent.hex],
+    [lockFromTlParent.txid, lockFromTlParent.hex],
+  ]);
+
+  const LOCK_BLK = 'd1'.repeat(32);
+  const SAME_ANCHOR_BLK = 'd2'.repeat(32);
+  const OLDER_ANCHOR_BLK = 'd3'.repeat(32);
+
+  const mkChainDeps = (lockTxid, parentBlock) => ({
+    buildRedeem, htlcSpkHex,
+    readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(redeem) }),
+    fetchTxHex: async (id) => hexMap.get(String(id).toLowerCase()) || null,
+    txStatus: async (id) => (
+      String(id).toLowerCase() === lockTxid
+        ? { confirmed: true, block_hash: LOCK_BLK, statusKnown: true }
+        : { confirmed: true, block_hash: parentBlock, statusKnown: true }
+    ),
+    anchorHeightOf: async (bh) => (bh === OLDER_ANCHOR_BLK ? 99 : 100),
+    btcTip: async () => 106,
+    seqTip: async () => 100,
+  });
+
+  // (1) runTakerReverseSubmarine: confirmed RBF parent in same-anchor block (>= 100) -> REFUSED before payInvoice
+  for (const badLock of [lockFromRbfParent, lockFromTlParent]) {
+    let paid = false;
+    const failed = [];
+    const leg = { txid: badLock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK };
+    const q = [{ type: 'sub_asset_locked', hash_h: HVEC, maker_refund_pub: MAKERREFUND, seq_locktime: LOCK, bolt11: BOLT11_VEC, leg }];
+    await assert.rejects(
+      runTakerReverseSubmarine({
+        session: { send: async () => {}, recv: async () => q.shift(), fail: async (code, message) => failed.push({ code, message }), close: () => {} },
+        seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+        expect: { asset: GOLD, atoms: 1000n, msat: VEC_MSAT },
+        ...mkChainDeps(badLock.txid, SAME_ANCHOR_BLK),
+        sha256Hex: async () => HVEC,
+        payInvoice: async () => { paid = true; return P; },
+        claimSeq: async () => 'c',
+        minAnchorDepth: 0, max0ConfAtoms: 0, claimMargin: 120, anchorWaitMs: 100, anchorPollMs: 1, sleep: async () => {},
+      }),
+      /finality|replace-by-fee|nLockTime/i,
+    );
+    assert.equal(paid, false, 'runTakerReverseSubmarine must NEVER pay when confirmed parent is anchored >= lockAnchorHeight');
+    assert.equal(failed[0].code, 'SEQ_LEG_NOT_FINAL');
+  }
+
+  // (1b) runTakerReverseSubmarine: same parent confirmed strictly BELOW lockAnchorHeight (99 < 100) -> ACCEPTED
+  {
+    let paid = false;
+    const leg = { txid: lockFromRbfParent.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK };
+    const q = [{ type: 'sub_asset_locked', hash_h: HVEC, maker_refund_pub: MAKERREFUND, seq_locktime: LOCK, bolt11: BOLT11_VEC, leg }];
+    const r = await runTakerReverseSubmarine({
+      session: { send: async () => {}, recv: async () => q.shift(), fail: async () => {}, close: () => {} },
+      seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+      expect: { asset: GOLD, atoms: 1000n, msat: VEC_MSAT },
+      ...mkChainDeps(lockFromRbfParent.txid, OLDER_ANCHOR_BLK),
+      sha256Hex: async () => HVEC,
+      payInvoice: async () => { paid = true; return P; },
+      claimSeq: async () => 'claim-ok',
+      minAnchorDepth: 0, max0ConfAtoms: 0, claimMargin: 120, anchorWaitMs: 100, anchorPollMs: 1, sleep: async () => {},
+    });
+    assert.equal(r.ok, true);
+    assert.equal(paid, true);
+  }
+
+  // (2) runLspPayerBridge: confirmed RBF parent at >= lockAnchorHeight -> REFUSED without claiming (never reveals P)
+  {
+    let claimed = false;
+    const leg = { txid: lockFromRbfParent.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK };
+    await assert.rejects(
+      runLspPayerBridge({
+        asset: GOLD, assetAtoms: 1000, btcSats: 500n,
+        offer: { id: 'offer-1', maker: MAKERREFUND },
+        seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+        randomSecret: async () => P, sha256Hex: async () => HVEC,
+        ...mkChainDeps(lockFromRbfParent.txid, SAME_ANCHOR_BLK),
+        minAnchorDepth: 0, max0ConfAtoms: 0,
+        lspSwap: async () => ({ job_id: 'j1', poll: '/swap/j1' }),
+        lspSwapStatus: async () => ({ bridge_terms: { hash_h: HVEC, maker_seq_refund_pub: MAKERREFUND, seq_locktime: LOCK }, maker_seq_leg: leg }),
+        lspBridgeHold: async () => ({ ok: true, node_id: LSPNODE, payment_hash: HVEC, amount_msat: 500000, hold_min_final_cltv: 210 }),
+        payHold: async () => null,
+        claimSeq: async () => { claimed = true; return 'c'; },
+        pollMs: 1, handshakeWaitMs: 50, legWaitMs: 100, sleep: async () => {},
+      }),
+      /finality|replace-by-fee/i,
+    );
+    assert.equal(claimed, false, 'runLspPayerBridge must NEVER claim (reveal P) when confirmed parent is anchored >= lockAnchorHeight');
+  }
+
+  // (2b) runLspPayerBridge: parent confirmed strictly below lockAnchorHeight (99 < 100) -> ACCEPTED
+  {
+    let claimed = false;
+    const leg = { txid: lockFromRbfParent.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK };
+    const r = await runLspPayerBridge({
+      asset: GOLD, assetAtoms: 1000, btcSats: 500n,
+      offer: { id: 'offer-1', maker: MAKERREFUND },
+      seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
+      randomSecret: async () => P, sha256Hex: async () => HVEC,
+      ...mkChainDeps(lockFromRbfParent.txid, OLDER_ANCHOR_BLK),
+      minAnchorDepth: 0, max0ConfAtoms: 0,
+      lspSwap: async () => ({ job_id: 'j1', poll: '/swap/j1' }),
+      lspSwapStatus: async () => ({ bridge_terms: { hash_h: HVEC, maker_seq_refund_pub: MAKERREFUND, seq_locktime: LOCK }, maker_seq_leg: leg }),
+      lspBridgeHold: async () => ({ ok: true, node_id: LSPNODE, payment_hash: HVEC, amount_msat: 500000, hold_min_final_cltv: 210 }),
+      payHold: async () => null,
+      claimSeq: async () => { claimed = true; return 'claim-bridge-ok'; },
+      pollMs: 1, handshakeWaitMs: 50, legWaitMs: 100, sleep: async () => {},
+    });
+    assert.equal(r.ok, true);
+    assert.equal(claimed, true);
+    assert.equal(r.leg.maker_refund_pub, MAKERREFUND, 'leg persists maker_refund_pub for claiming-state resume verification');
+  }
+
+  // (3) verifySeqLeg & verifyConfirmedLockFinality (used by lsp-payer-buy claiming/held resume):
+  //     refuses confirmed RBF parent at >= lockAnchorHeight, accepts at < lockAnchorHeight.
+  const legRbf = { txid: lockFromRbfParent.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK, block_hash: LOCK_BLK };
+  const vBad = await verifySeqLeg({
+    hashH: HVEC, myClaimPub: MYCLAIM, makerRefundPub: MAKERREFUND, leg: legRbf,
+    expectAsset: GOLD, expectAtoms: 1000, expectLocktime: LOCK, minAnchorDepth: 0, max0ConfAtoms: 0,
+  }, mkChainDeps(lockFromRbfParent.txid, SAME_ANCHOR_BLK));
+  assert.equal(vBad.ok, false);
+  assert.equal(vBad.unsafe, true);
+
+  const vGood = await verifySeqLeg({
+    hashH: HVEC, myClaimPub: MYCLAIM, makerRefundPub: MAKERREFUND, leg: legRbf,
+    expectAsset: GOLD, expectAtoms: 1000, expectLocktime: LOCK, minAnchorDepth: 0, max0ConfAtoms: 0,
+  }, mkChainDeps(lockFromRbfParent.txid, OLDER_ANCHOR_BLK));
+  assert.equal(vGood.ok, true);
+
+  const cfBad = await verifyConfirmedLockFinality(legRbf, { minAnchorDepth: 0, max0ConfAtoms: 0 }, mkChainDeps(lockFromRbfParent.txid, SAME_ANCHOR_BLK));
+  assert.equal(cfBad.ok, false);
+  assert.equal(cfBad.unsafe, true);
+
+  const cfGood = await verifyConfirmedLockFinality(legRbf, { minAnchorDepth: 0, max0ConfAtoms: 0 }, mkChainDeps(lockFromRbfParent.txid, OLDER_ANCHOR_BLK));
+  assert.equal(cfGood.ok, true);
+});
+
+test('strict unknown-status handling: txStatus errors, unknown /anchor?tx=, on_active_chain: false, and anchorHeight === 0', async () => {
+  const parent = makeChainTx({ inputs: [{ txid: 'f1'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const lock = makeChainTx({ inputs: [{ txid: parent.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+
+  // (1) xswap.js fetchSeqTxAnchor: strict txStatus -> statusKnown: false on 404/5xx/network error
+  initXswap({
+    seqLeg: { txStatus: async () => ({ confirmed: false, block_hash: null, block_height: null, statusKnown: false }) },
+    anchorHeightOf: async () => 142500,
+  });
+  const xsErr = await XSWAP.fetchSeqTxAnchor(parent.txid);
+  assert.equal(xsErr.statusKnown, false);
+
+  // Confirmed txStatus + failing anchorHeightOf -> statusKnown: false (retryable unreadable)
+  initXswap({
+    seqLeg: { txStatus: async () => ({ confirmed: true, block_hash: 'aa'.repeat(32), statusKnown: true }) },
+    anchorHeightOf: async () => null,
+  });
+  const xsAhNull = await XSWAP.fetchSeqTxAnchor(parent.txid);
+  assert.equal(xsAhNull.confirmed, true);
+  assert.equal(xsAhNull.statusKnown, false);
+
+  // Confirmed txStatus + finite anchorHeightOf -> confirmed: true, statusKnown: true
+  initXswap({
+    seqLeg: { txStatus: async () => ({ confirmed: true, block_hash: 'aa'.repeat(32), statusKnown: true }) },
+    anchorHeightOf: async () => 142550,
+  });
+  const xsOk = await XSWAP.fetchSeqTxAnchor(parent.txid);
+  assert.deepEqual(xsOk, { confirmed: true, anchorHeight: 142550, statusKnown: true });
+
+  // Unconfirmed with statusKnown: true (genuinely in mempool)
+  initXswap({
+    seqLeg: { txStatus: async () => ({ confirmed: false, block_hash: null, statusKnown: true }) },
+    anchorHeightOf: async () => 142550,
+  });
+  const xsMempool = await XSWAP.fetchSeqTxAnchor(parent.txid);
+  assert.deepEqual(xsMempool, { confirmed: false, anchorHeight: null, statusKnown: true });
+
+  // (2) /anchor?tx= fallback in xswap.js and xmaker.js:
+  //     { ok: true, anchor_height: null } (unknown/unindexed) -> statusKnown: false (unreadable: true, unsafe: false)
+  //     { ok: true, anchor_height: 142500, on_active_chain: false } -> statusKnown: false
+  //     HTTP 500 -> statusKnown: false
+  //     { ok: true, anchor_height: null, confirmed: false, in_mempool: true } -> confirmed: false, statusKnown: true
+  const prevFetch = globalThis.fetch;
+  try {
+    initXswap({});
+    initXmaker({});
+    XMAKER.setC({});
+
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, anchor_height: null }) });
+    const xsNull = await XSWAP.fetchSeqTxAnchor(parent.txid);
+    const xmNull = await XMAKER.fetchSeqTxAnchor(parent.txid);
+    assert.equal(xsNull.statusKnown, false, 'xswap /anchor?tx= anchor_height:null must return statusKnown: false');
+    assert.equal(xmNull.statusKnown, false, 'xmaker /anchor?tx= anchor_height:null must return statusKnown: false');
+
+    // Feeding that into checkLockChainFinality produces unreadable: true, unsafe: false (never terminal abort)
+    const finNull = await checkLockChainFinality(lock.txid, {
+      safeAnchorHeight: 142600,
+      fetchTxHex: async (id) => (id === lock.txid ? lock.hex : parent.hex),
+      fetchTxAnchor: XSWAP.fetchSeqTxAnchor,
+    });
+    assert.equal(finNull.ok, false);
+    assert.equal(finNull.unreadable, true);
+    assert.equal(finNull.unsafe, false);
+
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, anchor_height: 142500, on_active_chain: false }) });
+    const xsOff = await XSWAP.fetchSeqTxAnchor(parent.txid);
+    const xmOff = await XMAKER.fetchSeqTxAnchor(parent.txid);
+    assert.equal(xsOff.statusKnown, false, 'xswap must not treat on_active_chain: false as safely confirmed');
+    assert.equal(xmOff.statusKnown, false, 'xmaker must not treat on_active_chain: false as safely confirmed');
+
+    globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+    const xs503 = await XSWAP.fetchSeqTxAnchor(parent.txid);
+    const xm503 = await XMAKER.fetchSeqTxAnchor(parent.txid);
+    assert.equal(xs503.statusKnown, false);
+    assert.equal(xm503.statusKnown, false);
+
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, anchor_height: null, confirmed: false, in_mempool: true }) });
+    const xsInMem = await XSWAP.fetchSeqTxAnchor(parent.txid);
+    const xmInMem = await XMAKER.fetchSeqTxAnchor(parent.txid);
+    assert.deepEqual(xsInMem, { confirmed: false, anchorHeight: null, statusKnown: true });
+    assert.deepEqual(xmInMem, { confirmed: false, anchorHeight: null, statusKnown: true });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // (3) anchorHeight === 0 is only accepted when confirmed === true && statusKnown === true
+  const rZeroUnknown = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => (id === lock.txid ? lock.hex : parent.hex),
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 0 }),
+  });
+  assert.equal(rZeroUnknown.ok, false);
+  assert.equal(rZeroUnknown.unreadable, true);
+  assert.equal(rZeroUnknown.unsafe, false);
+
+  const rZeroKnown = await checkLockChainFinality(lock.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => (id === lock.txid ? lock.hex : parent.hex),
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 0, statusKnown: true }),
+  });
+  assert.equal(rZeroKnown.ok, true);
+
+  // (4) subswap.js verifySeqLeg: txStatus returning statusKnown: false (HTTP 404/5xx) on ancestor
+  //     produces unreadable: true, unsafe: false (retries cleanly instead of walking as unconfirmed or aborting)
+  {
+    const GOLD = 'aa'.repeat(32);
+    const HVEC = '0001020304050607080900010203040506070809000102030405060708090102';
+    const MYCLAIM = '02' + 'a'.repeat(64);
+    const MAKERREFUND = '03' + 'b'.repeat(64);
+    const LOCK = 5000;
+    const buildRedeem = (h, c, r, l) => (String(h) + String(c) + String(r) + Number(l).toString(16)).toLowerCase();
+    const htlcSpkHex = (r) => 'a914' + r.slice(0, 40) + '87';
+    const redeem = buildRedeem(HVEC, MYCLAIM, MAKERREFUND, LOCK);
+    const rSubStatusErr = await verifySeqLeg({
+      hashH: HVEC, myClaimPub: MYCLAIM, makerRefundPub: MAKERREFUND,
+      leg: { txid: lock.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: redeem, locktime: LOCK },
+      expectAsset: GOLD, expectAtoms: 1000, expectLocktime: LOCK, minAnchorDepth: 0, max0ConfAtoms: 0,
+    }, {
+      buildRedeem, htlcSpkHex,
+      readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(redeem) }),
+      fetchTxHex: async (id) => (id === lock.txid ? lock.hex : parent.hex),
+      txStatus: async (id) => (id === lock.txid
+        ? { confirmed: true, block_hash: 'dd'.repeat(32), statusKnown: true }
+        : { confirmed: false, block_hash: null, block_height: null, statusKnown: false }),
+      anchorHeightOf: async () => 142600,
+      btcTip: async () => 142606,
+    });
+    assert.equal(rSubStatusErr.ok, false);
+    assert.equal(rSubStatusErr.unreadable, true, 'HTTP 404/5xx txStatus on ancestor must be retryable unreadable: true');
+    assert.equal(rSubStatusErr.unsafe, false, 'HTTP 404/5xx txStatus must NEVER become terminal unsafe: true');
+  }
+});
+
+test('checkLockChainFinality hardening: maxLookups cap, retryable caps on safeAnchorHeight == null, and coinbase-in-reorg-window refusal', async () => {
+  // (1) Wide fan-out lock with 40 inputs: maxLookups = 5 stops after 5 fetchTxAnchor calls (never 40!)
+  const inputs40 = [];
+  for (let i = 0; i < 40; i++) {
+    inputs40.push({ txid: i.toString(16).padStart(64, 'a'), vout: 0, sequence: FINAL_SEQUENCE });
+  }
+  const wideLock = makeChainTx({ inputs: inputs40 });
+
+  let lookupsAnchored = 0;
+  const rWideAnchored = await checkLockChainFinality(wideLock.txid, {
+    safeAnchorHeight: 142600,
+    maxLookups: 5,
+    fetchTxHex: async (id) => (id === wideLock.txid ? wideLock.hex : null),
+    fetchTxAnchor: async () => {
+      lookupsAnchored++;
+      return { confirmed: true, anchorHeight: 142500, statusKnown: true };
+    },
+  });
+  assert.equal(lookupsAnchored, 5, 'maxLookups must cap fetchTxAnchor calls BEFORE calling fetchTxAnchor on the 6th input');
+  assert.equal(rWideAnchored.ok, false);
+  assert.equal(rWideAnchored.unsafe, true, 'lookup cap overflow with safeAnchorHeight != null is unsafe: true');
+  assert.equal(rWideAnchored.unreadable, false);
+
+  let lookupsZeroConf = 0;
+  const rWideZeroConf = await checkLockChainFinality(wideLock.txid, {
+    safeAnchorHeight: null,
+    maxLookups: 5,
+    fetchTxHex: async (id) => (id === wideLock.txid ? wideLock.hex : null),
+    fetchTxAnchor: async () => {
+      lookupsZeroConf++;
+      return { confirmed: true, anchorHeight: null, statusKnown: true };
+    },
+  });
+  assert.equal(lookupsZeroConf, 5);
+  assert.equal(rWideZeroConf.ok, false);
+  assert.equal(rWideZeroConf.unreadable, true, 'lookup cap overflow with safeAnchorHeight == null is retryable unreadable: true');
+  assert.equal(rWideZeroConf.unsafe, false);
+
+  // (2) maxDepth & maxTxs overflow when safeAnchorHeight == null -> unreadable: true, unsafe: false
+  const t3 = makeChainTx({ inputs: [{ txid: '71'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t2 = makeChainTx({ inputs: [{ txid: t3.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t1 = makeChainTx({ inputs: [{ txid: t2.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const t0 = makeChainTx({ inputs: [{ txid: t1.txid, vout: 0, sequence: FINAL_SEQUENCE }] });
+  const chainMap = new Map([t0, t1, t2, t3].map((x) => [x.txid, x.hex]));
+
+  const rDepthNull = await checkLockChainFinality(t0.txid, {
+    safeAnchorHeight: null,
+    maxDepth: 2,
+    maxTxs: 32,
+    fetchTxHex: async (id) => chainMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: true }),
+  });
+  assert.equal(rDepthNull.ok, false);
+  assert.equal(rDepthNull.unreadable, true, 'maxDepth overflow with safeAnchorHeight == null is retryable unreadable: true');
+  assert.equal(rDepthNull.unsafe, false);
+
+  const rTxsNull = await checkLockChainFinality(t0.txid, {
+    safeAnchorHeight: null,
+    maxDepth: 8,
+    maxTxs: 2,
+    fetchTxHex: async (id) => chainMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: false, anchorHeight: null, statusKnown: true }),
+  });
+  assert.equal(rTxsNull.ok, false);
+  assert.equal(rTxsNull.unreadable, true, 'maxTxs overflow with safeAnchorHeight == null is retryable unreadable: true');
+  assert.equal(rTxsNull.unsafe, false);
+
+  // (3) Coinbase ancestor confirmed at >= safeAnchorHeight -> refused as unsafe: true;
+  //     coinbase ancestor confirmed strictly below safeAnchorHeight -> accepted.
+  const coinbaseParent = makeChainTx({
+    inputs: [{ txid: '00'.repeat(32), vout: 0xffffffff, sequence: FINAL_SEQUENCE }],
+  });
+  const lockFromCoinbase = makeChainTx({
+    inputs: [{ txid: coinbaseParent.txid, vout: 0, sequence: FINAL_SEQUENCE }],
+  });
+  const cbMap = new Map([
+    [coinbaseParent.txid, coinbaseParent.hex],
+    [lockFromCoinbase.txid, lockFromCoinbase.hex],
+  ]);
+
+  const rCbInWindow = await checkLockChainFinality(lockFromCoinbase.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => cbMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 142600, statusKnown: true }),
+  });
+  assert.equal(rCbInWindow.ok, false);
+  assert.equal(rCbInWindow.unsafe, true, 'coinbase ancestor anchored >= safeAnchorHeight must be refused as unsafe: true');
+  assert.equal(rCbInWindow.unreadable, false);
+  assert.match(rCbInWindow.reason, /coinbase/i);
+
+  const rCbSafe = await checkLockChainFinality(lockFromCoinbase.txid, {
+    safeAnchorHeight: 142600,
+    fetchTxHex: async (id) => cbMap.get(id) || null,
+    fetchTxAnchor: async () => ({ confirmed: true, anchorHeight: 142599, statusKnown: true }),
+  });
+  assert.equal(rCbSafe.ok, true, 'coinbase ancestor confirmed strictly below safeAnchorHeight is accepted');
+});
+
+// ===========================================================================
+// Part A.4 — BIP-125 RBF replaceability UI helper & swap review labels
+// ===========================================================================
+test('isTxRbfReplaceable distinguishes BIP-125 replaceable txs from final (non-replaceable) swap locks', () => {
+  assert.equal(isTxRbfReplaceable(FINAL_TX_HEX), false, '0xffffffff input is not RBF-replaceable');
+  assert.equal(isTxRbfReplaceable(NON_RBF_TX_HEX), false, '0xfffffffe input is not RBF-replaceable');
+  assert.equal(isTxRbfReplaceable(RBF_TX_HEX), true, '0xfffffffd input signals BIP-125 RBF');
+
+  const multiFinal = encodeElementsTx({
+    inputs: [
+      { txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE },
+      { txid: '33'.repeat(32), vout: 1, sequence: NON_RBF_SEQUENCE },
+    ],
+  });
+  assert.equal(isTxRbfReplaceable(multiFinal), false, 'all inputs >= 0xfffffffe is not RBF-replaceable');
+
+  const multiOneRbf = encodeElementsTx({
+    inputs: [
+      { txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE },
+      { txid: '33'.repeat(32), vout: 1, sequence: 0xfffffffd },
+    ],
+  });
+  assert.equal(isTxRbfReplaceable(multiOneRbf), true, 'any input < 0xfffffffe makes tx RBF-replaceable');
+
+  const zeroSeq = encodeElementsTx({ inputs: [{ txid: '22'.repeat(32), vout: 0, sequence: 0 }] });
+  assert.equal(isTxRbfReplaceable(zeroSeq), true, 'sequence 0 signals BIP-125 RBF');
+
+  assert.equal(isTxRbfReplaceable(''), false);
+  assert.equal(isTxRbfReplaceable(null), false);
+  assert.equal(isTxRbfReplaceable('not-hex'), false);
+  assert.equal(isTxRbfReplaceable({ inputs: [] }), false);
+
+  // Verify index.html gates Bump fee / Replace on isTxRbfReplaceable in isolated try blocks,
+  // wires anchorHeightOf into initXswap / initXmaker / initSwap, and sets statusKnown on txStatus.
+  const html = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  assert.match(html, /isTxRbfReplaceable/);
+  assert.match(html, /r\.replaceable === true/);
+  assert.doesNotMatch(html, /RBF is on by default \(every send signals it\), so any send is replaceable/);
+  const isolatedRbfBlocks = html.match(/try\{\s*replaceable\s*=\s*isTxRbfReplaceable\(tx\.toString\(\)\);\s*\}catch\{\}/g) || [];
+  assert.equal(isolatedRbfBlocks.length, 2, 'both historyRows() and stuckTx() must isolate isTxRbfReplaceable in its own try/catch');
+  assert.match(html, /initXswap\(\{[\s\S]*?anchorHeightOf,[\s\S]*?\}\);/);
+  assert.match(html, /initXmaker\(\{[\s\S]*?anchorHeightOf,[\s\S]*?\}\);/);
+  assert.match(html, /async txStatus\(txid\)[\s\S]*?statusKnown:\s*false[\s\S]*?statusKnown:\s*true/);
+
+  // Verify swap.js labels pegged-BTC rows clearly, keeps already-paying and already-claiming
+  // records resumable (never terminal 'failed'), verifies held payer-bridge legs before claiming,
+  // and keeps held records resumable on non-unsafe payer-bridge drive errors.
+  const swapSrc = fs.readFileSync(new URL('./swap.js', import.meta.url), 'utf8');
+  const pegLabels = swapSrc.match(/\['Sequentia fill finality'/g) || [];
+  assert.equal(pegLabels.length, 2, 'both pegged-BTC review rows must use the "Sequentia fill finality" label');
+  const payingBranch = swapSrc.match(/if \(b\.kind === 'p2p-buy' && b\.state === 'paying'[\s\S]*?return;\s*\}/);
+  assert.ok(payingBranch, 'found resumeOneSubswap paying recovery branch');
+  assert.doesNotMatch(payingBranch[0], /b\.state\s*=\s*'failed'/, 'resumeOneSubswap must NEVER mark an already-paying record as terminal failed');
+  assert.match(payingBranch[0], /L\.nodeHistory[\s\S]*?lookupPayment/, 'resumeOneSubswap paying branch must wire L.nodeHistory into lookupPayment');
+  const claimingBranch = swapSrc.match(/if \(\(b\.kind === 'p2p-buy' \|\| b\.kind === 'lsp-payer-buy'\) && b\.preimage && b\.leg && b\.leg\.txid\)[\s\S]*?return;\s*\}/);
+  assert.ok(claimingBranch, 'found resumeOneSubswap claiming branch');
+  assert.doesNotMatch(claimingBranch[0], /b\.state\s*=\s*'failed'/, 'resumeOneSubswap claiming branch must NEVER abandon an already-claiming trade');
+  assert.match(claimingBranch[0], /b\.kind === 'lsp-payer-buy' && !b\.claim_attempted/, 'pre-broadcast lsp-payer-buy claiming resume must re-verify finality without flipping to failed');
+  const heldBranch = swapSrc.match(/if \(b\.kind === 'lsp-payer-buy' && b\.preimage && \(b\.job_id \|\| b\.poll\)[\s\S]*?return;\s*\}/);
+  assert.ok(heldBranch, 'found resumeOneSubswap held branch');
+  assert.match(heldBranch[0], /verifySubswapSeqLeg/, 'lsp-payer-buy held resume must verify lock+ancestor finality before entering claiming');
+  assert.match(swapSrc, /b\.preimage && b\.state === 'held' && !unsafeRefusal/, 'driveLspPayerBridge catch must keep held (not pre-payHold confirming) records resumable on non-unsafe errors');
+
+  // Verify xswap.js fetchLegAnchorEvidence rejects orphaned blocks (on_active_chain === false).
+  const xswapSrc = fs.readFileSync(new URL('./xswap.js', import.meta.url), 'utf8');
+  assert.match(xswapSrc, /j && j\.on_active_chain === false/, 'fetchLegAnchorEvidence must reject on_active_chain === false');
+});
+
+test('resumeReversePay recovers settled preimage via read-only lookupPayment even past claim window, and fails closed on unreadable seqTip', async () => {
+  const { resumeReversePay } = await import('./subswap.js');
+  const h256 = (hex) => Buffer.from(sha256(Buffer.from(hex, 'hex'))).toString('hex');
+  let payCalled = 0;
+  let claimedTx = null;
+  const settledPreimage = 'aa'.repeat(32);
+  const settledHash = h256(settledPreimage);
+  const pastRes = await resumeReversePay(
+    { hash_h: settledHash, bolt11: 'lntb1test', asset: 'cc'.repeat(32), leg: { txid: 'dd'.repeat(32), vout: 0, amount: '1000', redeem_script: '51', locktime: 500 } },
+    {
+      lookupPayment: async () => settledPreimage,
+      payInvoice: async () => { payCalled++; return null; },
+      sha256Hex: async (h) => h256(h),
+      seqClaimKey: { secret_hex: '11'.repeat(32) },
+      claimSeq: async () => { claimedTx = 'ee'.repeat(32); return claimedTx; },
+      seqTip: async () => 500, // at/past locktime
+      claimMargin: 120,
+    },
+  );
+  assert.equal(pastRes.ok, true);
+  assert.equal(pastRes.recovered, true);
+  assert.equal(payCalled, 0, 'settled lookupPayment must not invoke payInvoice');
+  assert.equal(claimedTx, 'ee'.repeat(32));
+
+  // Unsettled + unreadable seqTip must fail closed (never invoke payInvoice blindly).
+  let blindPayCalled = 0;
+  const tipErrRes = await resumeReversePay(
+    { hash_h: settledHash, bolt11: 'lntb1test', asset: 'cc'.repeat(32), leg: { txid: 'dd'.repeat(32), vout: 0, amount: '1000', redeem_script: '51', locktime: 500 } },
+    {
+      lookupPayment: async () => null,
+      payInvoice: async () => { blindPayCalled++; return null; },
+      sha256Hex: async (h) => h256(h),
+      seqClaimKey: { secret_hex: '11'.repeat(32) },
+      claimSeq: async () => 'ee'.repeat(32),
+      seqTip: async () => { throw new Error('esplora down'); },
+      claimMargin: 120,
+    },
+  );
+  assert.equal(tipErrRes.ok, false);
+  assert.equal(tipErrRes.recovered, false);
+  assert.equal(blindPayCalled, 0, 'unreadable seqTip must fail closed and not call payInvoice');
+
+  // Unsettled + seqTip returning null (matching production seqTipHeight() on HTTP error)
+  // must NOT coerce null to 0 and must fail closed without calling payInvoice.
+  let nullTipPayCalled = 0;
+  const nullTipRes = await resumeReversePay(
+    { hash_h: settledHash, bolt11: 'lntb1test', asset: 'cc'.repeat(32), leg: { txid: 'dd'.repeat(32), vout: 0, amount: '1000', redeem_script: '51', locktime: 500 } },
+    {
+      lookupPayment: async () => null,
+      payInvoice: async () => { nullTipPayCalled++; return null; },
+      sha256Hex: async (h) => h256(h),
+      seqClaimKey: { secret_hex: '11'.repeat(32) },
+      claimSeq: async () => 'ee'.repeat(32),
+      seqTip: async () => null,
+      claimMargin: 120,
+    },
+  );
+  assert.equal(nullTipRes.ok, false);
+  assert.equal(nullTipRes.recovered, false);
+  assert.equal(nullTipPayCalled, 0, 'null seqTip must not coerce to 0 and must not call payInvoice');
 });

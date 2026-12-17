@@ -1923,7 +1923,7 @@ import { nextReceiveIndex, shownReceiveIndex } from './receive-index.js';
 import { makeReceiveWatch } from './receive-watch.js';
 import { confidentialPlan, ownShare, liveFromRefusal, feeMarginAtoms as confidentialMargin } from './confidential-pay.js';
 import { faucetWalletId, faucetClaimed, faucetLabel, faucetAlreadyPaid, FAUCET_WORDS } from './faucet-wallet.js';
-import { finishNonReplaceablePset } from './swap-lock-finality.js';
+import { finishNonReplaceablePset, isTxRbfReplaceable } from './swap-lock-finality.js';
 import { assetLightningRoute, lightningLimitUsd, receivableAssets, receiveState, receivePlan, statusMovesOn, isRouteRefusal, lnMaxPayment, fitsMax } from './asset-lightning.js';
 import { arkLimits, boardRoom, moveOutAtoms, moveOutSats, moveRetryMs, moveWaits, directUsd, goesToAddress, usdAtoms } from './ark-limits.js';
 import { mountLeafRail, postParams as leafPostParams, offerTtl as leafOfferTtl } from './leaf-rail.js';
@@ -4022,17 +4022,29 @@ const seqLeg = {
       return (value != null && asset) ? { value, asset, spk } : null;   // blinded outputs lack explicit value/asset
     } catch { return null; }
   },
+  async txHex(txid){
+    try {
+      const r = await fetch(`${ESPLORA}/tx/${encodeURIComponent(txid)}/hex`);
+      if (!r.ok) return null;
+      const t = (await r.text()).trim();
+      return t || null;
+    } catch { return null; }
+  },
   // Bind a funding tx to its CONFIRMED block: read /tx/<txid>/status and return { confirmed, block_hash,
   // block_height }. verifySeqLeg / waitAnchorBuried use THIS (never the maker-supplied leg.block_hash) so the
   // anchor depth is computed from the tx's OWN confirmed block — a maker cannot pass a fake/mempool leg with a
   // decoy block_hash. Fails closed (confirmed:false) on any read error or a still-mempool (0-conf) funding.
   async txStatus(txid){
     try {
-      const s = await fetch(`${ESPLORA}/tx/${txid}/status`).then(r=>r.ok?r.json():null);
-      if (!s) return { confirmed: false, block_hash: null, block_height: null };
+      const r = await fetch(`${ESPLORA}/tx/${encodeURIComponent(txid)}/status`);
+      if (!r.ok) return { confirmed: false, block_hash: null, block_height: null, statusKnown: false };
+      const s = await r.json();
+      if (!s || typeof s.confirmed !== 'boolean') {
+        return { confirmed: false, block_hash: null, block_height: null, statusKnown: false };
+      }
       return { confirmed: s.confirmed === true, block_hash: s.block_hash || null,
-        block_height: (s.block_height != null) ? Number(s.block_height) : null };
-    } catch { return { confirmed: false, block_hash: null, block_height: null }; }
+        block_height: (s.block_height != null) ? Number(s.block_height) : null, statusKnown: true };
+    } catch { return { confirmed: false, block_hash: null, block_height: null, statusKnown: false }; }
   },
   // TRUSTLESS preimage read: find the tx that SPENT our funded asset HTLC (the maker's claim) and extract
   // the push whose sha256 equals the hashlock H. This is how the W2 bridged SELL learns P off the chain
@@ -7768,6 +7780,19 @@ function initSwapTab(){
   // ready for the composer to call. It reuses the same helpers, plus the
   // Transaction class (to broadcast the raw SEQ-leg claim), the SEQ esplora base
   // (broadcast fallback), and the btc.js BTC-leg bridge (fund/refund/refundKey).
+  // Resolve a Sequentia block's Bitcoin-anchor height via /anchor/<blockHash>.
+  async function anchorHeightOf(blockHash){
+    if (!blockHash) return null;
+    try {
+      const r = await fetch(location.origin + '/anchor/' + encodeURIComponent(blockHash));
+      if (!r.ok) return null;
+      const a = await r.json();
+      const h = a && a.anchorheight != null ? a.anchorheight : (a && a.anchor_height != null ? a.anchor_height : null);
+      if (typeof h === 'number' && Number.isFinite(h)) return h;
+      if (typeof h === 'string' && h.trim() !== '' && Number.isFinite(Number(h))) return Number(h);
+      return null;
+    } catch { return null; }
+  }
   initXswap({
     // The cross-chain bindings are module-level free functions in the pkg, so
     // they're passed alongside the classes here.
@@ -7785,6 +7810,7 @@ function initSwapTab(){
     btcLeg,                                   // the BTC-leg bridge (testnet4)
     seqLeg,                                   // the SEQ-leg bridge — htlcAddress() lets a stranded
                                               // courier resume find the maker's asset HTLC on-chain
+    anchorHeightOf,                           // /anchor/<blockhash> lookup for confirmed ancestor finality
     SEQ_ESPLORA: ESPLORA,                     // Sequentia esplora for the claim broadcast
     onExit: () => renderSwap(),               // no swap left -> back to the composer (single entry point)
     notice: (msg) => swapNotice(msg),
@@ -7823,7 +7849,7 @@ function initSwapTab(){
     wasm: { buildSeqHtlcRedeemScript },
     SEQOB: (typeof window!=='undefined' && window.SEQ_SEQOB_URL) || (location.origin + '/seqob'),
     get addrIndex(){ return addrIndex; },
-    btcLeg, seqLeg,
+    btcLeg, seqLeg, anchorHeightOf,
   });
   // The symmetric Pay -> Receive composer (the single swap entry point). It
   // discovers same-chain markets itself, and reaches the cross-chain wizard
@@ -8000,6 +8026,7 @@ function initSwapTab(){
     // The SEQ-leg HTLC bridge (fund/waitConf/refundKey/refund) — the bridged SELL funds + (on a stall)
     // refunds its asset leg through this, identical to the native cross-chain reverse flow.
     seqLeg,
+    anchorHeightOf,
     get wollet(){ return wollet; }, get signer(){ return signer; },
     get network(){ return network; }, get client(){ return client; },
     get POLICY(){ return POLICY; }, get POLICY_HEX(){ return POLICY_HEX; },
@@ -11650,11 +11677,15 @@ function historyRows(){
     const delta=t.balance().toJSON();
     // The fee this transaction paid and in which asset (Sequentia's fee can be any priced asset):
     // read from its fee output, trying the assets it moved first.
-    let fee=null;
-    try{
-      const tx=t.tx();
-      for(const h of [...Object.keys(delta), POLICY_HEX]){ const f=tx.fee(new AssetId(h)); if(f>0n){ fee={ hex:h, atoms:f.toString() }; break; } }
-    }catch{}
+    let fee=null, replaceable=false;
+    let tx=null;
+    try{ tx=t.tx(); }catch{}
+    if(tx){
+      try{
+        for(const h of [...Object.keys(delta), POLICY_HEX]){ const f=tx.fee(new AssetId(h)); if(f>0n){ fee={ hex:h, atoms:f.toString() }; break; } }
+      }catch{}
+      try{ replaceable = isTxRbfReplaceable(tx.toString()); }catch{}
+    }
     // What moved, without the fee: when this wallet paid the fee, its delta in the fee asset includes it.
     const moved={};
     for(const [h,v] of Object.entries(delta)) moved[h]=BigInt(v);
@@ -11673,7 +11704,7 @@ function historyRows(){
     if(wePaid && !legs.length) type='self';   // only the fee left: a payment to this wallet itself
     if(type==='unknown' && isSwapLegs(legs)) type='swap';
     const main = legs[0] || (fee ? { hex:fee.hex, atoms:'-'+fee.atoms } : { hex:POLICY_HEX, atoms:'0' });
-    return { txid, height:heightOf(t)||0, ts:t.timestamp()||(seen[txid]||[])[1]||0, type, hex:main.hex, atoms:main.atoms, legs, fee: wePaid ? fee : null };
+    return { txid, height:heightOf(t)||0, ts:t.timestamp()||(seen[txid]||[])[1]||0, type, hex:main.hex, atoms:main.atoms, legs, fee: wePaid ? fee : null, replaceable };
   });
 }
 // Which History rows are fills of one order. A trade the swap logged with several transactions is
@@ -11932,7 +11963,7 @@ function renderHistory(){
     else if(live && !r.height && !replaced && !spedUp.has(txid) && (type==='outgoing' || type==='incoming' || type==='self')){
       const acts=el('div','row'); acts.style.cssText='gap:6px;margin-top:6px;flex-wrap:wrap';
       const mk=(label,fn)=>{ const x=el('button','ghost',label); x.style.cssText='padding:4px 10px;font-size:12px'; x.onclick=fn; return x; };
-      if(type==='outgoing' || type==='self'){
+      if((type==='outgoing' || type==='self') && r.replaceable === true){
         acts.appendChild(mk('Bump fee', ()=>bumpFeeDialog(txid)));   // RBF: same payment, higher fee
         acts.appendChild(mk('Replace…', ()=>replaceDialog(txid)));   // RBF: same inputs, new outputs
       }
@@ -12207,7 +12238,9 @@ function keepBtcRows(rows){
 //    miner evaluates as a package) and pays a HIGH child fee funded from the wallet in a
 //    producer-accepted asset (default tSEQ) — NOT confined to the pinned output's asset. For a
 //    parent stuck on too low a fee; CPFP can't rescue a wrong-fee-asset stranding (use Replace).
-// RBF is on by default (every send signals it), so any send is replaceable.
+// Standard wallet sends signal BIP-125 RBF by default, while non-replaceable transactions
+// (such as final swap locks with every input sequence >= 0xfffffffe) hide Bump fee / Replace
+// and use Speed up (CPFP) instead.
 // Add one recipient to a builder, mirroring buildSendPset's blinded/explicit + policy/asset handling.
 function addOneRecipient(b, addrStr, assetHex, amtStr){
   const a=new Address(addrStr);
@@ -12227,16 +12260,20 @@ function stuckTx(txid){
   const T = 10000;
   let vsize = 250;
   try{ vsize = Math.max(60, (wollet.cpfpSuggestedFeerate(new Txid(txid), T) / T - 1) * 1100); }catch{}
-  let feeHex = null, feeAtoms = 0n;
-  try{
-    const tx = t.tx();
-    for(const h of Object.keys(feeRates).filter(k => /^[0-9a-f]{64}$/.test(k)).concat([POLICY_HEX])){
-      const f = tx.fee(new AssetId(h)); if(f > 0n){ feeHex = h; feeAtoms = f; break; }
-    }
-    if(!feeHex) for(const h of Object.keys(balObj())){ const f = tx.fee(new AssetId(h)); if(f > 0n){ feeHex = h; feeAtoms = f; break; } }
-  }catch{}
+  let feeHex = null, feeAtoms = 0n, replaceable = false;
+  let tx = null;
+  try{ tx = t.tx(); }catch{}
+  if(tx){
+    try{
+      for(const h of Object.keys(feeRates).filter(k => /^[0-9a-f]{64}$/.test(k)).concat([POLICY_HEX])){
+        const f = tx.fee(new AssetId(h)); if(f > 0n){ feeHex = h; feeAtoms = f; break; }
+      }
+      if(!feeHex) for(const h of Object.keys(balObj())){ const f = tx.fee(new AssetId(h)); if(f > 0n){ feeHex = h; feeAtoms = f; break; } }
+    }catch{}
+    try{ replaceable = isTxRbfReplaceable(tx.toString()); }catch{}
+  }
   const priced = feeHex && feeRateEntry(feeHex) && feeRateEntry(feeHex).rate > 0;
-  return { vsize, feeHex, feeAtoms, priced, feeRef: priced ? refAtomsOf(feeHex, feeAtoms) : 0 };
+  return { vsize, feeHex, feeAtoms, priced, feeRef: priced ? refAtomsOf(feeHex, feeAtoms) : 0, replaceable };
 }
 // Assets this wallet can pay a rescue fee in: held, above zero, and priced by the network. Most
 // valuable holding first; no asset is listed ahead of the others for what it is.
@@ -12310,6 +12347,7 @@ function replaceDialog(txid){ return rbfDialog(txid, true); }
 // it replaces, and the dialog says what both pay.
 function rbfDialog(txid, replace){
   let stuck; try{ stuck = stuckTx(txid); }catch(e){ toast(prettyErr(e)); return; }
+  if(!stuck.replaceable){ toast('This transaction does not signal replace-by-fee; use Speed up (CPFP) instead.'); return; }
   const m = el('div','modal'), c = el('div','card');
   c.appendChild(el('label','lbl', replace ? 'Replace transaction (RBF)' : 'Replace with a higher fee (RBF)'));
   c.appendChild(el('div','sub', replace
@@ -12403,7 +12441,9 @@ function cpfpDialog(txid){
   c.appendChild(el('div','sub','Sends a small transaction to yourself that spends this one and pays a higher fee, so a producer takes both together.'));
   if(stuck.feeHex && !stuck.priced) c.appendChild(el('div','sub', stuckLine(stuck, 'The stuck transaction')));
   if(stuck.feeHex && !stuck.priced){
-    c.appendChild(el('div','err','It pays its fee in an asset no producer prices, so no child can make it worth mining. Use Replace and pay the fee in another asset.'));
+    c.appendChild(el('div','err', stuck.replaceable
+      ? 'It pays its fee in an asset no producer prices, so no child can make it worth mining. Use Replace and pay the fee in another asset.'
+      : 'It pays its fee in an asset no producer prices, so no child can make it worth mining, and this transaction does not signal replace-by-fee.'));
   }
   let fee;
   try{

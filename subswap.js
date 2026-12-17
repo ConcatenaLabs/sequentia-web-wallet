@@ -52,6 +52,7 @@ import { chooseSettlementPath, planSettlement } from './tooling/lsp/settlement-r
 import { matchFromTake, makerRailsFromOffer, crossingShapeSupported } from './tooling/lsp/bridge-driver.mjs';
 import { requiredTakerHold, HOLD_LIFE_DEFAULTS } from './tooling/lsp/leg-bridge.mjs';
 import { bolt11AmountMsat, bolt11PaymentHash, bolt11MinFinalCltv, bolt11Asset } from './bolt11.js';
+import { checkLockChainFinality } from './swap-lock-finality.js';
 export { bolt11AmountMsat, bolt11PaymentHash, bolt11MinFinalCltv, bolt11Asset };
 
 // DEFAULT_NODE_MAX_CLTV — the CLN default --max-cltv-expiry (blocks). Our OWN hosted BTC-LN node cannot route a
@@ -263,6 +264,12 @@ export function walkBook({ offers, want, side } = {}) {
   return out;
 }
 
+function parseFiniteAnchorHeight(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
 // resolveConfirmedBlock — bind a funding tx to its CONFIRMED block via the ACTUAL txid's status
 // (deps.txStatus -> esplora /tx/<txid>/status), NEVER the maker-supplied leg.block_hash. Returns
 // { confirmed, block_hash }. Fails CLOSED (confirmed:false) when txStatus is unwired or the tx is still in
@@ -270,7 +277,7 @@ export function walkBook({ offers, want, side } = {}) {
 async function resolveConfirmedBlock(txid, deps) {
   if (!txid || !deps || typeof deps.txStatus !== 'function') return { confirmed: false, block_hash: null };
   let st = null; try { st = await deps.txStatus(txid); } catch { st = null; }
-  if (!st || st.confirmed !== true) return { confirmed: false, block_hash: null };
+  if (!st || st.statusKnown === false || st.confirmed !== true) return { confirmed: false, block_hash: null };
   const bh = st.block_hash || st.blockhash || null;
   return { confirmed: !!bh, block_hash: bh };
 }
@@ -295,13 +302,14 @@ export async function waitAnchorBuried({ txid, blockHash, minAnchorDepth, legAto
     let v;
     if (zeroConfFront) {
       v = anchorDepthVerdict({ anchorHeight: null, btcTip: null, minAnchorDepth, legAtoms, max0ConfAtoms });
+      if (v.ok) { v.anchorHeight = null; v.zeroConfFront = true; }
     } else {
       const cb = await resolveConfirmedBlock(txid, deps);
       if (cb.confirmed && cb.block_hash) {
-        let ah = null; try { ah = await deps.anchorHeightOf(cb.block_hash); } catch { ah = null; }
+        let ah = null; try { ah = parseFiniteAnchorHeight(await deps.anchorHeightOf(cb.block_hash)); } catch { ah = null; }
         let tip = null; try { tip = await deps.btcTip(); } catch { tip = null; }
         v = anchorDepthVerdict({ anchorHeight: ah, btcTip: tip, minAnchorDepth, legAtoms, max0ConfAtoms });
-        if (v.ok) v.boundBlock = cb.block_hash;
+        if (v.ok) { v.boundBlock = cb.block_hash; v.anchorHeight = ah; v.zeroConfFront = false; }
       } else {
         v = { ok: false, depth: -1, reason: 'the asset HTLC funding tx is not confirmed on Sequentia yet (0-conf; waiting)' };
       }
@@ -425,19 +433,127 @@ export function anchorDepthVerdict({ anchorHeight, btcTip, minAnchorDepth, legAt
   return { ok: true, depth, reason: `asset HTLC anchor-buried (depth ${depth} >= ${min})` };
 }
 
+// checkSubswapLockFinality — run recursive parent-chain finality verification on the
+// counterparty's Sequentia lock transaction using injected deps.
+async function checkSubswapLockFinality(txid, deps, safeAnchorHeight = null) {
+  const fetchTxHex = deps && (typeof deps.fetchTxHex === 'function'
+    ? deps.fetchTxHex
+    : (typeof deps.txHex === 'function' ? deps.txHex : null));
+  if (!fetchTxHex) {
+    return { ok: false, unsafe: false, unreadable: true, reason: 'lock transaction hex reader is not wired' };
+  }
+  const fetchTxAnchor = (deps && typeof deps.fetchTxAnchor === 'function')
+    ? deps.fetchTxAnchor
+    : async (id) => {
+        if (!deps || typeof deps.txStatus !== 'function') {
+          return { confirmed: false, anchorHeight: null, statusKnown: false };
+        }
+        let st = null;
+        try { st = await deps.txStatus(id); } catch { st = null; }
+        if (!st || typeof st !== 'object' || st.statusKnown === false || typeof st.confirmed !== 'boolean') {
+          return { confirmed: false, anchorHeight: null, statusKnown: false };
+        }
+        if (!st.confirmed) {
+          return { confirmed: false, anchorHeight: null, statusKnown: true };
+        }
+        if (safeAnchorHeight == null) {
+          return { confirmed: true, anchorHeight: null, statusKnown: true };
+        }
+        const bh = st.block_hash || st.blockhash || null;
+        if (!bh || typeof deps.anchorHeightOf !== 'function') {
+          return { confirmed: true, anchorHeight: null, statusKnown: false };
+        }
+        let ah = null;
+        try { ah = parseFiniteAnchorHeight(await deps.anchorHeightOf(bh)); } catch { ah = null; }
+        if (ah == null) {
+          return { confirmed: true, anchorHeight: null, statusKnown: false };
+        }
+        return { confirmed: true, anchorHeight: ah, statusKnown: true };
+      };
+  return await checkLockChainFinality(txid, {
+    safeAnchorHeight,
+    fetchTxHex,
+    fetchTxAnchor,
+  });
+}
+
+// verifyConfirmedLockFinality — verify the lock's confirmed block + anchor depth, then run
+// checkLockChainFinality with safeAnchorHeight = lockAnchorHeight (when confirmed; null only when
+// bounded 0-conf fronting is explicitly active). Walks any ancestor confirmed at >= lockAnchorHeight
+// so a parent confirmed in the same block or an anchor-exposed block cannot evade finality checks.
+export async function verifyConfirmedLockFinality(leg, {
+  minAnchorDepth = 0, max0ConfAtoms = 0, safeAnchorHeight = null,
+} = {}, deps) {
+  if (!leg || !leg.txid) {
+    return { ok: false, unsafe: false, unreadable: true, reason: 'asset leg has no funding outpoint' };
+  }
+  const cap = Number(max0ConfAtoms || 0);
+  const zeroConfFront = cap > 0 && leg.amount != null && _big(leg.amount) <= _big(cap);
+  let anchor;
+  let effectiveSafeAnchorHeight = safeAnchorHeight;
+  if (zeroConfFront) {
+    anchor = anchorDepthVerdict({ anchorHeight: null, btcTip: null, minAnchorDepth, legAtoms: leg.amount, max0ConfAtoms });
+    anchor.anchorHeight = null;
+    anchor.zeroConfFront = true;
+    if (!anchor.ok) return { ok: false, reason: anchor.reason, anchor };
+  } else {
+    const cb = await resolveConfirmedBlock(leg.txid, deps);
+    if (!cb.confirmed || !cb.block_hash) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        reason: 'the asset HTLC funding tx is not confirmed on Sequentia (or its block cannot be bound to the txid) — refusing a 0-conf / unbindable leg',
+        anchor: { ok: false, depth: -1, reason: 'funding tx unconfirmed / txid->block unbound' },
+      };
+    }
+    let anchorHeight = null;
+    try { anchorHeight = parseFiniteAnchorHeight(await deps.anchorHeightOf(cb.block_hash)); } catch { anchorHeight = null; }
+    let tip = null;
+    try { tip = await deps.btcTip(); } catch { tip = null; }
+    anchor = anchorDepthVerdict({ anchorHeight, btcTip: tip, minAnchorDepth, legAtoms: leg.amount, max0ConfAtoms });
+    if (!anchor.ok) return { ok: false, reason: anchor.reason, anchor };
+    anchor.boundBlock = cb.block_hash;
+    anchor.anchorHeight = anchorHeight;
+    anchor.zeroConfFront = false;
+    if (effectiveSafeAnchorHeight == null) {
+      if (anchorHeight == null) {
+        return {
+          ok: false,
+          unsafe: false,
+          unreadable: true,
+          reason: 'could not read anchor height for confirmed lock block ' + cb.block_hash,
+          anchor,
+        };
+      }
+      effectiveSafeAnchorHeight = anchorHeight;
+    }
+  }
+  const fin = await checkSubswapLockFinality(leg.txid, deps, effectiveSafeAnchorHeight);
+  if (!fin.ok) {
+    if (fin.unsafe) {
+      return { ok: false, unsafe: true, unreadable: false, reason: 'counterparty lock refused (finality check failed): ' + fin.reason, finality: fin, anchor };
+    }
+    return { ok: false, unsafe: false, unreadable: true, reason: 'could not read counterparty lock finality yet: ' + fin.reason, finality: fin, anchor };
+  }
+  return { ok: true, anchor, finality: fin };
+}
+
 // verifySeqLeg — compose ALL the checks with real I/O (deps). This is the single
 // fund-safety gate the taker runs on the counterparty's on-chain asset HTLC BEFORE its
 // irreversible act. It rebuilds + byte-checks the redeem, binds the leg to the offer,
-// reads the funding output on-chain (asset/amount/P2SH), and (unless skipAnchor) runs
-// the anchor-depth gate. Returns { ok, reason, redeem, leg, anchor } — throws never;
+// reads the funding output on-chain (asset/amount/P2SH), runs the anchor-depth gate
+// (unless skipAnchor), and verifies lock + ancestor finality against safeAnchorHeight =
+// lockAnchorHeight (when confirmed; null only when skipAnchor or explicit 0-conf fronting).
+// Returns { ok, reason, redeem, leg, anchor, unsafe?, unreadable? } — throws never;
 // the caller decides how to surface a failure (and MUST NOT pay/claim on !ok).
 //
-// deps: { buildRedeem, htlcSpkHex, readOutput, txStatus, anchorHeightOf, btcTip }
-//   txStatus(txid) -> { confirmed, block_hash } binds the anchor block to the ACTUAL funding txid (never the
-//   maker-supplied leg.block_hash); the anchor gate fails closed unless the tx is CONFIRMED.
+// deps: { buildRedeem, htlcSpkHex, readOutput, fetchTxHex, fetchTxAnchor?, txStatus, anchorHeightOf, btcTip }
+//   txStatus(txid) -> { confirmed, block_hash, statusKnown? } binds the anchor block to the ACTUAL funding txid
+//   (never the maker-supplied leg.block_hash); the anchor gate fails closed unless the tx is CONFIRMED.
 export async function verifySeqLeg({
   hashH, myClaimPub, makerRefundPub, leg, expectAsset, expectAtoms, expectLocktime,
-  minAnchorDepth, max0ConfAtoms, skipAnchor = false,
+  minAnchorDepth, max0ConfAtoms, skipAnchor = false, safeAnchorHeight = null,
 }, deps) {
   // 1. Rebuild + byte-check the redeem (proves claim=my key on H).
   const r = rebuildAndCheckRedeem({ hashH, myClaimPub, makerRefundPub, locktime: leg && leg.locktime, providedScript: leg && leg.redeem_script }, deps.buildRedeem);
@@ -451,28 +567,24 @@ export async function verifySeqLeg({
   const expectSpkHex = (typeof deps.htlcSpkHex === 'function') ? (() => { try { return deps.htlcSpkHex(r.redeem); } catch { return null; } })() : null;
   const f = checkFundingOutput({ output: output && { ...output, spk: output.spk }, expectSpkHex, expectAtoms, expectAsset });
   if (!f.ok) return { ok: false, reason: f.reason };
-  // 4. Anchor-depth gate (the ONLY step that can be skipped, and only for a 0-conf front). CONFIRMED-FUNDING +
-  //    TXID-BOUND BLOCK: require the funding tx be CONFIRMED and derive the anchor block from the ACTUAL txid's
-  //    OWN confirmed block (deps.txStatus), NEVER the maker-supplied leg.block_hash — so a maker cannot pass a
-  //    fake/mempool leg with a deeply-buried decoy block. FAIL CLOSED on unconfirmed / txid->block unbindable.
+  // 4. Anchor-depth gate + lock/ancestor finality gate.
+  //    When skipAnchor is true, run an early finality check with the caller-supplied safeAnchorHeight
+  //    (typically null; drivers re-run finality with safeAnchorHeight = lockAnchorHeight after
+  //    waitAnchorBuried confirms the lock). When skipAnchor is false, resolve the lock's confirmed
+  //    anchor height first and pass safeAnchorHeight = lockAnchorHeight into checkLockChainFinality.
   let anchor = { ok: true, depth: null, skipped: true, reason: 'anchor gate skipped by caller' };
-  if (!skipAnchor) {
-    const cap = Number(max0ConfAtoms || 0);
-    const zeroConfFront = cap > 0 && leg && leg.amount != null && _big(leg.amount) <= _big(cap);
-    if (zeroConfFront) {
-      anchor = anchorDepthVerdict({ anchorHeight: null, btcTip: null, minAnchorDepth, legAtoms: leg.amount, max0ConfAtoms });
-    } else {
-      const cb = await resolveConfirmedBlock(leg && leg.txid, deps);
-      if (!cb.confirmed || !cb.block_hash)
-        return { ok: false, reason: 'the asset HTLC funding tx is not confirmed on Sequentia (or its block cannot be bound to the txid) — refusing a 0-conf / unbindable leg', anchor: { ok: false, depth: -1, reason: 'funding tx unconfirmed / txid->block unbound' } };
-      let anchorHeight = null;
-      try { anchorHeight = await deps.anchorHeightOf(cb.block_hash); } catch { anchorHeight = null; }
-      let tip = null;
-      try { tip = await deps.btcTip(); } catch { tip = null; }
-      anchor = anchorDepthVerdict({ anchorHeight, btcTip: tip, minAnchorDepth, legAtoms: leg.amount, max0ConfAtoms });
-      if (anchor.ok) anchor.boundBlock = cb.block_hash;
+  if (skipAnchor) {
+    const fin = await checkSubswapLockFinality(leg.txid, deps, safeAnchorHeight);
+    if (!fin.ok) {
+      if (fin.unsafe) {
+        return { ok: false, unsafe: true, unreadable: false, reason: 'counterparty lock refused (finality check failed): ' + fin.reason, finality: fin };
+      }
+      return { ok: false, unsafe: false, unreadable: true, reason: 'could not read counterparty lock finality yet: ' + fin.reason, finality: fin };
     }
-    if (!anchor.ok) return { ok: false, reason: anchor.reason, anchor };
+  } else {
+    const cf = await verifyConfirmedLockFinality(leg, { minAnchorDepth, max0ConfAtoms, safeAnchorHeight }, deps);
+    if (!cf.ok) return cf;
+    anchor = cf.anchor;
   }
   return { ok: true, reason: 'asset HTLC verified + anchor-gated', redeem: r.redeem, leg, anchor };
 }
@@ -546,6 +658,18 @@ function wireSeqAmount(atoms){
   return n;
 }
 
+async function readSeqTip(deps) {
+  if (!deps || typeof deps.seqTip !== 'function') return null;
+  try {
+    const raw = await deps.seqTip();
+    if (raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runTakerReverseSubmarine(deps) {
   const log = deps.log || (() => {});
   const nap = deps.sleep || _sleep;
@@ -585,13 +709,24 @@ export async function runTakerReverseSubmarine(deps) {
     if (!leg || !locked.bolt11) { await session.fail('MISSING_LEG', 'asset leg + bolt11 required'); throw new Error('reverse submarine: maker sent no asset leg / bolt11'); }
 
     // 2. VERIFY the asset HTLC binds MY claim key on H (redeem byte-check + asset/amount/locktime + the on-chain
-    //    funding output pays the HTLC P2SH). skipAnchor here — the anchor gate is a POLL below (step 4).
-    const v = await verifySeqLeg({
-      hashH: locked.hash_h, myClaimPub: claimPub, makerRefundPub: locked.maker_refund_pub, leg,
-      expectAsset: deps.expect.asset, expectAtoms: deps.expect.atoms, expectLocktime: locked.seq_locktime,
-      minAnchorDepth: deps.minAnchorDepth, max0ConfAtoms: deps.max0ConfAtoms, skipAnchor: true,
-    }, deps);
-    if (!v.ok) { await session.fail('SEQ_LEG_INVALID', v.reason); throw new Error('reverse submarine: ' + v.reason); }
+    //    funding output pays the HTLC P2SH + lock/ancestor finality). skipAnchor here — the anchor gate is a POLL
+    //    below (step 4). Transient finality read errors (v.unreadable) retry until verifyDeadline instead of
+    //    permanently aborting; terminal policy refusals (v.unsafe) and leg mismatches abort immediately.
+    let v = null;
+    const verifyDeadline = Date.now() + (Number(deps.anchorWaitMs) || 20 * 60 * 1000);
+    const verifyPollMs = Number(deps.anchorPollMs) || 4000;
+    for (;;) {
+      v = await verifySeqLeg({
+        hashH: locked.hash_h, myClaimPub: claimPub, makerRefundPub: locked.maker_refund_pub, leg,
+        expectAsset: deps.expect.asset, expectAtoms: deps.expect.atoms, expectLocktime: locked.seq_locktime,
+        minAnchorDepth: deps.minAnchorDepth, max0ConfAtoms: deps.max0ConfAtoms, skipAnchor: true,
+      }, deps);
+      if (v.ok) break;
+      if (v.unsafe) { await session.fail('SEQ_LEG_NOT_FINAL', v.reason); throw new Error('reverse submarine: ' + v.reason); }
+      if (!v.unreadable) { await session.fail('SEQ_LEG_INVALID', v.reason); throw new Error('reverse submarine: ' + v.reason); }
+      if (Date.now() > verifyDeadline) { await session.fail('SEQ_LEG_UNREADABLE', v.reason); throw new Error('reverse submarine: ' + v.reason); }
+      await nap(verifyPollMs);
+    }
     if (deps.onVerified) { try { deps.onVerified(v); } catch {} }
 
     // 3. SEQ CLAIM WINDOW (P2, mirror of runTakerSubmarine's minSeqClaimWindow): the asset HTLC's T_seq MUST
@@ -599,8 +734,8 @@ export async function runTakerReverseSubmarine(deps) {
     //    window is already too small (a maker could otherwise refund the asset out from under a paid taker).
     const seqLt = Number(locked.seq_locktime);
     const claimMargin = Number(deps.claimMargin || 120);
-    let seqTip1 = null; try { seqTip1 = Number(await deps.seqTip()); } catch { seqTip1 = null; }
-    if (seqTip1 == null || !Number.isFinite(seqTip1)) { await session.fail('SEQ_TIP_UNREADABLE', 'seq tip'); throw new Error('reverse submarine: the Sequentia tip is unreadable (cannot gate the claim window; failing closed)'); }
+    const seqTip1 = await readSeqTip(deps);
+    if (seqTip1 == null) { await session.fail('SEQ_TIP_UNREADABLE', 'seq tip'); throw new Error('reverse submarine: the Sequentia tip is unreadable (cannot gate the claim window; failing closed)'); }
     if (!(seqLt > seqTip1 + claimMargin)) { await session.fail('BAD_LOCKTIME', 'seq_locktime leaves too small a claim window'); throw new Error(`reverse submarine: seq_locktime ${seqLt} vs tip ${seqTip1} leaves < ${claimMargin}-block claim window`); }
 
     // 4. ANCHOR GATE (P1): POLL until the asset HTLC funding block is Bitcoin-anchor-buried >= min_anchor_depth
@@ -613,6 +748,43 @@ export async function runTakerReverseSubmarine(deps) {
     const anchor = await waitAnchorBuried({ txid: leg.txid, blockHash: leg.block_hash, minAnchorDepth: deps.minAnchorDepth,
       legAtoms: leg.amount, max0ConfAtoms: deps.max0ConfAtoms, deadlineMs: deps.anchorWaitMs, pollMs: deps.anchorPollMs }, deps, nap);
     if (!anchor.ok) { await session.fail('ANCHOR_TIMEOUT', anchor.reason); throw new Error('reverse submarine: ' + anchor.reason); }
+
+    // 4b. POST-ANCHOR FINALITY GATE: run checkLockChainFinality with safeAnchorHeight = lockAnchorHeight
+    //     now that L's confirmed block and Bitcoin anchor height are known (or null only when bounded
+    //     0-conf fronting is explicitly active). Any ancestor confirmed at >= lockAnchorHeight is walked
+    //     and verified final before paying the irreversible Lightning invoice.
+    const postFinDeadline = Date.now() + (Number(deps.anchorWaitMs) || 20 * 60 * 1000);
+    for (;;) {
+      let lockSafeAnchor = null;
+      let postFin = null;
+      if (!anchor.zeroConfFront) {
+        let ah = parseFiniteAnchorHeight(anchor.anchorHeight);
+        if (ah == null) {
+          const cb = await resolveConfirmedBlock(leg.txid, deps);
+          if (cb.confirmed && cb.block_hash && typeof deps.anchorHeightOf === 'function') {
+            try { ah = parseFiniteAnchorHeight(await deps.anchorHeightOf(cb.block_hash)); } catch { ah = null; }
+          }
+        }
+        if (ah == null) {
+          postFin = { ok: false, unsafe: false, unreadable: true, reason: 'could not read anchor height for confirmed lock transaction' };
+        } else {
+          lockSafeAnchor = ah;
+        }
+      }
+      if (!postFin) {
+        postFin = await checkSubswapLockFinality(leg.txid, deps, lockSafeAnchor);
+      }
+      if (postFin.ok) break;
+      if (postFin.unsafe) {
+        await session.fail('SEQ_LEG_NOT_FINAL', postFin.reason);
+        throw new Error('reverse submarine: counterparty lock refused (finality check failed): ' + postFin.reason);
+      }
+      if (Date.now() > postFinDeadline) {
+        await session.fail('SEQ_LEG_UNREADABLE', postFin.reason);
+        throw new Error('reverse submarine: could not read counterparty lock finality yet: ' + postFin.reason);
+      }
+      await nap(verifyPollMs);
+    }
 
     // 5. PAYMENT-HASH gate (mirror of clnLNLeg.Pay(bolt11, wantHash)): decode the invoice and REQUIRE its
     //    payment_hash === H BEFORE paying. Paying an invoice whose hash != H yields a preimage that opens
@@ -631,8 +803,8 @@ export async function runTakerReverseSubmarine(deps) {
     }
     // 7. RE-CHECK the claim window immediately before the irreversible pay (the tip may have advanced during
     //    the anchor poll; never pay into a window that has since closed).
-    let seqTip2 = null; try { seqTip2 = Number(await deps.seqTip()); } catch { seqTip2 = null; }
-    if (seqTip2 == null || !Number.isFinite(seqTip2) || !(seqLt > seqTip2 + claimMargin)) {
+    const seqTip2 = await readSeqTip(deps);
+    if (seqTip2 == null || !(seqLt > seqTip2 + claimMargin)) {
       await session.fail('BAD_LOCKTIME', 'seq claim window closed before pay');
       throw new Error(`reverse submarine: the claim window closed before paying (seq_locktime ${seqLt} vs tip ${seqTip2}) — NOT paying`);
     }
@@ -716,9 +888,9 @@ export async function claimReverseSeqLeg(rec, deps) {
     // locktime must therefore REFUSE, never fall through to an ungated claim.
     const lt = Number(leg.locktime);
     if (leg.locktime == null || !Number.isFinite(lt)) throw new Error('claimReverseSeqLeg: the leg has no readable timeout - failing closed on the claim window (never reveal the secret without a known claim window)');
-    let tip = null; try { tip = Number(await deps.seqTip()); } catch { tip = null; }
+    const tip = await readSeqTip(deps);
     const margin = Number(deps.claimMargin || 120);
-    if (tip == null || !Number.isFinite(tip)) throw new Error('claimReverseSeqLeg: the Sequentia tip is unreadable - failing closed on the claim window (never reveal the secret without time to claim)');
+    if (tip == null) throw new Error('claimReverseSeqLeg: the Sequentia tip is unreadable - failing closed on the claim window (never reveal the secret without time to claim)');
     if (!(lt > tip + margin)) throw new Error(`claimReverseSeqLeg: seq_locktime ${leg.locktime} vs tip ${tip} leaves < ${margin}-block claim window - NOT claiming (revealing the secret now risks a refund-race loss)`);
   }
   const txid = await deps.claimSeq({ txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset_id: rec.asset || leg.asset,
@@ -737,15 +909,30 @@ export async function claimReverseSeqLeg(rec, deps) {
 // deps: { payInvoice(bolt11)->preimageHex|null, sha256Hex?, seqClaimKey:{secret_hex}, claimSeq, seqTip?, claimMargin?, onClaimed? }
 export async function resumeReversePay(rec, deps) {
   if (!rec || !rec.leg || !rec.leg.txid || !rec.bolt11 || !_hex64(rec.hash_h)) throw new Error('resumeReversePay: need a persisted leg + bolt11 + H');
-  // Claim-window safety: only (re)drive the payment while the asset HTLC is still ours to claim.
-  if (rec.leg.locktime != null && typeof deps.seqTip === 'function') {
-    let tip = null; try { tip = Number(await deps.seqTip()); } catch { tip = null; }
-    const margin = Number(deps.claimMargin || 120);
-    if (tip != null && Number.isFinite(tip) && !(Number(rec.leg.locktime) > tip + margin))
-      return { ok: false, recovered: false, reason: 'the claim window has closed; NOT re-paying (no loss)' };
-  }
+  const wantHash = String(rec.hash_h).toLowerCase();
+  // Read-only settled-payment lookup (when available): if the original payInvoice already settled before
+  // the crash, recover the cached preimage and claim even if the claim window has narrowed, without ever
+  // initiating a brand-new payment into a closing window.
   let preimage = null;
-  try { preimage = await deps.payInvoice(rec.bolt11, { wantHash: String(rec.hash_h).toLowerCase() }); } catch { preimage = null; }   // idempotent: cached P if already settled
+  if (typeof deps.lookupPayment === 'function') {
+    try { preimage = await deps.lookupPayment(wantHash, rec.bolt11); } catch { preimage = null; }
+  }
+  if (!preimage || !_hex64(String(preimage).toLowerCase())) {
+    // Claim-window safety: only (re)drive payInvoice while the asset HTLC is still ours to claim.
+    // Fail closed if seqTip is unreadable or non-finite so we never initiate a fresh payment blindly.
+    if (rec.leg.locktime != null && typeof deps.seqTip === 'function') {
+      const tip = await readSeqTip(deps);
+      const margin = Number(deps.claimMargin || 120);
+      if (tip == null)
+        return { ok: false, recovered: false, reason: 'Sequentia tip is unreadable; deferring payment retry' };
+      if (!(Number(rec.leg.locktime) > tip + margin))
+        return { ok: false, recovered: false, reason: 'the claim window has closed; NOT re-paying (no loss)' };
+    }
+    // Already in 'paying' (persisted strictly AFTER pre-pay finality + anchor gates passed): proceed
+    // directly to idempotent payInvoice to recover any settled preimage and claim the asset — never gate
+    // recovery of an already-'paying' trade behind finality/anchor refusals.
+    try { preimage = await deps.payInvoice(rec.bolt11, { wantHash }); } catch { preimage = null; }   // idempotent: cached P if already settled
+  }
   if (!preimage || !_hex64(String(preimage).toLowerCase())) return { ok: false, recovered: false, reason: 'the BTC-LN payment has not settled yet — keep resumable' };
   preimage = String(preimage).toLowerCase();
   if (deps.sha256Hex) {
@@ -1066,21 +1253,62 @@ export async function runLspPayerBridge(deps) {
         redeem_script: leg.redeem_script, locktime: leg.locktime },
       expectAsset: deps.asset, expectAtoms: deps.assetAtoms, expectLocktime: seqLt,
       minAnchorDepth: deps.minAnchorDepth, max0ConfAtoms: deps.max0ConfAtoms, skipAnchor: true,
-    }, { ...deps, readOutput: deps.readOutput, anchorHeightOf: (bh) => deps.anchorHeightOf(bh || leg.block_hash) });
+    }, deps);
     if (v.ok) break;
-    if (!/not found on-chain/i.test(String(v.reason || ''))) break;   // a real mismatch: stop at once
+    if (v.unsafe) break;   // terminal finality refusal: stop at once
+    if (!v.unreadable && !/not found on-chain/i.test(String(v.reason || ''))) break;   // a real mismatch: stop at once
     if (Date.now() > verifyDeadline) break;
     await nap(pollMs);
   }
-  if (!v.ok) throw new Error('payer bridge: the maker asset leg failed verification (NOT claiming; the hold expires no-loss): ' + v.reason);
+  if (!v.ok) {
+    const err = new Error('payer bridge: the maker asset leg failed verification (NOT claiming; the hold expires no-loss): ' + v.reason);
+    if (v.unsafe) { err.unsafe = true; err.code = 'SEQ_LEG_NOT_FINAL'; }
+    throw err;
+  }
 
   // ANCHOR GATE (POLL, mirror runTakerReverseSubmarine step 4): WAIT until the asset HTLC funding block is
   // Bitcoin-anchor-buried >= min_anchor_depth (a fresh 0–2 conf leg is WAITED OUT, not aborted after the hold is
   // committed) — never reveal P against a reorg-able asset HTLC. Fails closed on timeout (the hold refunds no-loss).
   const anchor = await waitAnchorBuried({ txid: leg.txid, blockHash: leg.block_hash, minAnchorDepth: deps.minAnchorDepth,
     legAtoms: leg.amount, max0ConfAtoms: deps.max0ConfAtoms, deadlineMs: deps.anchorWaitMs, pollMs: deps.anchorPollMs },
-    { ...deps, anchorHeightOf: (bh) => deps.anchorHeightOf(bh || leg.block_hash) }, nap);
+    deps, nap);
   if (!anchor.ok) throw new Error('payer bridge: ' + anchor.reason + ' (NOT claiming; the hold expires no-loss)');
+
+  // POST-ANCHOR FINALITY GATE: run checkLockChainFinality with safeAnchorHeight = lockAnchorHeight
+  // (when confirmed; null only when explicit 0-conf fronting is active) BEFORE revealing P via claimSeq.
+  const postFinDeadline = Date.now() + (Number(deps.legWaitMs) || 45 * 60 * 1000);
+  for (;;) {
+    let lockSafeAnchor = null;
+    let postFin = null;
+    if (!anchor.zeroConfFront) {
+      let ah = parseFiniteAnchorHeight(anchor.anchorHeight);
+      if (ah == null) {
+        const cb = await resolveConfirmedBlock(leg.txid, deps);
+        if (cb.confirmed && cb.block_hash && typeof deps.anchorHeightOf === 'function') {
+          try { ah = parseFiniteAnchorHeight(await deps.anchorHeightOf(cb.block_hash)); } catch { ah = null; }
+        }
+      }
+      if (ah == null) {
+        postFin = { ok: false, unsafe: false, unreadable: true, reason: 'could not read anchor height for confirmed lock transaction' };
+      } else {
+        lockSafeAnchor = ah;
+      }
+    }
+    if (!postFin) {
+      postFin = await checkSubswapLockFinality(leg.txid, deps, lockSafeAnchor);
+    }
+    if (postFin.ok) break;
+    if (postFin.unsafe) {
+      throw Object.assign(
+        new Error('payer bridge: the maker asset leg failed finality verification (NOT claiming; the hold expires no-loss): ' + postFin.reason),
+        { unsafe: true, code: 'SEQ_LEG_NOT_FINAL' },
+      );
+    }
+    if (Date.now() > postFinDeadline) {
+      throw new Error('payer bridge: could not verify maker asset leg finality (NOT claiming; the hold expires no-loss): ' + postFin.reason);
+    }
+    await nap(pollMs);
+  }
 
   // CLAIM-WINDOW GATE (fund-loss, critical — mirror runTakerReverseSubmarine steps 3 & 7). NEVER reveal P (the
   // claim) unless the asset is still ours to claim strictly before its timeout T_seq: revealing P lets the LSP
@@ -1088,20 +1316,23 @@ export async function runLspPayerBridge(deps) {
   // still captures our Bitcoin (no asset for us). Gate on a fresh seqTip; deps.seqTip is the same reader the
   // reverse submarine uses (in subCommonDeps). Fail closed on an unreadable tip.
   const claimMargin = Number(deps.claimMargin || 120);
-  let seqTip1 = null; try { seqTip1 = Number(await deps.seqTip()); } catch { seqTip1 = null; }
-  if (seqTip1 == null || !Number.isFinite(seqTip1)) throw new Error('payer bridge: the Sequentia tip is unreadable - failing closed on the claim window (NOT revealing P)');
+  const seqTip1 = await readSeqTip(deps);
+  if (seqTip1 == null) throw new Error('payer bridge: the Sequentia tip is unreadable - failing closed on the claim window (NOT revealing P)');
   if (!(seqLt > seqTip1 + claimMargin)) throw new Error(`payer bridge: seq_locktime ${seqLt} vs tip ${seqTip1} leaves < ${claimMargin}-block claim window - NOT claiming (revealing P now risks a refund-race loss)`);
 
-  const legFull = { txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset: deps.asset, redeem_script: v.redeem, locktime: seqLt };
+  const legFull = { txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset: deps.asset, redeem_script: v.redeem, locktime: seqLt, maker_refund_pub: legRefundPub };
   rec.leg = legFull; rec.state = 'claiming'; if (deps.persist) { try { deps.persist(rec); } catch {} }
   if (deps.onPaid) { try { deps.onPaid(preimage, legFull); } catch {} }
 
   // RE-CHECK the claim window with a FRESH seqTip immediately before the irreversible claim (the tip may have
   // advanced during the anchor poll / persist; never reveal P into a window that has since closed).
-  let seqTip2 = null; try { seqTip2 = Number(await deps.seqTip()); } catch { seqTip2 = null; }
-  if (seqTip2 == null || !Number.isFinite(seqTip2) || !(seqLt > seqTip2 + claimMargin))
+  const seqTip2 = await readSeqTip(deps);
+  if (seqTip2 == null || !(seqLt > seqTip2 + claimMargin))
     throw new Error(`payer bridge: the claim window closed before the claim (seq_locktime ${seqLt} vs tip ${seqTip2}) - NOT revealing P`);
 
+  // Persist claim_attempted strictly AFTER seqTip2 passes and immediately BEFORE claimSeq broadcasts P.
+  // Do not swallow persist errors here: if we cannot durably record claim_attempted, abort before revealing P.
+  rec.claim_attempted = true; if (deps.persist) deps.persist(rec);
   const claimTxid = await deps.claimSeq({ txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset_id: deps.asset,
     redeem_script: v.redeem, claim_secret: claimSecret, secret_hex: preimage });
   rec.state = 'settled'; rec.seq_claim_txid = claimTxid; if (deps.persist) { try { deps.persist(rec); } catch {} }
@@ -1112,6 +1343,6 @@ export async function runLspPayerBridge(deps) {
 
 export default {
   XcSubType, bolt11AmountMsat, bolt11PaymentHash, bolt11MinFinalCltv, holdCltvSafeVsTseq, sizeSubswapTake, waitAnchorBuried,
-  rebuildAndCheckRedeem, checkLegBinding, checkFundingOutput, anchorDepthVerdict, verifySeqLeg,
+  rebuildAndCheckRedeem, checkLegBinding, checkFundingOutput, anchorDepthVerdict, verifyConfirmedLockFinality, verifySeqLeg,
   dispatchSubswap, runTakerReverseSubmarine, claimReverseSeqLeg, resumeReversePay, runTakerSubmarine, runLspPayerBridge,
 };

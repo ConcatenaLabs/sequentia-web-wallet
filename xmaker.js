@@ -28,6 +28,7 @@ import { XcType, openMakerListener } from './xcourier.js';
 import * as seqob from './seqob.js';
 import { sha256, secp256k1 } from './btc.js';
 import { bytesToHex, hexToBytes } from './seqob.js';
+import { checkLockChainFinality } from './swap-lock-finality.js';
 
 // The maker identity key — the SAME per-browser key swap.js uses (localStorage
 // 'seqobMakerKey'), so same-chain and cross offers share one maker pubkey. It
@@ -124,9 +125,9 @@ async function legAnchorEvidence(txid, blockHashFallback){
   // shape. Such a context owns its own freshness policy, so the txid-first
   // re-derivation below is a property of the HTTP path only; an absent anchor is
   // still UNKNOWN (-1) rather than 0, which is the distinction that matters.
-  if (C && C.anchorHeightOf){
+  if (C && C.anchorHeightOf && C.anchorStatusOk){
     const a = await C.anchorHeightOf(blockHashFallback);
-    const okStatus = C.anchorStatusOk ? await C.anchorStatusOk() : false;
+    const okStatus = await C.anchorStatusOk();
     const cert = C.posCertifiedOf ? await C.posCertifiedOf(blockHashFallback) : null;
     return { anchor: (a == null ? -1 : Number(a)), statusOk: !!okStatus,
              certified: cert, onActiveChain: a != null };
@@ -157,6 +158,46 @@ async function legAnchorEvidence(txid, blockHashFallback){
     if (i < ANCHOR_READ_TRIES - 1) await sleep(500);
   }
   return { anchor: -1, statusOk: false, certified: null, onActiveChain: false };
+}
+
+async function fetchSeqTxHex(txid){
+  if (C && C.seqLeg && typeof C.seqLeg.txHex === 'function') return C.seqLeg.txHex(txid);
+  if (C && typeof C.fetchTxHex === 'function') return C.fetchTxHex(txid);
+  const r = await fetch(SEQ_ESPLORA() + '/tx/' + encodeURIComponent(txid) + '/hex', { signal: AbortSignal.timeout(6000) });
+  if (!r.ok) return null;
+  const txt = (await r.text()).trim();
+  return txt || null;
+}
+
+function parseFiniteAnchorHeight(v){
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
+async function fetchSeqTxAnchor(txid){
+  if (C && typeof C.fetchTxAnchor === 'function') return C.fetchTxAnchor(txid);
+  if (C && C.seqLeg && typeof C.seqLeg.txStatus === 'function' && typeof C.anchorHeightOf === 'function'){
+    let st = null; try { st = await C.seqLeg.txStatus(txid); } catch { st = null; }
+    if (!st || typeof st !== 'object' || st.statusKnown === false || typeof st.confirmed !== 'boolean') {
+      return { confirmed: false, anchorHeight: null, statusKnown: false };
+    }
+    if (!st.confirmed) return { confirmed: false, anchorHeight: null, statusKnown: true };
+    const bh = st.block_hash || st.blockhash || null;
+    if (!bh) return { confirmed: true, anchorHeight: null, statusKnown: false };
+    let ah = null; try { ah = parseFiniteAnchorHeight(await anchorHeightOf(bh)); } catch { ah = null; }
+    if (ah == null) return { confirmed: true, anchorHeight: null, statusKnown: false };
+    return { confirmed: true, anchorHeight: ah, statusKnown: true };
+  }
+  const r = await fetch(ANCHOR_BASE() + '/anchor?tx=' + encodeURIComponent(txid), { signal: AbortSignal.timeout(6000) });
+  if (!r.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  const j = await r.json();
+  if (!j || !j.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  if (j.on_active_chain === false) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  const raw = parseFiniteAnchorHeight(j.anchor_height);
+  if (raw != null) return { confirmed: true, anchorHeight: raw, statusKnown: true };
+  if (j.confirmed === false && j.in_mempool === true) return { confirmed: false, anchorHeight: null, statusKnown: true };
+  return { confirmed: false, anchorHeight: null, statusKnown: false };
 }
 
 // claimWindowClosed is fundWindowClosed's counterpart for the CLAIMANT: it reports
@@ -755,17 +796,33 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
   // The evidence is re-derived from the leg's TXID on every pass, and only counted
   // when its confirming block is on the ACTIVE chain — a cached block hash would
   // keep answering for an orphan (see legAnchorEvidence).
+  let lastFinReason = '';
   for (;;){
     if (canceled(signal))
       return await refundReverseBtc(st, onState, 'you cancelled while waiting for the anchor gate; nothing was revealed');
     const ev = await legAnchorEvidence(sleg.txid, conf.block_hash);
     // cert === null (field absent on an un-upgraded node) or true passes; false blocks.
-    if (ev.onActiveChain && ev.anchor >= hp && ev.statusOk && ev.certified !== false) break;
+    if (ev.onActiveChain && ev.anchor >= hp && ev.statusOk && ev.certified !== false){
+      const fin = await checkLockChainFinality(sleg.txid, {
+        safeAnchorHeight: hp,
+        fetchTxHex: fetchSeqTxHex,
+        fetchTxAnchor: fetchSeqTxAnchor,
+      });
+      if (fin.ok) break;
+      if (fin.unsafe){
+        try { await session.fail('seq_leg_not_final', fin.reason); } catch {}
+        return await refundReverseBtc(st, onState,
+          `taker asset lock refused (finality check failed: ${fin.reason}); not revealing`);
+      }
+      // Transient read error (unreadable: true): do not abort; retry on the next poll tick.
+      lastFinReason = fin.reason || 'unreadable lock transaction';
+    }
     const closed = await claimWindowClosed(seqLocktime);
     if (closed)
       return await refundReverseBtc(st, onState,
         `anchor gate never passed (anchor ${ev.anchor < 0 ? 'unknown' : ev.anchor} vs BTC ${hp}, status ok=${ev.statusOk}, ` +
-        `quorum-certified=${ev.certified}, on active chain=${ev.onActiveChain}); ${closed}; not revealing`);
+        `quorum-certified=${ev.certified}, on active chain=${ev.onActiveChain}` +
+        `${lastFinReason ? ', finality=' + lastFinReason : ''}); ${closed}; not revealing`);
     await sleep(T.poll);
   }
 
@@ -831,5 +888,5 @@ function randHex16(){ const a = new Uint8Array(8); (crypto || window.crypto).get
 const T_DEFAULTS = { ...T };
 function setTiming(o){ Object.assign(T, o ? o : T_DEFAULTS); }
 
-export const __test__ = { RunMakerForward, settleMakerForward, buildForwardCrossOffer, RunMakerReverse, buildReverseCrossOffer, readPreimageOnChain, sha256Hex, setC: (c) => { C = c; },
+export const __test__ = { RunMakerForward, settleMakerForward, buildForwardCrossOffer, RunMakerReverse, buildReverseCrossOffer, readPreimageOnChain, fetchSeqTxAnchor, sha256Hex, setC: (c) => { C = c; },
   setTiming, resumeMakerSwaps, loadState, saveMakerSwap, dropMakerSwap, _resetResume: () => { _resumed = false; } };

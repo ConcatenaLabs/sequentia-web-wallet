@@ -5,6 +5,30 @@
 // SEQ leg with claim=taker, announces it, learns the secret off-chain, and claims
 // the BTC leg with that secret. No DOM, no relay, no chain. Run: node xmaker.test.mjs
 import { __test__, RunMakerForward, initXmaker } from './xmaker.js';
+import { parseElementsTx } from './own-txs.js';
+import { sha256 } from './btc.js';
+
+function makeFinalSeqTx(parentTxid = '12'.repeat(32)) {
+  const fromHex = (h) => Uint8Array.from({ length: h.length / 2 }, (_, i) => parseInt(h.slice(i * 2, i * 2 + 2), 16));
+  const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const parts = [
+    Uint8Array.of(2, 0, 0, 0, 0, 1),
+    fromHex(parentTxid).reverse(),
+    Uint8Array.of(0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff),
+    Uint8Array.of(1, 1),
+    fromHex('aa'.repeat(32)).reverse(),
+    Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0x03, 0xe8),
+    Uint8Array.of(0, 0),
+    Uint8Array.of(0, 0, 0, 0),
+  ];
+  let n = 0; for (const p of parts) n += p.length;
+  const raw = new Uint8Array(n); let o = 0; for (const p of parts) { raw.set(p, o); o += p.length; }
+  const hex = toHex(raw);
+  const d = sha256(sha256(parseElementsTx(hex).noWit));
+  let txid = ''; for (let i = d.length - 1; i >= 0; i--) txid += d[i].toString(16).padStart(2, '0');
+  return { txid, hex };
+}
+const FINAL_LOCK_R = makeFinalSeqTx();
 
 let fails = 0;
 const ok = (c, m) => { if (!c) { console.log('FAIL:', m); fails++; } else console.log('ok:', m); };
@@ -121,6 +145,7 @@ const fakeCR = {
   anchorHeightOf: async (_h) => 142600,   // >= Hp (142600) -> gate passes
   anchorStatusOk: async () => true,
   posCertifiedOf: async (_h) => true,     // quorum-certified -> gate passes
+  fetchTxAnchor: async (_id) => ({ confirmed: true, anchorHeight: 142590, statusKnown: true }), // parent anchored < Hp
   wasm: {
     buildSeqHtlcRedeemScript: (h, claim, ref, lock) => redeem(h, claim, ref, lock),
     generateSwapSecret: () => ({ secret_hex: secretR, hash_hex: hashR }),
@@ -135,6 +160,7 @@ const fakeCR = {
   seqLeg: {
     waitConf: async (_txid, _redeem) => ({ vout: 0, height: 16700, block_hash: 'seqblkR' }),
     readOutput: async (_txid, _vout) => ({ value: 5000000n, asset: 'GOLDHEX' }),
+    txHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK_R.txid ? FINAL_LOCK_R.hex : null),
     claim: async (args) => { rClaim = args; return 'seq_claim_txid'; },
   },
 };
@@ -142,7 +168,7 @@ initXmaker(fakeCR); __test__.setC(fakeCR);
 
 const scriptedR = [
   { type: 'terms_request', taker_seq_refund_pub: takerSeqRefundPub, taker_btc_claim_pub: takerBtcClaimPub },
-  { type: 'seq_leg_funded', leg: { txid: 'taker_seq_txid', vout: 0, amount: 5000000, asset: 'GOLDHEX', block_hash: 'seqblkR', anchor_height: 142600 } },
+  { type: 'seq_leg_funded', leg: { txid: FINAL_LOCK_R.txid, vout: 0, amount: 5000000, asset: 'GOLDHEX', block_hash: 'seqblkR', anchor_height: 142600 } },
 ];
 let sriR = 0; const sentR = [];
 const sessionR = {
