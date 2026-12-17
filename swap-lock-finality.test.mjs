@@ -219,34 +219,58 @@ test('checkLockTxFinality verifies expectedTxid via double-SHA256 of witness-str
   assert.equal(okWit.ok, true, 'witness tx must verify against its witness-stripped txid');
   assert.equal(okWit.txid, expected);
 
-  // Mismatched txid (e.g., substituting a different valid final tx) must fail closed.
+  // Mismatched txid (e.g., substituting a different valid final tx) must fail closed as a terminal policy refusal.
   const otherTxid = 'ab'.repeat(32);
   const mismatch = checkLockTxFinality(FINAL_TX_HEX, otherTxid);
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.unsafe, true);
+  assert.equal(mismatch.unreadable, false);
   assert.equal(mismatch.txid, expected);
   assert.equal(mismatch.expectedTxid, otherTxid);
   assert.match(mismatch.reason, /txid mismatch/i);
 
-  // Invalid expectedTxid values fail closed.
+  // Invalid expectedTxid values fail closed as unreadable (never terminal policy refusal).
   for (const bad of ['', '   ', '1234', 'zz'.repeat(32), 12345, {}]) {
     const r = checkLockTxFinality(FINAL_TX_HEX, bad);
     assert.equal(r.ok, false, `expectedTxid=${String(bad)} must fail closed`);
-    assert.equal(r.unsafe, true);
+    assert.equal(r.unsafe, false, `invalid expectedTxid=${String(bad)} must not set unsafe=true`);
+    assert.equal(r.unreadable, true, `invalid expectedTxid=${String(bad)} must set unreadable=true`);
   }
 
-  // Parsed object without noWit fails closed when expectedTxid is supplied.
+  // Parsed-object overload is rejected whenever expectedTxid is supplied (even if noWit is
+  // provided alongside fabricated locktime/inputs), preventing split-truth bypass.
   const noBytesObj = { locktime: 0, inputs: [{ sequence: FINAL_SEQUENCE }] };
   const rNoWit = checkLockTxFinality(noBytesObj, expected);
   assert.equal(rNoWit.ok, false);
-  assert.equal(rNoWit.unsafe, true);
-  assert.match(rNoWit.reason, /noWit/i);
+  assert.equal(rNoWit.unsafe, false);
+  assert.equal(rNoWit.unreadable, true);
+  assert.match(rNoWit.reason, /raw transaction hex is required/i);
+
+  const rbfParsed = parseElementsTx(RBF_TX_HEX);
+  const rbfTxid = txidOfHex(RBF_TX_HEX);
+  const forgedObj = {
+    noWit: rbfParsed.noWit,
+    locktime: 0,
+    inputs: [{ sequence: FINAL_SEQUENCE }],
+  };
+  const rForged = checkLockTxFinality(forgedObj, rbfTxid);
+  assert.equal(rForged.ok, false, 'forged parsed object with valid noWit must be rejected when expectedTxid is provided');
+  assert.equal(rForged.unsafe, false);
+  assert.equal(rForged.unreadable, true);
+  assert.match(rForged.reason, /raw transaction hex is required/i);
+
+  // Without expectedTxid, parsed-object overload still works for unit/internal callers.
+  const rParsedOk = checkLockTxFinality({ locktime: 0, inputs: [{ sequence: FINAL_SEQUENCE }] });
+  assert.equal(rParsedOk.ok, true);
+  assert.equal(rParsedOk.locktime, 0);
+  assert.equal(rParsedOk.inputs, 1);
 });
 
 test('checkLockTxFinality rejects any RBF-signaling input (0xfffffffd, 0x00000000, or 2nd input)', () => {
   const r1 = checkLockTxFinality(RBF_TX_HEX);
   assert.equal(r1.ok, false);
   assert.equal(r1.unsafe, true);
+  assert.equal(r1.unreadable, false);
   assert.equal(r1.inputIndex, 0);
   assert.equal(r1.sequence, 0xfffffffd);
   assert.match(r1.reason, /replace-by-fee/i);
@@ -255,6 +279,7 @@ test('checkLockTxFinality rejects any RBF-signaling input (0xfffffffd, 0x0000000
   const r2 = checkLockTxFinality(zeroSeq);
   assert.equal(r2.ok, false);
   assert.equal(r2.unsafe, true);
+  assert.equal(r2.unreadable, false);
   assert.equal(r2.sequence, 0);
 
   const secondInputRbf = encodeElementsTx({
@@ -267,6 +292,7 @@ test('checkLockTxFinality rejects any RBF-signaling input (0xfffffffd, 0x0000000
   const r3 = checkLockTxFinality(secondInputRbf);
   assert.equal(r3.ok, false);
   assert.equal(r3.unsafe, true);
+  assert.equal(r3.unreadable, false);
   assert.equal(r3.inputIndex, 1);
   assert.equal(r3.sequence, 0xfffffffd);
 });
@@ -275,24 +301,38 @@ test('checkLockTxFinality rejects non-zero nLockTime (height or UNIX timestamp)'
   const rHeight = checkLockTxFinality(TIMELOCK_HEIGHT_TX_HEX);
   assert.equal(rHeight.ok, false);
   assert.equal(rHeight.unsafe, true);
+  assert.equal(rHeight.unreadable, false);
   assert.equal(rHeight.locktime, 250000);
   assert.match(rHeight.reason, /nLockTime/i);
 
   const rTime = checkLockTxFinality(TIMELOCK_TIME_TX_HEX);
   assert.equal(rTime.ok, false);
   assert.equal(rTime.unsafe, true);
+  assert.equal(rTime.unreadable, false);
   assert.equal(rTime.locktime, 1750000000);
 });
 
-test('checkLockTxFinality fails closed on 0 inputs, empty hex, malformed hex, or null', () => {
+test('checkLockTxFinality separates unreadable/malformed inputs (unreadable: true, unsafe: false) from terminal policy refusals', () => {
   const noInputs = encodeElementsTx({ inputs: [], locktime: 0 });
-  assert.equal(checkLockTxFinality(noInputs).ok, false);
-  assert.equal(checkLockTxFinality('').ok, false);
-  assert.equal(checkLockTxFinality('not-hex').ok, false);
-  assert.equal(checkLockTxFinality('02000000').ok, false);
-  assert.equal(checkLockTxFinality(FINAL_TX_HEX + '00').ok, false);
-  assert.equal(checkLockTxFinality(null).ok, false);
-  assert.equal(checkLockTxFinality(undefined).ok, false);
+  const unreadableCases = [
+    ['0 inputs', noInputs],
+    ['empty string', ''],
+    ['whitespace string', '   '],
+    ['non-hex string', 'not-hex'],
+    ['truncated hex', '02000000'],
+    ['trailing byte', FINAL_TX_HEX + '00'],
+    ['null', null],
+    ['undefined', undefined],
+    ['missing inputs array', { locktime: 0 }],
+    ['unreadable locktime', { locktime: NaN, inputs: [{ sequence: FINAL_SEQUENCE }] }],
+    ['unreadable sequence', { locktime: 0, inputs: [{ sequence: 'bad' }] }],
+  ];
+  for (const [label, input] of unreadableCases) {
+    const r = checkLockTxFinality(input);
+    assert.equal(r.ok, false, `${label}: ok must be false`);
+    assert.equal(r.unreadable, true, `${label}: unreadable must be true`);
+    assert.equal(r.unsafe, false, `${label}: unsafe must be false (not a terminal policy refusal)`);
+  }
 });
 
 // ===========================================================================

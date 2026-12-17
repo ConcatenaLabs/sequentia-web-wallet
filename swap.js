@@ -5610,9 +5610,9 @@ function subCommonDeps(){
     // THE OFFER decides how much Bitcoin burial it wants, and 0 is the default every
     // maker on the book actually advertises. A hardcoded 3 here overrode all of them and
     // made a trade wait ~3 Bitcoin blocks — half an hour — behind copy promising
-    // "confirmed in ~1 block". A confirmed Sequentia block reverts only if its Bitcoin
-    // anchor is reorged; it is final once that anchor is buried, and extra burial guards
-    // against nothing else.
+    // "confirmed in ~1 block". A confirmed Sequentia block follows its Bitcoin anchor and
+    // is dropped if that anchor is reorged (while valid transactions return to the mempool
+    // and can be mined again); extra burial guards against a Bitcoin reorg of that anchor.
     // Callers that hold the offer pass its figure; this is the floor for the ones that
     // do not, and the floor is what the makers ask for.
     minAnchorDepth: 0,
@@ -9042,7 +9042,7 @@ async function postPeggedBtcReview(q){
     ['⚠ Custody risk', 'To keep this order working while you are offline, your Bitcoin is held as pegged Bitcoin by an operator group, which adds custody risk a normal order does not have. Continue?'],
     ['If it cancels', 'Cancel anytime — your funds return to you as regular BTC.'],
     ['Heads up', 'This needs a few Bitcoin confirmations before the bid goes live; you can close the wallet and it resumes.'],
-    ['Finality', 'Reverts only if Bitcoin reverts.'],
+    ['Finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: 'Buy with BTC — rest this bid offline', kv });
   if (ok) ok.textContent = 'Rest this bid';
@@ -9088,7 +9088,7 @@ async function takePeggedCovenantReview(q, offer){
     ['You receive', C.fmtAtoms(btcSats, 8) + ' BTC'],
     ['Price', assetU>0 ? `1 ${am.ticker} = ${trim(btcU/assetU)} BTC` : '-'],
     ['How it works', 'You fill this on-chain and receive Bitcoin.'],
-    ['Finality', 'Reverts only if Bitcoin reverts.'],
+    ['Finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: `Sell ${am.ticker} for BTC`, kv });
   if (ok) ok.textContent = 'Fill bid';

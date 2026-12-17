@@ -1,5 +1,5 @@
 // Unit tests for #875: verify inaccurate "reorg undoes both sides together",
-// "can't outlive your BTC", and "reverts only if Bitcoin reorgs" claims are absent
+// "can't outlive your BTC", and "reverts only if Bitcoin reorgs/reverts" claims are absent
 // from user-facing UI, code, and docs, and that swap protection copy is accurate.
 // Run: node --test swap-reorg-wording.test.mjs
 import { test } from 'node:test';
@@ -12,6 +12,7 @@ const FILES = [
   'xmaker.js',
   'xrswap.js',
   'swap.js',
+  'subswap.js',
   'README.md',
   'CLAUDE.md',
   'tooling/lsp/lsp-server.mjs',
@@ -21,7 +22,8 @@ const FILES = [
 const FORBIDDEN = [
   /reorg undoes both together/i,
   /undoes both together/i,
-  /reverts only if Bitcoin reorgs/i,
+  /reverts only if Bitcoin re(org|vert)s?/i,
+  /reverts only if its Bitcoin anchor is reorged/i,
   /can't outlive your BTC/i,
   /could outlive your BTC/i,
   /could outlive the BTC/i,
@@ -62,4 +64,7 @@ test('user-facing FAQ, swap table, README, and anchor card explain block reorgs 
 
   const swap = fs.readFileSync(new URL('./swap.js', import.meta.url), 'utf8');
   assert.match(swap, /const ANCHOR_FINAL = 'its block follows its Bitcoin anchor';/);
+
+  const subswap = fs.readFileSync(new URL('./subswap.js', import.meta.url), 'utf8');
+  assert.match(subswap, /confirmed on Sequentia; its block follows its Bitcoin anchor/);
 });

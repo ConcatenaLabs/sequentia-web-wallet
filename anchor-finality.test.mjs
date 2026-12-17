@@ -1,8 +1,9 @@
 // FINALITY MUST MEAN WHAT THE UI SAYS IT MEANS.
 //
-// The wallet tells the user: "Appears immediately, confirmed in about a minute · reverts
-// only if Bitcoin reorgs." That is the chain's actual model — a confirmed Sequentia block
-// reverts only if its Bitcoin anchor is reorged.
+// The wallet tells the user: "Appears immediately, confirmed in about a minute · its block
+// follows its Bitcoin anchor." That is the chain's actual model — a confirmed Sequentia block
+// follows its Bitcoin anchor and is dropped if that anchor is reorged, while valid
+// transactions return to the mempool and can be mined again.
 //
 // The code did not implement it. anchorDepthVerdict read
 //
@@ -26,7 +27,7 @@ test('THE BUG: an explicit 0 must not become 3', () => {
   const v = anchorDepthVerdict({ anchorHeight: 900000, btcTip: 900000, minAnchorDepth: 0 });
   assert.equal(v.ok, true, 'a 0-depth offer settles on Sequentia confirmation alone');
   assert.equal(v.zeroConf, true);
-  assert.match(v.reason, /reverts only if Bitcoin reverts/);
+  assert.match(v.reason, /confirmed on Sequentia; its block follows its Bitcoin anchor/);
 });
 
 test('an absent/nullish depth also means 0 — that is the default makers advertise', () => {

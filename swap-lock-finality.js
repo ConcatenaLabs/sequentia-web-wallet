@@ -1,14 +1,14 @@
 // Swap lock finality checks (buyer side) and non-replaceable PSETv2 rewriting (sender side).
 //
-// Part A — checkLockTxFinality:
-//   Before revealing a swap preimage (or paying a Lightning invoice to receive one), the buyer
-//   inspects the counterparty's Sequentia lock transaction from wire bytes and refuses any lock
+// Part A — checkLockTxFinality (staged for buyer-side enforcement behind seqdex#155):
+//   Inspects a counterparty's Sequentia lock transaction from wire bytes and refuses any lock
 //   that carries a non-zero nLockTime or signals BIP-125 opt-in RBF (any input with
 //   nSequence < 0xfffffffe). A Sequentia reorg returns valid transactions to the mempool, where
 //   a replaceable or timelocked lock can be double-spent or withheld while the buyer's secret is
-//   already public.
+//   already public. Returns three distinct verdicts: ok, unreadable/malformed (unreadable: true,
+//   unsafe: false), or terminal policy refusal (unsafe: true, unreadable: false).
 //
-// Part B — makePsetNonReplaceable / finishNonReplaceablePset:
+// Part B — makePsetNonReplaceable / finishNonReplaceablePset (active on this wallet's own swap locks):
 //   Rewrites a PSETv2 before signing so every input carries PSBT_IN_SEQUENCE = 0xffffffff
 //   (disabling both RBF and nLockTime) and verifies no non-zero global or per-input locktime is
 //   present. All other key-value entries (including Elements proprietary 0xfc fields, blinded
@@ -52,12 +52,16 @@ function computeTxidFromNoWit(noWit) {
 }
 
 // Verify a Sequentia/Elements swap lock transaction is non-replaceable and has nLockTime === 0.
-// Accepts raw transaction hex (authoritative wire truth, parsed via parseElementsTx) or an
-// already-parsed transaction object { locktime, inputs: [{ sequence }], noWit? }.
-// When expectedTxid is supplied, computes the double-SHA256 txid of the witness-stripped wire
-// bytes (noWit) and refuses any mismatch fail-closed.
-// Fails closed on malformed, empty, or unreadable input.
+// Accepts raw transaction hex (authoritative wire truth, parsed via parseElementsTx) or, when
+// expectedTxid is omitted, an already-parsed transaction object { locktime, inputs: [{ sequence }] }.
+// When expectedTxid is supplied, raw transaction hex is required so noWit, locktime, and inputs
+// come from the same parsed wire bytes; computes the double-SHA256 txid of noWit and refuses any
+// mismatch as a terminal policy refusal (unsafe: true, unreadable: false).
+// Separates unreadable/malformed inputs (unreadable: true, unsafe: false) from terminal policy
+// refusals (unsafe: true, unreadable: false for RBF-signaling sequence, non-zero nLockTime, or
+// txid mismatch).
 export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
+  const hasExpectedTxid = expectedTxid !== undefined && expectedTxid !== null;
   let tx;
   if (typeof txHexOrParsed === 'string') {
     const hex = txHexOrParsed.trim();
@@ -69,27 +73,35 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
     } catch (e) {
       return {
         ok: false,
-        unsafe: true,
+        unsafe: false,
         unreadable: true,
         reason: 'could not parse lock transaction hex: ' + ((e && e.message) || String(e)),
       };
     }
   } else if (txHexOrParsed && typeof txHexOrParsed === 'object') {
+    if (hasExpectedTxid) {
+      return {
+        ok: false,
+        unsafe: false,
+        unreadable: true,
+        reason: 'raw transaction hex is required when expectedTxid is provided',
+      };
+    }
     tx = txHexOrParsed;
   } else {
     return { ok: false, unsafe: false, unreadable: true, reason: 'lock transaction is missing' };
   }
 
   let verifiedTxid;
-  if (expectedTxid !== undefined && expectedTxid !== null) {
+  if (hasExpectedTxid) {
     if (typeof expectedTxid !== 'string' || !HEX64.test(expectedTxid.trim())) {
-      return { ok: false, unsafe: true, reason: 'expected txid is invalid' };
+      return { ok: false, unsafe: false, unreadable: true, reason: 'expected txid is invalid' };
     }
     const wantTxid = expectedTxid.trim().toLowerCase();
     if (!(tx.noWit instanceof Uint8Array)) {
       return {
         ok: false,
-        unsafe: true,
+        unsafe: false,
         unreadable: true,
         reason: 'cannot verify expected txid without wire bytes (noWit)',
       };
@@ -99,6 +111,7 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
       return {
         ok: false,
         unsafe: true,
+        unreadable: false,
         txid: verifiedTxid,
         expectedTxid: wantTxid,
         reason: `lock transaction txid mismatch (got ${verifiedTxid}, expected ${wantTxid})`,
@@ -107,17 +120,18 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
   }
 
   if (!Array.isArray(tx.inputs) || tx.inputs.length === 0) {
-    return { ok: false, unsafe: true, reason: 'lock transaction has no inputs' };
+    return { ok: false, unsafe: false, unreadable: true, reason: 'lock transaction has no inputs' };
   }
 
   if (typeof tx.locktime !== 'number' || !Number.isInteger(tx.locktime) || tx.locktime < 0 || tx.locktime > 0xffffffff) {
-    return { ok: false, unsafe: true, reason: 'lock transaction has unreadable nLockTime' };
+    return { ok: false, unsafe: false, unreadable: true, reason: 'lock transaction has unreadable nLockTime' };
   }
   const locktime = tx.locktime >>> 0;
   if (locktime !== 0) {
     return {
       ok: false,
       unsafe: true,
+      unreadable: false,
       locktime,
       reason: `lock transaction carries non-zero nLockTime (${locktime})`,
     };
@@ -129,7 +143,8 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
     if (typeof rawSeq !== 'number' || !Number.isInteger(rawSeq) || rawSeq < 0 || rawSeq > 0xffffffff) {
       return {
         ok: false,
-        unsafe: true,
+        unsafe: false,
+        unreadable: true,
         inputIndex: i,
         reason: `lock transaction input ${i} has unreadable nSequence`,
       };
@@ -140,6 +155,7 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
       return {
         ok: false,
         unsafe: true,
+        unreadable: false,
         inputIndex: i,
         sequence: seq,
         reason: `lock transaction input ${i} signals replace-by-fee (nSequence ${hexSeq} < 0xfffffffe)`,
