@@ -358,11 +358,18 @@ export async function commitJoin(ctx, p){
   return { authTxid, createTxid };
 }
 
-// Classify a node broadcast refusal that proves the inputs are permanently spent or conflicted.
-// Transient relay/network/5xx errors must never retire stored join recovery hex.
+// Classify a node broadcast refusal that proves the inputs are permanently spent.
+// Transient relay/network/5xx errors and mempool conflicts must never retire stored join recovery hex.
 function isPermanentSpentRefusal(e){
   const m = String((e && e.message) || e || '');
-  return /bad-txns-inputs-missingorspent|missing-?inputs|inputs-missingorspent|txn-mempool-conflict|already[- ]spent/i.test(m);
+  return /bad-txns-inputs-missingorspent|missing-?inputs|inputs-missingorspent|already[- ]spent/i.test(m);
+}
+
+// Classify a node broadcast refusal indicating the transaction is already on the node
+// (confirmed or in the mempool) even when the explorer has not indexed it yet.
+function isAlreadyKnown(e){
+  const m = String((e && e.message) || e || '');
+  return /already in block chain|txn-already-known|txn-already-in-mempool/i.test(m);
 }
 
 // Finish or retire the join this browser has in flight. Returns what it did.
@@ -373,21 +380,33 @@ export async function resumeJoin(ctx){
   if (created && created.status && created.status.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
   if (created) return 'waiting';                   // in the mempool
   const authed = await json(ctx, `/tx/${p.authTxid}`);
-  let authSent = Boolean(authed);
-  try {
-    if (!authSent){ await ctx.broadcast(p.authHex); authSent = true; }
-    await ctx.broadcast(p.createHex);
-    return 'rebroadcast';
-  } catch (e) {
-    // Past the grace window and the authorization tx itself is permanently
-    // refused because its inputs were spent elsewhere: neither transaction can
-    // ever be mined, so nothing is stranded at the staking key.
-    if (!authSent && now(ctx) - (p.time || 0) > GRACE_MS && isPermanentSpentRefusal(e)){
-      writeStore(ctx, PENDING_JOIN_KEY, null);
-      return 'abandoned';
+  if (!authed){
+    let authErr = null;
+    try { await ctx.broadcast(p.authHex); }
+    catch (e) {
+      // If authTx already confirmed on the node while the explorer lagged (404),
+      // authHex fails with a spent-input or already-in-chain error even though
+      // createHex can still spend the staking-key coin. Try createHex before
+      // concluding the join is dead.
+      if (!isPermanentSpentRefusal(e) && !isAlreadyKnown(e)) throw e;
+      authErr = e;
     }
-    throw e;
+    try {
+      await ctx.broadcast(p.createHex);
+      return 'rebroadcast';
+    } catch (e2) {
+      // Past the grace window and both authHex and createHex failed with
+      // permanent spent-input refusals: neither transaction is on chain nor
+      // accepted, so nothing is stranded at the staking key.
+      if (authErr && isPermanentSpentRefusal(authErr) && isPermanentSpentRefusal(e2) && now(ctx) - (p.time || 0) > GRACE_MS){
+        writeStore(ctx, PENDING_JOIN_KEY, null);
+        return 'abandoned';
+      }
+      throw e2;
+    }
   }
+  await ctx.broadcast(p.createHex);
+  return 'rebroadcast';
 }
 
 // ---------------------------------------------------------------- moving and leaving

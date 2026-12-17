@@ -122,11 +122,11 @@ test('a join in flight: rebroadcast, retired once confirmed, abandoned when it c
 test('resumeJoin preserves stored recovery hex after grace on transient errors and retires only on permanent spent-input refusals (#888)', async () => {
   const entry = JSON.stringify({ authHex: 'auth', authTxid: 'a', createHex: '{}', createTxid: 'c', time: 0 });
   const nowAfterGrace = () => SR.GRACE_MS + 60_000;
-  for (const msg of ['HTTP 502 Bad Gateway', 'HTTP 503 Service Unavailable', 'HTTP 500 Internal Server Error', 'HTTP 429 Too Many Requests', 'fetch failed', 'network timeout']) {
+  for (const msg of ['HTTP 502 Bad Gateway', 'HTTP 503 Service Unavailable', 'HTTP 500 Internal Server Error', 'HTTP 429 Too Many Requests', 'fetch failed', 'network timeout', 'sendrawtransaction: txn-mempool-conflict']) {
     const store = memStore();
     store.setItem(SR.PENDING_JOIN_KEY, entry);
     await assert.rejects(() => SR.resumeJoin(ctx({ store, now: nowAfterGrace, broadcast: async () => { throw new Error(msg); } })));
-    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, `transient error (${msg}) must preserve stored recovery hex`);
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, `transient or mempool-conflict error (${msg}) must preserve stored recovery hex`);
   }
   // If authHex succeeded and createHex failed with even a permanent-looking message, auth coins are now at the staking key -> MUST preserve!
   {
@@ -136,12 +136,54 @@ test('resumeJoin preserves stored recovery hex after grace on transient errors a
     await assert.rejects(() => SR.resumeJoin(ctx({ store, now: nowAfterGrace, broadcast: async () => { if (++calls === 1) return 'a'; throw new Error('txn-mempool-conflict'); } })));
     assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, 'must preserve recovery hex once authHex was broadcast');
   }
-  // Permanent spent-input refusals on authHex past GRACE_MS retire the pending join.
-  for (const msg of ['broadcast failed: bad-txns-inputs-missingorspent', 'sendrawtransaction: txn-mempool-conflict', 'inputs already spent']) {
+  // If authTx already confirmed on the node while the explorer lagged (404), authHex fails with
+  // bad-txns-inputs-missingorspent, but trying createHex succeeds and completes recovery cleanly.
+  {
     const store = memStore();
     store.setItem(SR.PENDING_JOIN_KEY, entry);
-    assert.strictEqual(await SR.resumeJoin(ctx({ store, now: nowAfterGrace, broadcast: async () => { throw new Error(msg); } })), 'abandoned');
-    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null, `permanent refusal (${msg}) retires stored recovery hex`);
+    const seen = [];
+    const res = await SR.resumeJoin(ctx({
+      store,
+      now: nowAfterGrace,
+      broadcast: async (hex) => {
+        seen.push(hex);
+        if (hex === 'auth') throw new Error('broadcast failed: bad-txns-inputs-missingorspent');
+        return 'c';
+      },
+    }));
+    assert.strictEqual(res, 'rebroadcast', 'createHex succeeds even when authHex fails with spent-input error');
+    assert.deepStrictEqual(seen, ['auth', '{}'], 'must attempt createHex after authHex spent-input refusal');
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, 'recovery hex stays until createTx confirms');
+  }
+  // If authHex fails with spent-input error and createHex fails with already-in-chain (node ahead of explorer), preserve recovery hex.
+  {
+    const store = memStore();
+    store.setItem(SR.PENDING_JOIN_KEY, entry);
+    const seen = [];
+    await assert.rejects(() => SR.resumeJoin(ctx({
+      store,
+      now: nowAfterGrace,
+      broadcast: async (hex) => {
+        seen.push(hex);
+        if (hex === 'auth') throw new Error('bad-txns-inputs-missingorspent');
+        throw new Error('Transaction already in block chain');
+      },
+    })));
+    assert.deepStrictEqual(seen, ['auth', '{}']);
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, 'already-in-chain createHex must preserve recovery hex');
+  }
+  // Permanent spent-input refusals on BOTH authHex and createHex past GRACE_MS retire the pending join.
+  for (const msg of ['broadcast failed: bad-txns-inputs-missingorspent', 'inputs already spent']) {
+    const store = memStore();
+    store.setItem(SR.PENDING_JOIN_KEY, entry);
+    const seen = [];
+    assert.strictEqual(await SR.resumeJoin(ctx({
+      store,
+      now: nowAfterGrace,
+      broadcast: async (hex) => { seen.push(hex); throw new Error(msg); },
+    })), 'abandoned');
+    assert.deepStrictEqual(seen, ['auth', '{}'], `must try createHex before retiring on (${msg})`);
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null, `permanent refusal on both txs (${msg}) retires stored recovery hex`);
   }
 });
 

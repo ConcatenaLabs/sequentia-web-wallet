@@ -10426,12 +10426,15 @@ function oampParseAtoms(v){
   if(typeof v==='string' && /^\d+$/.test(v)) return BigInt(v);
   return null;
 }
-// Expected in-asset conversion fee for fee_mode:"convert": asset rules.fee_convert_atoms, defaulting to 1 atom.
+// Expected in-asset conversion fee for fee_mode:"convert": asset rules.fee_convert_atoms, defaulting to 1 atom only when unset.
 function oampExpectedConvertAtoms(assetId){
   const a = (typeof oampAssets !== 'undefined' && oampAssets) ? oampAssets[assetId] : null;
-  const raw = a && a.rules && a.rules.fee_convert_atoms;
-  const n = raw != null && raw !== '' ? oampParseAtoms(raw) : null;
-  return (n != null && n > 0n) ? n : 1n;
+  const raw = a && a.rules ? a.rules.fee_convert_atoms : undefined;
+  if(raw !== undefined && raw !== null && raw !== ''){
+    const n = oampParseAtoms(raw);
+    if(n !== null) return n;
+  }
+  return 1n;
 }
 function oampTaggedHash(tag, ...chunks){
   const th = sha256(new TextEncoder().encode(tag));
@@ -10596,18 +10599,28 @@ async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
       recipientScript=myEnclave.script;
     } else {
       const rAddr=await oampFetch('/v1/users/'+encodeURIComponent(recipientAid)+'/address?asset='+encodeURIComponent(assetId));
-      let rPub=String((rAddr && rAddr.user_pubkey)||'').toLowerCase();
+      const hasAddrPub=!!(rAddr && rAddr.user_pubkey!=null && String(rAddr.user_pubkey).trim()!=='');
+      const addrPub=hasAddrPub ? String(rAddr.user_pubkey).trim().toLowerCase() : '';
+      const hasAddrScript=!!(rAddr && rAddr.script_pubkey!=null && String(rAddr.script_pubkey).trim()!=='');
+      const addrScript=hasAddrScript ? String(rAddr.script_pubkey).trim().toLowerCase() : '';
+      let rPub=addrPub;
       let aidOk=/^[0-9a-f]{64}$/.test(rPub) && openampComputeAid([rPub])===recipientAid;
       if(!aidOk){
         const rUser=await oampFetch('/v1/users/'+encodeURIComponent(recipientAid));
         const pubs=Array.isArray(rUser && rUser.pubkeys) ? rUser.pubkeys.map(p=>String(p||'').toLowerCase()) : [];
         if(pubs.length && pubs.every(p=>/^[0-9a-f]{64}$/.test(p)) && openampComputeAid(pubs)===recipientAid){
-          rPub=pubs[0]; aidOk=true;
+          if(hasAddrPub){
+            if(!pubs.includes(addrPub)) throw new Error('recipient user_pubkey is not a member of recipient AID');
+            rPub=addrPub; aidOk=true;
+          } else {
+            if(pubs.length>1 && !hasAddrScript) throw new Error('multi-key recipient address is missing user_pubkey and script_pubkey');
+            rPub=pubs[0]; aidOk=true;
+          }
         }
       }
       if(!aidOk) throw new Error('recipient pubkey could not be verified against recipient AID');
       recipientScript=oampBuildEnclaveScript(rPub, myEnclave.policyX, myEnclave.clawSibling);
-      if(rAddr && rAddr.script_pubkey && String(rAddr.script_pubkey).toLowerCase()!==recipientScript)
+      if(hasAddrScript && addrScript!==recipientScript)
         throw new Error('recipient script_pubkey does not match locally derived enclave script');
     }
     // MANDATORY safety mechanism: recompute each sighash and refuse on mismatch (never trust to_sign).
@@ -10640,6 +10653,8 @@ async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
 
   // Build the confirm modal from the DECODED, LOCALLY VERIFIED effects (never the server's word).
   const isSelf=recipientAid===OAMP_AID;
+  const aidLower=String(assetId).toLowerCase();
+  const conv=oampParseAtoms(draft.convert_atoms ?? 0n) ?? 0n;
   const netOutflow=myIn > myOut ? myIn - myOut : 0n;
   const feeOutflow=isSelf ? netOutflow : (netOutflow > atoms ? netOutflow - atoms : 0n);
   const kv=[];
@@ -10649,23 +10664,31 @@ async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
   kv.push(['Total leaving your enclave', fmtAtoms(netOutflow, meta.precision)+' '+meta.ticker]);
   if(feeOutflow>0n)
     kv.push(['Fee (converted)', fmtAtoms(feeOutflow, meta.precision)+' '+meta.ticker+' (in-asset)']);
-  const tickerOf=(hex)=> String(hex).toLowerCase()===String(assetId).toLowerCase() ? meta.ticker : (String(hex).toLowerCase()===String(POLICY_HEX).toLowerCase() ? 'tSEQ' : (assetMeta(hex).ticker||(hex?hex.slice(0,8)+'…':'?')));
-  const precOf=(hex)=> String(hex).toLowerCase()===String(assetId).toLowerCase() ? meta.precision : (String(hex).toLowerCase()===String(POLICY_HEX).toLowerCase() ? 8 : (assetMeta(hex).precision||0));
+  const tickerOf=(hex)=> String(hex).toLowerCase()===aidLower ? meta.ticker : (String(hex).toLowerCase()===String(POLICY_HEX).toLowerCase() ? 'tSEQ' : (assetMeta(hex).ticker||(hex?hex.slice(0,8)+'…':'?')));
+  const precOf=(hex)=> String(hex).toLowerCase()===aidLower ? meta.precision : (String(hex).toLowerCase()===String(POLICY_HEX).toLowerCase() ? 8 : (assetMeta(hex).precision||0));
   // Show every decoded explicit fee output rather than trusting draft.fee_sats or hiding is_fee outputs.
   for(const o of (effects.outputs||[])){
     if(o.is_fee) kv.push(['Network fee', fmtAtoms(BigInt(o.value), precOf(o.asset))+' '+tickerOf(o.asset)]);
   }
   const spent=(effects.my_inputs_spent||[]).length;
   kv.push(['Spending', spent+' of your '+meta.ticker+' enclave '+(spent===1?'output':'outputs')]);
-  // Label every non-fee output honestly by verified script.
+  // Label every non-fee output honestly by verified script, and explicitly warn on any
+  // restricted-asset output leaving to a third-party script when a conversion fee is charged.
+  const thirdPartyWarns=[];
   for(const o of (effects.outputs||[])){
     if(o.is_fee) continue;
     const amt=fmtAtoms(BigInt(o.value), precOf(o.asset))+' '+tickerOf(o.asset);
     const spk=String(o.script||'').toLowerCase();
+    const isOther=!o.mine && spk!==recipientScript;
+    const isRestricted=String(o.asset||'').toLowerCase()===aidLower;
     const dest=o.mine ? 'to you (change/receipt)'
       : (spk===recipientScript ? 'to recipient ('+recipientAid.slice(0,10)+'…)' : 'to other script ('+(spk?spk.slice(0,16)+'…':'none')+')');
     kv.push(['Output', amt+' '+dest]);
+    if(isRestricted && isOther && conv>0n){
+      thirdPartyWarns.push('⚠ '+amt+' leaving your enclave to third-party script '+(spk||'none')+' (conversion fee destination — verify amount and script before signing)');
+    }
   }
+  for(const w of thirdPartyWarns) kv.push(['Warning', w]);
 
   const {m, ok, st} = modalRows({title:'Confirm restricted-asset transfer', kv});
   ok.onclick=async()=>{
@@ -13662,24 +13685,25 @@ function renderOampHistory(){
   }
 }
 // Re-check every tracked transfer against /api/tx/<id> and refresh its Bitcoin anchor depth.
-// Already-confirmed transfers are never downgraded to pending by a 404 or an unconfirmed status
-// response; pending transfers promote once the explorer reports them confirmed.
+// Already-confirmed transfers are never downgraded to pending by a 404, transient error, or an
+// unconfirmed status response; if a reorg confirms the transfer in a new block, blockHash and
+// anchorDepth update cleanly. Pending transfers promote once the explorer reports them confirmed.
 async function refreshOampHistory(){
   const xfers=oampLoadTransfers(); if(!xfers.length) return;
   let changed=false;
   await Promise.all(xfers.map(async x=>{
     try{
-      if(!x.confirmed || !x.blockHash){
+      try{
         const r=await fetch(`/api/tx/${x.txid}`);
         if(r.ok){
           const tx=await r.json();
           const j=tx && tx.status;
-          if(j && j.confirmed){
+          if(j && j.confirmed===true){
             if(!x.confirmed){ x.confirmed=true; changed=true; }
-            if(j.block_hash && j.block_hash!==x.blockHash){ x.blockHash=j.block_hash; changed=true; }
+            if(j.block_hash && j.block_hash!==x.blockHash){ x.blockHash=j.block_hash; x.anchorDepth=null; changed=true; }
           }
         }
-      }
+      }catch{ /* transient/network error — preserve last known confirmed state */ }
       if(x.confirmed && x.blockHash){
         const a=await fetch(location.origin+'/anchor/'+x.blockHash).then(rr=>rr.ok?rr.json():null).catch(()=>null);
         const anchorH = a && a.anchorheight!=null ? Number(a.anchorheight) : null;

@@ -397,6 +397,11 @@ test('explicit transfer displays total outflow, converted fee, decoded is_fee ou
   const outRows = kv.filter(([k]) => k === 'Output').map(([, v]) => v)
   assert.ok(outRows.some((v) => v.includes('3.00 BONDX') && v.includes('to recipient')), 'verified recipient output labelled to recipient')
   assert.ok(outRows.some((v) => v.includes('0.10 BONDX') && !v.includes('to recipient')), 'issuer conversion output is NOT mislabelled to recipient')
+  const warnRows = kv.filter(([k]) => k === 'Warning').map(([, v]) => v)
+  assert.ok(
+    warnRows.some((v) => v.includes('0.10 BONDX') && v.includes(ISSUER_SCRIPT)),
+    'non-zero convert output to third-party script displays explicit warning with exact script and amount',
+  )
 
   await res.modals[0].ok.onclick()
   assert.deepEqual(res.signed, [DIGEST])
@@ -420,6 +425,146 @@ test('explicit transfer displays total outflow, converted fee, decoded is_fee ou
   })
   assert.equal(mergedSelf.err, '')
   assert.equal(mergedSelf.modals.length, 1, 'valid merged self-transfer must be accepted')
+})
+
+test('multi-key recipient AID prefers verified rAddr.user_pubkey and refuses forged key, hostile key-order, or mismatched script_pubkey', async () => {
+  const KEY0 = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5'
+  const KEY1 = RECIP_XONLY
+  const MULTI_AID = computeAidJs([KEY0, KEY1])
+  const KEY0_SCRIPT = deriveScript(KEY0)
+  const KEY1_SCRIPT = deriveScript(KEY1)
+  const makeEffects = (script) => ({
+    any_confidential: false,
+    my_inputs_spent: [0],
+    inputs: [{ index: 0, asset: ASSET, value: 1000, mine: true }],
+    outputs: [
+      { index: 0, asset: ASSET, value: 300, script, is_fee: false, mine: false },
+      { index: 1, asset: ASSET, value: 690, script: MY_SCRIPT, is_fee: false, mine: true },
+      { index: 2, asset: ASSET, value: 10, script: ISSUER_SCRIPT, is_fee: false, mine: false },
+      { index: 3, asset: POLICY, value: 500, script: '', is_fee: true, mine: false },
+    ],
+  })
+
+  // 1) Valid multi-key: rAddr.user_pubkey === pubs[1] matching script_pubkey -> accepted.
+  const okMulti = await runReview({
+    draft: baseDraft,
+    recipientAid: MULTI_AID,
+    recipAddrResp: { user_pubkey: KEY1, script_pubkey: KEY1_SCRIPT },
+    recipUserResp: { aid: MULTI_AID, pubkeys: [KEY0, KEY1] },
+    effects: makeEffects(KEY1_SCRIPT),
+  })
+  assert.equal(okMulti.err, '', 'valid multi-key recipient with rAddr.user_pubkey === pubs[1] must pass')
+  assert.equal(okMulti.modals.length, 1)
+
+  // 2) Valid multi-key: script_pubkey omitted, but rAddr.user_pubkey === pubs[1] verified in pubs -> accepted.
+  const okNoScript = await runReview({
+    draft: baseDraft,
+    recipientAid: MULTI_AID,
+    recipAddrResp: { user_pubkey: KEY1 },
+    recipUserResp: { aid: MULTI_AID, pubkeys: [KEY0, KEY1] },
+    effects: makeEffects(KEY1_SCRIPT),
+  })
+  assert.equal(okNoScript.err, '', 'multi-key with verified rAddr.user_pubkey and omitted script_pubkey must pass')
+  assert.equal(okNoScript.modals.length, 1)
+
+  // 3) Refusal: rAddr.user_pubkey is present and NOT in pubs (even when script_pubkey is omitted).
+  const forgedPub = await runReview({
+    draft: baseDraft,
+    recipientAid: MULTI_AID,
+    recipAddrResp: { user_pubkey: ISSUER_X },
+    recipUserResp: { aid: MULTI_AID, pubkeys: [KEY0, KEY1] },
+    effects: makeEffects(KEY0_SCRIPT),
+  })
+  assert.equal(forgedPub.modals.length, 0, 'must refuse rAddr.user_pubkey not in pubs')
+  assert.match(forgedPub.err, /user_pubkey|member|AID/i)
+
+  // 4) Refusal: hostile key-order / ambiguous multi-key with BOTH user_pubkey and script_pubkey omitted.
+  const ambiguous = await runReview({
+    draft: baseDraft,
+    recipientAid: MULTI_AID,
+    recipAddrResp: {},
+    recipUserResp: { aid: MULTI_AID, pubkeys: [KEY0, KEY1] },
+    effects: makeEffects(KEY0_SCRIPT),
+  })
+  assert.equal(ambiguous.modals.length, 0, 'must refuse multi-key address omitting both user_pubkey and script_pubkey')
+  assert.match(ambiguous.err, /multi-key|user_pubkey|script_pubkey/i)
+
+  // 5) Refusal: hostile key-order where user_pubkey is omitted and script_pubkey does not match pubs[0].
+  const badOrder = await runReview({
+    draft: baseDraft,
+    recipientAid: MULTI_AID,
+    recipAddrResp: { script_pubkey: KEY1_SCRIPT },
+    recipUserResp: { aid: MULTI_AID, pubkeys: [KEY0, KEY1] },
+    effects: makeEffects(KEY1_SCRIPT),
+  })
+  assert.equal(badOrder.modals.length, 0, 'must refuse mismatched script_pubkey under hostile key-order')
+  assert.match(badOrder.err, /script_pubkey|derived/i)
+
+  // 6) Refusal: rAddr.user_pubkey === pubs[1], but rAddr.script_pubkey matches pubs[0] instead.
+  const mismatchedScript = await runReview({
+    draft: baseDraft,
+    recipientAid: MULTI_AID,
+    recipAddrResp: { user_pubkey: KEY1, script_pubkey: KEY0_SCRIPT },
+    recipUserResp: { aid: MULTI_AID, pubkeys: [KEY0, KEY1] },
+    effects: makeEffects(KEY1_SCRIPT),
+  })
+  assert.equal(mismatchedScript.modals.length, 0, 'must refuse script_pubkey disagreeing with verified rAddr.user_pubkey')
+  assert.match(mismatchedScript.err, /script_pubkey|derived/i)
+})
+
+test('oampExpectedConvertAtoms preserves explicit 0 as 0n and defaults to 1n only when unset', async () => {
+  const src = optFn('function oampParseAtoms(') + '\n' + optFn('function oampExpectedConvertAtoms(') + '\nthis.calc = oampExpectedConvertAtoms;'
+  const calcFor = (rules) => {
+    const sb = { BigInt, Number, String, oampAssets: rules === undefined ? {} : { [ASSET]: { id: ASSET, rules } } }
+    vm.createContext(sb)
+    vm.runInContext(src, sb)
+    return sb.calc(ASSET)
+  }
+  assert.equal(calcFor({ fee_convert_atoms: 0 }), 0n, 'explicit numeric 0 must return 0n, not 1n')
+  assert.equal(calcFor({ fee_convert_atoms: '0' }), 0n, 'explicit string "0" must return 0n, not 1n')
+  assert.equal(calcFor({ fee_convert_atoms: 0n }), 0n, 'explicit BigInt 0n must return 0n, not 1n')
+  assert.equal(calcFor({ fee_convert_atoms: 15 }), 15n)
+  assert.equal(calcFor({ fee_convert_atoms: null }), 1n, 'null defaults to 1n')
+  assert.equal(calcFor({ fee_convert_atoms: '' }), 1n, 'empty string defaults to 1n')
+  assert.equal(calcFor({}), 1n, 'missing field defaults to 1n')
+  assert.equal(calcFor(undefined), 1n, 'missing asset defaults to 1n')
+
+  // End-to-end review with explicit fee_convert_atoms: 0 refuses convert_atoms: 1 and accepts convert_atoms: 0 without warning.
+  const drainAttempt = await runReview({
+    draft: { ...baseDraft, convert_atoms: 1 },
+    feeConvertAtoms: 0,
+    effects: {
+      any_confidential: false,
+      my_inputs_spent: [0],
+      inputs: [{ index: 0, asset: ASSET, value: 1000, mine: true }],
+      outputs: [
+        { index: 0, asset: ASSET, value: 300, script: RECIP_SCRIPT, is_fee: false, mine: false },
+        { index: 1, asset: ASSET, value: 699, script: MY_SCRIPT, is_fee: false, mine: true },
+        { index: 2, asset: ASSET, value: 1, script: ISSUER_SCRIPT, is_fee: false, mine: false },
+        { index: 3, asset: POLICY, value: 500, script: '', is_fee: true, mine: false },
+      ],
+    },
+  })
+  assert.equal(drainAttempt.modals.length, 0, 'explicit fee_convert_atoms: 0 must refuse 1-atom convert drain')
+  assert.match(drainAttempt.err, /converted fee.*exceeds|refusing to sign/i)
+
+  const zeroOk = await runReview({
+    draft: { ...baseDraft, convert_atoms: 0 },
+    feeConvertAtoms: 0,
+    effects: {
+      any_confidential: false,
+      my_inputs_spent: [0],
+      inputs: [{ index: 0, asset: ASSET, value: 1000, mine: true }],
+      outputs: [
+        { index: 0, asset: ASSET, value: 300, script: RECIP_SCRIPT, is_fee: false, mine: false },
+        { index: 1, asset: ASSET, value: 700, script: MY_SCRIPT, is_fee: false, mine: true },
+        { index: 2, asset: POLICY, value: 500, script: '', is_fee: true, mine: false },
+      ],
+    },
+  })
+  assert.equal(zeroOk.err, '')
+  assert.equal(zeroOk.modals.length, 1)
+  assert.equal(zeroOk.modals[0].cfg.kv.filter(([k]) => k === 'Warning').length, 0, 'zero-convert transfer has no third-party warning')
 })
 
 const pkgDir = fileURLToPath(new URL('./pkg', import.meta.url))

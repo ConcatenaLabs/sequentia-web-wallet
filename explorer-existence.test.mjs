@@ -197,9 +197,11 @@ test('refreshStakes preserves a previously confirmed stake on a single 404 and o
   assert.equal(list.length, 0, 'repeated 404 past grace retires orphaned stake')
 })
 
-test('refreshOampHistory does not downgrade a confirmed transfer on 200 {confirmed:false} or 404, and queries /api/tx/<id> (#888)', async () => {
+test('refreshOampHistory re-checks /api/tx/<id> for confirmed rows, updates blockHash on reorg, and never downgrades confirmed rows (#888)', async () => {
   const src = fn1('async function refreshOampHistory(') + '\nthis.run = refreshOampHistory;'
-  const CONFIRMED_TX = 'aa'.repeat(32)
+  const CONFIRMED_WITH_BH = 'aa'.repeat(32)
+  const CONFIRMED_NO_BH = 'cc'.repeat(32)
+  const CONFIRMED_REORG = 'dd'.repeat(32)
   const PENDING_TX = 'bb'.repeat(32)
   const runCase = async ({ xfers, fetchFn }) => {
     let saved = xfers
@@ -218,29 +220,47 @@ test('refreshOampHistory does not downgrade a confirmed transfer on 200 {confirm
     return saved
   }
 
-  // Explorer returns 404 on /api/tx/<confirmed>, 200 {confirmed:false} on /api/tx/<confirmed>/status,
-  // and 200 {status:{confirmed:true, block_hash:'bh'}} on /api/tx/<pending>.
+  // Explorer returns:
+  // - 200 { status: { confirmed: false } } on CONFIRMED_WITH_BH (must fetch /api/tx/<id>, must NOT downgrade)
+  // - 404 on CONFIRMED_NO_BH (must fetch /api/tx/<id>, must NOT downgrade)
+  // - 200 { status: { confirmed: true, block_hash: 'bh_reorg' } } on CONFIRMED_REORG (must update blockHash & anchorDepth)
+  // - 200 { status: { confirmed: true, block_hash: 'bh1' } } on PENDING_TX (promotes pending -> confirmed)
   const asked = []
   const res = await runCase({
     xfers: [
-      { txid: CONFIRMED_TX, confirmed: true, blockHash: 'bh0', anchorDepth: 3 },
+      { txid: CONFIRMED_WITH_BH, confirmed: true, blockHash: 'bh0', anchorDepth: 3 },
+      { txid: CONFIRMED_NO_BH, confirmed: true, blockHash: null, anchorDepth: null },
+      { txid: CONFIRMED_REORG, confirmed: true, blockHash: 'bh_old', anchorDepth: 9 },
       { txid: PENDING_TX, confirmed: false, blockHash: null, anchorDepth: null },
     ],
     fetchFn: async (url) => {
       asked.push(url)
       if (url.endsWith('/anchor/bh0')) return { ok: true, status: 200, json: async () => ({ anchorheight: 100 }) }
       if (url.endsWith('/anchor/bh1')) return { ok: true, status: 200, json: async () => ({ anchorheight: 104 }) }
+      if (url.endsWith('/anchor/bh_reorg')) return { ok: true, status: 200, json: async () => ({ anchorheight: 102 }) }
       if (url === 'http://btc/blocks/tip/height') return { ok: true, status: 200, text: async () => '105' }
-      if (url === `/api/tx/${CONFIRMED_TX}/status`) return { ok: true, status: 200, json: async () => ({ confirmed: false }) }
-      if (url === `/api/tx/${CONFIRMED_TX}`) return { ok: true, status: 200, json: async () => ({ txid: CONFIRMED_TX, status: { confirmed: false } }) }
+      if (url === `/api/tx/${CONFIRMED_WITH_BH}`) return { ok: true, status: 200, json: async () => ({ txid: CONFIRMED_WITH_BH, status: { confirmed: false } }) }
+      if (url === `/api/tx/${CONFIRMED_NO_BH}`) return { ok: false, status: 404, json: async () => null }
+      if (url === `/api/tx/${CONFIRMED_REORG}`) return { ok: true, status: 200, json: async () => ({ txid: CONFIRMED_REORG, status: { confirmed: true, block_hash: 'bh_reorg' } }) }
       if (url === `/api/tx/${PENDING_TX}`) return { ok: true, status: 200, json: async () => ({ txid: PENDING_TX, status: { confirmed: true, block_hash: 'bh1' } }) }
       return { ok: false, status: 404, json: async () => null }
     },
   })
-  const c = res.find((x) => x.txid === CONFIRMED_TX)
+  const cWithBh = res.find((x) => x.txid === CONFIRMED_WITH_BH)
+  const cNoBh = res.find((x) => x.txid === CONFIRMED_NO_BH)
+  const cReorg = res.find((x) => x.txid === CONFIRMED_REORG)
   const p = res.find((x) => x.txid === PENDING_TX)
-  assert.equal(c.confirmed, true, 'already-confirmed row must not downgrade to pending on 200 {confirmed:false}')
-  assert.equal(c.anchorDepth, 6, 'anchorDepth still refreshes for confirmed row')
+
+  assert.ok(asked.includes(`/api/tx/${CONFIRMED_WITH_BH}`), 'must actually fetch /api/tx/<id> for confirmed row with blockHash')
+  assert.ok(asked.includes(`/api/tx/${CONFIRMED_NO_BH}`), 'must actually fetch /api/tx/<id> for confirmed row without blockHash')
+  assert.ok(asked.includes(`/api/tx/${CONFIRMED_REORG}`), 'must actually fetch /api/tx/<id> for confirmed row to detect reorg')
+  assert.equal(cWithBh.confirmed, true, 'already-confirmed row must not downgrade to pending on 200 {confirmed:false}')
+  assert.equal(cWithBh.blockHash, 'bh0')
+  assert.equal(cWithBh.anchorDepth, 6, 'anchorDepth still refreshes for confirmed row')
+  assert.equal(cNoBh.confirmed, true, 'already-confirmed row without blockHash must not downgrade on 404')
+  assert.equal(cReorg.confirmed, true)
+  assert.equal(cReorg.blockHash, 'bh_reorg', 'reorg updates blockHash on confirmed row')
+  assert.equal(cReorg.anchorDepth, 4, 'anchorDepth refreshes against new reorged blockHash')
   assert.equal(p.confirmed, true, 'pending row promotes to confirmed')
   assert.equal(p.blockHash, 'bh1')
   assert.equal(p.anchorDepth, 2)
