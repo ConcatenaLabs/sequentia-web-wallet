@@ -711,10 +711,12 @@ The route is inferred from the pair:
   and leaves the order in the form to review again.
 - **Cross-chain** (BTC ↔ asset): a hash-time-locked-contract (HTLC) atomic swap between
   Bitcoin testnet4 and Sequentia. Before revealing any secret the wallet verifies the
-  counterparty leg on-chain AND checks that the Sequentia block anchors at or above the
-  Bitcoin leg's height. Bitcoin anchoring is what makes this safe: if Bitcoin reorganizes,
-  Sequentia reorganizes with it, so an anchored Sequentia leg cannot outlive the Bitcoin leg
-  it depends on.
+  counterparty leg on-chain, refuses replaceable or timelocked lock transactions, AND checks
+  that the Sequentia block anchors at or above the Bitcoin leg's height. Because a Sequentia
+  block follows its Bitcoin anchor, a Bitcoin reorganization drops the anchored Sequentia
+  block; valid transactions still return to the mempool and can be mined again, so anchor
+  alignment and non-replaceable locks lower the risk of losing one side without the other
+  rather than eliminating reorg risk automatically.
 - **Instant (Lightning)** and **mixed** rails for BTC ↔ asset appear when the Lightning
   backend is reachable (see below).
 

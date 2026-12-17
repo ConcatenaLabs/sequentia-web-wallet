@@ -43,9 +43,9 @@
 //  • SEQ equal standing — the SEQ asset is shown by its `assetMeta` ticker, no
 //    privileged "native" hero; BTC is the parent-chain leg, labelled as such.
 //  • Reference currency — amounts carry an `≈ <ref>` hint where priced.
-//  • Anchor-aware finality — the anchor gate + success copy say the Sequentia leg is
-//    bound to a Bitcoin block and can reorg only if Bitcoin does (never
-//    "instant/irreversible").
+//  • Anchor-aware finality — the anchor gate + success copy state that the Sequentia
+//    block follows its Bitcoin anchor (a Bitcoin reorg drops the anchored block, though
+//    valid transactions return to the mempool and can be mined again; never "instant/irreversible").
 //
 // THE BTC-LEG WRINKLE (see also the verify harness): in production the BTC leg
 // is a real Bitcoin testnet4 tx built/funded/refunded by btc.js. For headless
@@ -61,6 +61,7 @@ import * as xc from './xcourier.js';       // cross-chain courier transport (ord
 import { secp256k1 } from './btc.js';      // session key for the swap's reattach credential
 import * as seqob from './seqob.js';        // order-book relay client (fetchBook, base, Crypter)
 import { T4_WAIT } from './btc-wait.js';   // the one wording for a wait on testnet4 blocks
+import { checkLockTxFinality } from './swap-lock-finality.js';
 
 let C = null;            // the injected app context (see index.html initXswapTab)
 let XMARKETS = [];       // [{ btc_asset, seq_asset, name, seq_reserve, btc_reserve, price_seq_per_btc }]
@@ -1240,12 +1241,15 @@ async function onLockBtc(){
 // POST and nothing to click.)
 
 // ---- step 4: anchor-ordering verification (FIRST-CLASS, MANDATORY GATE) ----
-// The Sequentia value-add. We REQUIRE the asset leg's OWN Bitcoin anchor >= btc_leg.height
-// before allowing the SEQ claim: the Sequentia leg is bound to a Bitcoin block at or
-// after the one your BTC lock confirmed in, so it can't outlive your BTC — if
-// Bitcoin reorgs your lock away, the Sequentia leg reorgs with it. We read the anchor of
-// the leg's OWN block (seq_leg.block_hash) from a full node (fetchLegAnchorEvidence) — the FIXED
-// safety quantity, not the rising chain tip and not the maker's self-reported number.
+// We REQUIRE the asset leg's OWN Bitcoin anchor >= btc_leg.height (and a non-replaceable,
+// locktime-0 lock transaction) before allowing the SEQ claim: the Sequentia block anchors
+// to a Bitcoin block at or after the one your BTC lock confirmed in, so a Bitcoin reorg
+// drops the anchored Sequentia block too (valid transactions still return to the mempool
+// and can be mined again; anchor alignment and refusing replaceable/timelocked locks lower
+// the risk of one side surviving without the other, without eliminating reorg risk). We read
+// the anchor of the leg's OWN block (seq_leg.block_hash) from a full node
+// (fetchLegAnchorEvidence) — the FIXED safety quantity, not the rising chain tip and not the
+// maker's self-reported number.
 // Value-binding gate: the maker's locked Sequentia leg must match what we agreed to
 // buy (asset + at least the agreed amount). Without it, a malicious maker locks dust
 // or a substituted asset; we claim it, leak the preimage, and they sweep our full BTC.
@@ -1276,13 +1280,15 @@ function verifyLeg(){
 // verifyAnchor(legAnchor): gate on the SWAP LEG'S OWN Bitcoin anchor — the anchor of the Sequentia
 // block that CONTAINS the maker's HTLC (seq_leg.block_hash), read from a full node — NOT the chain
 // tip. A block's anchor is FIXED: it never rises as the chain advances, so the tip climbing past
-// your lock does NOT make the leg safe. Per doc/sequentia/03-bitcoin-anchoring.md, "a Sequentia leg
-// can never outlive the Bitcoin block it anchors" and must confirm "with an anchor height at or
-// above the Bitcoin leg's height". So the ONLY safe condition is a_seg >= bh:
+// your lock does NOT make the leg safe. Requiring a_seg >= bh ensures a Bitcoin reorg that drops
+// your BTC lock's block also drops the anchored Sequentia block (valid transactions still return
+// to the mempool and can be mined again, so anchor alignment lowers rather than eliminates reorg
+// risk, paired with refusing replaceable or timelocked locks):
 //   legAnchor < 0        -> the leg's block isn't confirmed/anchored yet (transient — WAIT for it).
-//   0 <= legAnchor < bh  -> the leg is anchored BEFORE your lock and is FIXED there: it can outlive
-//                           your BTC in a reorg, so DO NOT claim — refund. Waiting cannot fix this.
-//   legAnchor >= bh      -> safe to reveal the secret and claim.
+//   0 <= legAnchor < bh  -> the leg's block is anchored BEFORE your BTC lock and is FIXED there:
+//                           a Bitcoin reorg could drop your BTC lock's block without dropping the
+//                           Sequentia block, so DO NOT claim — refund. Waiting cannot fix this.
+//   legAnchor >= bh      -> anchor alignment satisfied (still gated on quorum certification and lock finality).
 // (A wrong-asset/short-amount leg is rejected earlier and terminally by verifyLeg.)
 function verifyAnchor(legAnchor){
   if (!SWAP || !SWAP.seq_leg) return { ok: false, reason: 'no Sequentia leg yet' };
@@ -1297,7 +1303,7 @@ function verifyAnchor(legAnchor){
   if (!Number.isFinite(a) || a < 0)
     return { ok: false, anchor_height: a, btc_height: bh, unconfirmed: true, reason: 'the maker’s Sequentia leg is not yet confirmed and anchored to Bitcoin' };
   if (!(a >= bh))
-    return { ok: false, anchor_height: a, btc_height: bh, unsafe: true, reason: `the asset leg is anchored at Bitcoin height ${a}, BEFORE your BTC lock (${bh}); it could outlive your BTC in a reorg, so it is NOT safe to claim · refund your BTC after ${btcRefundText(SWAP.btc_locktime)}` };
+    return { ok: false, anchor_height: a, btc_height: bh, unsafe: true, reason: `the asset leg's block is anchored at Bitcoin height ${a}, BEFORE your BTC lock (${bh}); a Bitcoin reorg could drop your BTC lock's block without dropping this Sequentia block, so it is NOT safe to claim · refund your BTC after ${btcRefundText(SWAP.btc_locktime)}` };
   return { ok: true, anchor_height: a, btc_height: bh };
 }
 
@@ -1345,13 +1351,50 @@ async function fetchLegAnchorEvidence(){
   return { anchor: -1, statusOk: false, certified: null };   // unconfirmed/unreadable -> caller waits
 }
 
+// Re-read the counterparty's Sequentia lock transaction raw wire hex live (never cached or
+// peer-supplied) so the buyer finality gate inspects the actual nLockTime and input nSequence.
+async function fetchLockTxHex(txid){
+  if (!txid) return null;
+  if (C && C.seqLeg && typeof C.seqLeg.readTxHex === 'function'){
+    try {
+      const hex = await C.seqLeg.readTxHex(txid);
+      return (typeof hex === 'string' && hex.trim()) ? hex.trim() : null;
+    } catch { return null; }
+  }
+  try {
+    const base = (C && C.SEQ_ESPLORA) || (typeof location !== 'undefined' ? (location.origin + '/api') : '');
+    const r = await fetch(base + '/tx/' + encodeURIComponent(txid) + '/hex', { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return null;
+    const hex = (await r.text()).trim();
+    return (hex && hex.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(hex)) ? hex : null;
+  } catch { return null; }
+}
+
+// Verify the maker's Sequentia asset lock is non-replaceable (all input nSequence >= 0xfffffffe)
+// and carries nLockTime === 0. Fails closed on unreadable/malformed tx hex.
+async function verifyLockFinality(){
+  const txid = SWAP && SWAP.seq_leg && SWAP.seq_leg.txid;
+  if (!txid) return { ok: false, unconfirmed: true, reason: 'no Sequentia leg txid yet' };
+  const hex = await fetchLockTxHex(txid);
+  if (!hex) return { ok: false, unconfirmed: true, reason: 'could not read the maker’s Sequentia lock transaction hex to verify finality' };
+  const fin = checkLockTxFinality(hex);
+  if (!fin.ok){
+    return {
+      ok: false,
+      unsafe: true,
+      reason: `the maker’s Sequentia asset lock is unsafe (${fin.reason}); do NOT reveal the secret · refund your BTC after ${btcRefundText(SWAP.btc_locktime)}`,
+    };
+  }
+  return { ok: true };
+}
+
 // verifyAnchorFull is the CLAIM gate, and it is the JS twin of the daemon's
-// VerifySeqLegSafe — all THREE conjuncts, not just the ordering one:
+// VerifySeqLegSafe plus lock-transaction finality — all FOUR conjuncts:
 //   1. the leg block's own anchor >= our BTC-leg height   (verifyAnchor; TERMINAL when it fails)
 //   2. the node's anchorstatus is "ok"                    (transient; wait it out)
 //   3. the leg's block is quorum-certified                (transient; countersignatures accrue)
-// Before this, the wallet checked only (1) — weaker than both the Go taker and
-// the wallet's own reverse-direction maker gate in xmaker.js.
+//   4. the leg tx itself has nLockTime === 0 and non-RBF inputs (nSequence >= 0xfffffffe),
+//      re-read live from raw wire hex                     (TERMINAL when replaceable/timelocked)
 async function verifyAnchorFull(){
   const ev = await fetchLegAnchorEvidence();
   const gate = verifyAnchor(ev.anchor);
@@ -1362,6 +1405,10 @@ async function verifyAnchorFull(){
   if (ev.certified === false)
     return { ok: false, anchor_height: ev.anchor, btc_height: gate.btc_height, unconfirmed: true,
       reason: 'the block holding the asset leg is not yet quorum-certified by the Sequentia committee' };
+  const fin = await verifyLockFinality();
+  if (!fin.ok)
+    return { ok: false, anchor_height: ev.anchor, btc_height: gate.btc_height,
+      unsafe: !!fin.unsafe, unconfirmed: !!fin.unconfirmed, reason: fin.reason };
   return gate;
 }
 
@@ -1435,8 +1482,9 @@ async function seqTipHeight(){
 
 // The anchor gate WAITS only for the maker's asset block to CONFIRM and expose its own Bitcoin
 // anchor — NOT for the chain tip to advance. A block's anchor is fixed, so the tip is irrelevant to
-// it: once the leg confirms, its fate is decided. a_seg >= bh -> claim. a_seg < bh -> the leg is
-// anchored before your lock and can outlive your BTC in a reorg, so it is TERMINALLY unsafe (waiting
+// it: once the leg confirms, its anchor is fixed. a_seg >= bh -> proceed to finality checks and claim.
+// a_seg < bh -> the leg's block is anchored before your BTC lock (a Bitcoin reorg could drop your
+// BTC lock's block without dropping the Sequentia block), so it is TERMINALLY unsafe (waiting
 // cannot help) -> refund. Bail to a refund near T_btc if the block never confirms. The secret is
 // never revealed while waiting. (Does NOT persist a claim-enabling value — claimSeq re-reads the
 // leg's live anchor from the node at claim time, so a stale/spoofed number can't pre-authorize it.)
@@ -2040,7 +2088,7 @@ function stepAnchorCard(){
     body.push(kvRow('Sequentia anchor_height', String(SWAP.seq_leg.anchor_height)));
     body.push(kvRow('Your BTC-leg height', String(SWAP.btc_leg.height)));
     if (gate.ok){
-      body.push(okLine(`Anchor verified: anchor_height ${gate.anchor_height} ≥ your BTC-leg height ${gate.btc_height} - the Sequentia leg is bound to a Bitcoin block ≥ your BTC lock, so it can't outlive your BTC.`));
+      body.push(okLine(`Anchor verified: anchor_height ${gate.anchor_height} ≥ your BTC-leg height ${gate.btc_height} - the Sequentia block anchors at or after your BTC lock (lowering reorg mismatch risk; valid transactions still return to the mempool if a block is reorganised, and replaceable or timelocked locks are refused).`));
     } else {
       body.push(errLine('Anchor NOT verified: ' + (gate.reason || 'ordering not satisfied') + ' - do NOT claim; refund the BTC leg after T_btc instead.'));
     }
@@ -2097,7 +2145,7 @@ function errLine(t){ const d = C.el('div','status err'); d.textContent = t; retu
 // browser/DOM. Unused by the browser app (which imports initXswap/renderXswap).
 export const __test__ = {
   pick, normMarket, normSeqLeg,
-  lockBtcLeg, verifyAnchor, verifyAnchorFull, fetchLegAnchorEvidence, verifyLeg, claimSeq,
+  lockBtcLeg, verifyAnchor, verifyAnchorFull, fetchLegAnchorEvidence, verifyLeg, verifyLockFinality, fetchLockTxHex, claimSeq,
   takerDestSpkHex, broadcastSeqTx, startCountdown: () => {},
   // courier internals
   isForwardCrossOffer, bestForwardOffer, normCourierSeqLeg, fetchXquoteCourier, fetchXmarketsCourier,

@@ -372,9 +372,12 @@ Match them; do not invent a new pattern.
   refund branch. Error detail is scrubbed separately (credentials stripped from URLs, absolute
   paths rewritten).
 - **The anchor check is the claim gate, and it has three verdicts, not two.** Unconfirmed means
-  wait; an asset leg anchored at or below the BTC lock height is **terminally** unsafe, because it
-  could outlive the BTC in a reorg. Unknown must be represented as `-1`, never `0` — `0` reads as
-  the terminal verdict. There is no auto-advance past this gate.
+  wait; an asset leg whose block anchors below the BTC lock height is **terminally** unsafe,
+  because a Bitcoin reorganization could drop the BTC lock's block without dropping the anchored
+  Sequentia block (even with aligned anchors, valid transactions return to the mempool on a reorg
+  and can be mined again, so buyers also refuse replaceable or timelocked lock transactions).
+  Unknown must be represented as `-1`, never `0` — `0` reads as the terminal verdict. There is no
+  auto-advance past this gate.
 - **Fail closed.** Missing callbacks throw rather than defaulting; an empty asset stays empty
   rather than matching everything.
 - **Review before broadcast.** Sends, issuance, staking and order placement all route through a

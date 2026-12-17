@@ -65,6 +65,7 @@ import { matchFromTake, makerRailsFromOffer, describeBridge, bridgedTakeSupporte
 // rail-crossing matrix settles PEER-TO-PEER whenever the maker is interactive + can accept BTC-LN, and the
 // LSP leg-bridge ONLY on a genuine mismatch (an on-chain-only / passive maker). See subswap.js.
 import { runTakerReverseSubmarine, runTakerSubmarine, runLspPayerBridge, claimReverseSeqLeg, resumeReversePay, dispatchSubswap, sizeSubswapTake, walkBook, verifySeqLeg as verifySubswapSeqLeg } from './subswap.js';
+import { finishNonReplaceablePset } from './swap-lock-finality.js';
 
 let C = null;            // injected app context (see index.html initSwapTab)
 // The order-book client, indirected so headless tests can script the relay (REST + WS)
@@ -4410,10 +4411,12 @@ function onchainConf(){
 // the first. A Sequentia block anchors to the Bitcoin tip (-anchorminconf defaults to 1), so its
 // anchor is already one block deep when it is made.
 //
-// The burial is waited out only where a Lightning payment is made against an on-chain leg. A
-// reorg of Bitcoin reverts both legs of an on-chain swap together, so nobody loses; across rails
-// it reverts the on-chain leg and leaves the Lightning payment standing. seqdex refuses a depth
-// under 2 for that gate (xchain.RunNormal / RunReverse, design §3.2).
+// The burial is waited out where a Lightning payment is made against an on-chain leg. On an
+// on-chain swap, aligning the Sequentia block's anchor with the Bitcoin leg drops the anchored
+// Sequentia block on a Bitcoin reorg (though valid transactions return to the mempool and can be
+// mined again, so anchor alignment and non-replaceable locks lower rather than eliminate reorg
+// risk); across rails a reorg can drop the on-chain leg's block while the Lightning payment
+// stands. seqdex refuses a depth under 2 for that gate (xchain.RunNormal / RunReverse, design §3.2).
 function anchorWaitMinutes(depth){
   const d = Math.max(0, Math.floor(Number(depth) || 0));
   return 1 + Math.max(0, d - 1) * 10;
@@ -5594,6 +5597,7 @@ function subCommonDeps(){
     buildRedeem: (h, c, r, l) => C.wasm.buildSeqHtlcRedeemScript(h, c, r, l),
     htlcSpkHex: (redeem) => C.seqLeg.htlcSpkHex(redeem),
     readOutput: (txid, vout) => C.seqLeg.readOutput(txid, vout),
+    readTxHex: (txid) => C.seqLeg.readTxHex(txid),
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK: bind the anchor block to the ACTUAL funding txid's confirmed
     // status (never the maker-supplied leg.block_hash); verifySeqLeg / waitAnchorBuried fail closed unless the
     // funding tx is CONFIRMED — so a maker cannot pass a fake/mempool leg.
@@ -6527,6 +6531,7 @@ async function resumeOneSubswap(b){
       // it — gate the window (never reveal it if the asset can no longer be claimed before its timeout). A p2p buy
       // ALREADY revealed the secret by PAYING its invoice, so it must always re-claim to recover its asset (no gate).
       { seqClaimKey: C.seqLeg.refundKey(), claimSeq: (p) => C.seqLeg.claim(p),
+        readTxHex: (txid) => C.seqLeg.readTxHex(txid),
         seqTip: () => seqTipHeight(), claimMargin: 120, claimWindowGate: (b.kind === 'lsp-payer-buy') });
       b.state = 'settled'; b.seq_claim_txid = b.seq_claim_txid || 'resumed'; saveSubswap(); try { C.toast('Swap settled · the asset is yours.'); } catch {} try { await C.sync(); } catch {} }
     catch (e){ console.warn('[subswap] resume claim error:', e); b.detail = 'Completing your trade - your funds are safe.'; saveSubswap(); }   // leave RESUMABLE; a retry re-claims (we hold P)
@@ -6573,7 +6578,7 @@ async function resumeOneSubswap(b){
           // CLAIM-WINDOW GATE (bare-P LSP-payer resume): never reveal the secret if the asset can no longer be
           // claimed strictly before its timeout — else the LSP could settle its HELD Bitcoin while the maker refunds.
           await claimReverseSeqLeg({ preimage: b.preimage, leg, asset: b.asset },
-            { seqClaimKey: claimKey, claimSeq: (p) => C.seqLeg.claim(p), seqTip: () => seqTipHeight(), claimMargin: 120, claimWindowGate: true });
+            { seqClaimKey: claimKey, claimSeq: (p) => C.seqLeg.claim(p), readTxHex: (txid) => C.seqLeg.readTxHex(txid), seqTip: () => seqTipHeight(), claimMargin: 120, claimWindowGate: true });
           b.state = 'settled'; b.seq_claim_txid = b.seq_claim_txid || 'resumed'; saveSubswap(); try { C.toast('Swap settled · the asset is yours.'); } catch {} try { await C.sync(); } catch {}
         }
       }
@@ -6817,7 +6822,7 @@ async function fundCovenant(covAddr, spkHex, assetHex, atoms, feeAsset, onSigned
   let b = C.network.txBuilder().addExplicitRecipient(addr, BigInt(atoms), new C.wasm.AssetId(assetHex));
   if (note) b = b.addDataOutput(note, new C.wasm.AssetId(feeAsset || assetHex));   // placeCovenant asked the kit first (kitWritesNotes)
   const exec = async () => {
-    const pset = C.applyFee(b, feeAsset || assetHex).finish(C.wollet);
+    const pset = finishNonReplaceablePset(C.applyFee(b, feeAsset || assetHex), C.wollet, C.wasm.Pset);
     const signed = C.signer.sign(pset);
     const finalized = C.wollet.finalize(signed);
     // The funding's id is known before it is broadcast: kept in the order's record first, so a page

@@ -1707,7 +1707,7 @@
             <tr><th>Swap</th><th>Time</th><th>Safe if Bitcoin reorganises?</th><th>In this wallet</th></tr>
             <tr><td>Lightning ↔ Lightning (any Sequentia asset or Bitcoin)</td><td>Instant</td><td>Yes: it's off-chain and unaffected, provided that the funding transaction is deeper than the Bitcoin reorg</td><td>Available</td></tr>
             <tr><td>Sequentia on-chain ↔ Sequentia on-chain</td><td>1 minute</td><td>Yes: a single transaction, which stands or falls as a whole</td><td>Available</td></tr>
-            <tr><td>Sequentia on-chain ↔ Bitcoin on-chain</td><td>About 10 minutes</td><td>Yes: the Sequentia side is only accepted in a block anchored after the Bitcoin side confirms, so a reorg undoes both together</td><td>Available</td></tr>
+            <tr><td>Sequentia on-chain ↔ Bitcoin on-chain</td><td>About 10 minutes</td><td>Lower risk: the Sequentia side is only accepted in a block anchored at or after the Bitcoin side confirms, and replaceable or timelocked locks are refused. A Bitcoin reorganisation drops the anchored Sequentia block, though valid transactions return to the mempool and can be mined again, so anchor alignment lowers the risk rather than eliminating it</td><td>Available</td></tr>
             <tr><td>Sequentia on-chain ↔ Sequentia over Lightning</td><td>1 minute</td><td>No: a reorg can undo the on-chain side, not the Lightning side</td><td>Not available</td></tr>
             <tr><td>Sequentia on-chain ↔ Bitcoin over Lightning</td><td>1 minute</td><td>No: a reorg can undo the on-chain side, not the Lightning side</td><td>Not available</td></tr>
             <tr><td>Sequentia over Lightning ↔ Bitcoin on-chain</td><td>About 10 minutes</td><td>No: a reorg can undo the on-chain side, not the Lightning side</td><td>Not available</td></tr>
@@ -1923,6 +1923,7 @@ import { nextReceiveIndex, shownReceiveIndex } from './receive-index.js';
 import { makeReceiveWatch } from './receive-watch.js';
 import { confidentialPlan, ownShare, liveFromRefusal, feeMarginAtoms as confidentialMargin } from './confidential-pay.js';
 import { faucetWalletId, faucetClaimed, faucetLabel, faucetAlreadyPaid, FAUCET_WORDS } from './faucet-wallet.js';
+import { finishNonReplaceablePset } from './swap-lock-finality.js';
 import { assetLightningRoute, lightningLimitUsd, receivableAssets, receiveState, receivePlan, statusMovesOn, isRouteRefusal, lnMaxPayment, fitsMax } from './asset-lightning.js';
 import { arkLimits, boardRoom, moveOutAtoms, moveOutSats, moveRetryMs, moveWaits, directUsd, goesToAddress, usdAtoms } from './ark-limits.js';
 import { mountLeafRail, postParams as leafPostParams, offerTtl as leafOfferTtl } from './leaf-rail.js';
@@ -3892,13 +3893,15 @@ const seqLeg = {
   },
   // Fund the SEQ asset HTLC: send `amountAtoms` of `assetHex` to the P2SH as an
   // explicit output via the proven TxBuilder -> sign -> finalize -> broadcast path.
+  // Sends non-replaceable (every input nSequence = 0xffffffff, nLockTime = 0) so a
+  // counterparty buyer's finality check accepts our lock and it cannot be RBF-replaced.
   async fund(redeemHex, assetHex, amountAtoms){
     const addr = new Address(this.htlcAddress(redeemHex));   // non-blinded HTLC P2SH; Address.parse() would reject it as non-blinded
     return withWollet(async () => {   // exclusive: a scan racing this build throws "recursive use" mid-swap
-      const pset = network.txBuilder()
+      const b = network.txBuilder()
         .addExplicitRecipient(addr, BigInt(amountAtoms), new AssetId(assetHex))
-        .feeRate(DEFAULT_FEERATE)
-        .finish(wollet);
+        .feeRate(DEFAULT_FEERATE);
+      const pset = finishNonReplaceablePset(b, wollet, Pset);
       const signed = signer.sign(pset);
       const finalized = wollet.finalize(signed);
       const txid = await client.broadcast(finalized);
@@ -4017,6 +4020,17 @@ const seqLeg = {
       // HTLC it verified. checkFundingOutput fails CLOSED when spk is absent, so surface it verbatim.
       const spk = o.scriptpubkey || o.scriptPubKey || o.scriptpubkey_hex || null;
       return (value != null && asset) ? { value, asset, spk } : null;   // blinded outputs lack explicit value/asset
+    } catch { return null; }
+  },
+  // Read a Sequentia transaction's raw wire hex (/tx/<txid>/hex) so buyer claim gates
+  // verify nLockTime === 0 and non-RBF input nSequence directly from authoritative wire bytes
+  // (never trusting cached or peer-supplied metadata). Returns hex string or null.
+  async readTxHex(txid){
+    try {
+      const r = await fetch(`${ESPLORA}/tx/${encodeURIComponent(txid)}/hex`, { signal: AbortSignal.timeout(8000) });
+      if (!r.ok) return null;
+      const hex = (await r.text()).trim();
+      return (hex && hex.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(hex)) ? hex : null;
     } catch { return null; }
   },
   // Bind a funding tx to its CONFIRMED block: read /tx/<txid>/status and return { confirmed, block_hash,

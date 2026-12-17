@@ -37,10 +37,14 @@ function installEnv(){
   // happy path to claim without waiting: anchor at/above the BTC-leg height,
   // anchorstatus "ok", and the block certified. (A MISSING anchor_status counts as
   // NOT ok: the gate fails closed and waits rather than assume a healthy anchor.)
+  // Valid non-replaceable Elements/Sequentia lock tx (nLockTime=0, nSequence=0xffffffff).
+  const FINAL_LOCK_TX_HEX = '02000000' + '00' + '01' + '22'.repeat(32) + '00000000' + '00' + 'ffffffff'
+    + '01' + '01' + '11'.repeat(32) + '01' + '00000000000003e8' + '00' + '00' + '00000000';
   globalThis.fetch = async (url) => {
     const u = String(url);
     if (u.includes('/anchor?')) return { ok: true, json: async () => ({ ok: true, anchor_height: 142600, anchor_status: 'ok', poscertified: true }) };
     if (u.endsWith('/anchor'))   return { ok: true, json: async () => ({ ok: true, height: 16500, anchor_status: 'ok' }) };
+    if (/\/tx\/[^/]+\/hex$/.test(u)) return { ok: true, text: async () => FINAL_LOCK_TX_HEX };
     // The testnet4 tip: T_BTC sits 380 blocks past it, inside the 400 a taker accepts.
     if (u.endsWith('/blocks/tip/height')) return { ok: true, text: async () => '142520' };
     return { ok: false, status: 404, text: async () => '', json: async () => ({}) };

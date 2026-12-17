@@ -99,10 +99,15 @@ console.log('ok: anchorDepthVerdict gates on Bitcoin-anchor depth (with a bounde
 // ===========================================================================
 // verifySeqLeg — the composed fund-safety gate over a fake chain reader.
 // ===========================================================================
+// Valid non-replaceable Elements/Sequentia lock tx hex (nLockTime=0, nSequence=0xffffffff).
+const FINAL_LOCK_TX_HEX = '02000000' + '00' + '01' + '22'.repeat(32) + '00000000' + '00' + 'ffffffff'
+  + '01' + '01' + '11'.repeat(32) + '01' + '00000000000003e8' + '00' + '00' + '00000000';
+
 function verifyDeps(over = {}) {
   return {
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(goodRedeem) }),
+    readTxHex: async () => FINAL_LOCK_TX_HEX,
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK: verifySeqLeg reads the anchor block from the ACTUAL txid's confirmed
     // status, never the maker-supplied leg.block_hash. Default: confirmed, in legOK's block.
     txStatus: async () => ({ confirmed: true, block_hash: legOK.block_hash, block_height: 100 }),
@@ -353,6 +358,7 @@ function buyDeps(over = {}) {
     expect: { asset: GOLD, atoms: 1000n, msat: over._expectMsat != null ? over._expectMsat : VEC_MSAT },
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(leg.redeem_script) }),
+    readTxHex: async () => FINAL_LOCK_TX_HEX,
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK for the anchor POLL (waitAnchorBuried): confirmed, in the leg's block.
     txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
     anchorHeightOf: async () => 100, btcTip: async () => 106,
@@ -523,6 +529,7 @@ function payerDeps(over = {}) {
     randomSecret: async () => P, sha256Hex: async (hex) => (hex === P ? hh : 'ee'.repeat(32)),
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(leg.redeem_script) }),
+    readTxHex: async () => FINAL_LOCK_TX_HEX,
     txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
     anchorHeightOf: async () => 100, btcTip: async () => 106, seqTip: async () => 100,
     minAnchorDepth: 3, max0ConfAtoms: 0,
