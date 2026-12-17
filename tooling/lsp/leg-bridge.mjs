@@ -1189,9 +1189,11 @@ export async function runPayerRefundBumpOnce({ classifySpend, tipAdvanced, compu
  * A taker paying BTC over Lightning should not be slowed down by which rail the
  * best-priced offer rests on. The bridge already holds the taker's LN instantly,
  * but the ASSET came from a cross maker, and that maker will not lock it until its
- * node's anchor is past the BTC leg's height — by anchoring supremacy, that is what
- * makes a Bitcoin reorg erasing the BTC leg also reorg away the block holding its
- * asset lock. Correct for the maker; no business being the user's wait. So the LSP
+ * node's anchor is past the BTC leg's height — by anchoring, a Bitcoin reorg that
+ * drops the BTC leg's block also drops the anchored Sequentia block (valid
+ * transactions return to the mempool and can be mined again, so anchor alignment
+ * lowers mismatch risk rather than automatically undoing transactions). Correct
+ * for the maker; no business being the user's wait. So the LSP
  * locks its own asset to the taker on the SAME H and hands it over immediately.
  *
  * ⚠ THE INVARIANT: never front on H when a BTC HTLC is already funded on H.

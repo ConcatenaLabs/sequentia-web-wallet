@@ -712,9 +712,12 @@ The route is inferred from the pair:
 - **Cross-chain** (BTC ↔ asset): a hash-time-locked-contract (HTLC) atomic swap between
   Bitcoin testnet4 and Sequentia. Before revealing any secret the wallet verifies the
   counterparty leg on-chain AND checks that the Sequentia block anchors at or above the
-  Bitcoin leg's height. Bitcoin anchoring is what makes this safe: if Bitcoin reorganizes,
-  Sequentia reorganizes with it, so an anchored Sequentia leg cannot outlive the Bitcoin leg
-  it depends on.
+  Bitcoin leg's height, and sends its own Sequentia swap locks non-replaceable
+  (`sequence = 0xffffffff`) with zero locktime. Because a Sequentia block follows its
+  Bitcoin anchor, a Bitcoin reorganization drops the anchored Sequentia block; valid
+  transactions still return to the mempool and can be mined again, so anchor alignment
+  lowers the risk of losing one side without the other rather than eliminating reorg risk
+  automatically.
 - **Instant (Lightning)** and **mixed** rails for BTC ↔ asset appear when the Lightning
   backend is reachable (see below).
 
@@ -737,10 +740,11 @@ Two price modes, always switchable:
   custody bridge (see Status above).
 
 The tab states settlement times plainly: a Sequentia block comes about once a minute, a Bitcoin
-block about every ten minutes, and Lightning settles at once. A confirmed Sequentia transaction
-reverts only if Bitcoin reorgs the block it anchors to, and the tab says so. One side on-chain
+block about every ten minutes, and Lightning settles at once. A Sequentia block follows its
+Bitcoin anchor: a Bitcoin reorg drops the anchored Sequentia block while valid transactions
+return to the mempool and can be mined again, and the tab says so. One side on-chain
 and the other over Lightning is not offered, on any pair and in either direction: a reorg could
-undo the on-chain side and leave the Lightning payment standing, and making that safe takes a
+drop the on-chain block while the Lightning payment stands, and making that safe takes a
 wait of several Bitcoin blocks. The tab refuses those combinations and links the FAQ entry that
 explains them; `window.SEQ_ALLOW_MIXED_RAILS = true` offers them again.
 

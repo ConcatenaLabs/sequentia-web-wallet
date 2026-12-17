@@ -25,7 +25,7 @@
 //  • SEQ/tSEQ equal standing — just one searchable row in the asset pickers.
 //  • Open fee market — a first-class fee-asset selector, valued in native-equiv + ref.
 //  • Reference currency — every amount (pay/receive/fee/rate) carries an "≈ <ref>" value.
-//  • Anchor-aware finality — "confirmed in about a minute · reverts only if Bitcoin reorgs"; never "instant".
+//  • Anchor-aware finality — "confirmed in about a minute · its block follows its Bitcoin anchor"; never "instant".
 // ---------------------------------------------------------------------------
 
 import * as seqob from './seqob.js';
@@ -65,6 +65,7 @@ import { matchFromTake, makerRailsFromOffer, describeBridge, bridgedTakeSupporte
 // rail-crossing matrix settles PEER-TO-PEER whenever the maker is interactive + can accept BTC-LN, and the
 // LSP leg-bridge ONLY on a genuine mismatch (an on-chain-only / passive maker). See subswap.js.
 import { runTakerReverseSubmarine, runTakerSubmarine, runLspPayerBridge, claimReverseSeqLeg, resumeReversePay, dispatchSubswap, sizeSubswapTake, walkBook, verifySeqLeg as verifySubswapSeqLeg } from './subswap.js';
+import { finishNonReplaceablePset } from './swap-lock-finality.js';
 
 let C = null;            // injected app context (see index.html initSwapTab)
 // The order-book client, indirected so headless tests can script the relay (REST + WS)
@@ -4410,9 +4411,11 @@ function onchainConf(){
 // the first. A Sequentia block anchors to the Bitcoin tip (-anchorminconf defaults to 1), so its
 // anchor is already one block deep when it is made.
 //
-// The burial is waited out only where a Lightning payment is made against an on-chain leg. A
-// reorg of Bitcoin reverts both legs of an on-chain swap together, so nobody loses; across rails
-// it reverts the on-chain leg and leaves the Lightning payment standing. seqdex refuses a depth
+// The burial is waited out where a Lightning payment is made against an on-chain leg. On an
+// on-chain swap, aligning the Sequentia block's anchor with the Bitcoin leg drops the anchored
+// Sequentia block on a Bitcoin reorg (though valid transactions return to the mempool and can be
+// mined again, so anchor alignment lowers rather than eliminates reorg risk); across rails a reorg
+// can drop the on-chain leg's block while the Lightning payment stands. seqdex refuses a depth
 // under 2 for that gate (xchain.RunNormal / RunReverse, design §3.2).
 function anchorWaitMinutes(depth){
   const d = Math.max(0, Math.floor(Number(depth) || 0));
@@ -4450,9 +4453,10 @@ function capDisplay(route){
   }
   return C.fmtAtoms(cap, 8) + ' BTC';
 }
-// Anchor-honest wording reused across the on-chain-receipt cases: a confirmed Sequentia block
-// reverts only if the Bitcoin block it anchors to is reorged away. Nothing is waited out for it.
-const ANCHOR_FINAL = 'reverts only if Bitcoin reorgs';
+// Anchor-honest wording reused across the on-chain-receipt cases: a Sequentia block follows its
+// Bitcoin anchor (a Bitcoin reorg drops the anchored block, while valid transactions return to
+// the mempool and can be mined again). Nothing is waited out for it.
+const ANCHOR_FINAL = 'its block follows its Bitcoin anchor';
 
 // Render the timing banner for the current route. The matrix is keyed off the RECEIVE
 // leg (an on-chain RECEIPT is never made instant by the CAP; the CAP only fronts an
@@ -5606,9 +5610,9 @@ function subCommonDeps(){
     // THE OFFER decides how much Bitcoin burial it wants, and 0 is the default every
     // maker on the book actually advertises. A hardcoded 3 here overrode all of them and
     // made a trade wait ~3 Bitcoin blocks — half an hour — behind copy promising
-    // "confirmed in ~1 block". A confirmed Sequentia block reverts only if its Bitcoin
-    // anchor is reorged; it is final once that anchor is buried, and extra burial guards
-    // against nothing else.
+    // "confirmed in ~1 block". A confirmed Sequentia block follows its Bitcoin anchor and
+    // is dropped if that anchor is reorged (while valid transactions return to the mempool
+    // and can be mined again); extra burial guards against a Bitcoin reorg of that anchor.
     // Callers that hold the offer pass its figure; this is the floor for the ones that
     // do not, and the floor is what the makers ask for.
     minAnchorDepth: 0,
@@ -6817,7 +6821,7 @@ async function fundCovenant(covAddr, spkHex, assetHex, atoms, feeAsset, onSigned
   let b = C.network.txBuilder().addExplicitRecipient(addr, BigInt(atoms), new C.wasm.AssetId(assetHex));
   if (note) b = b.addDataOutput(note, new C.wasm.AssetId(feeAsset || assetHex));   // placeCovenant asked the kit first (kitWritesNotes)
   const exec = async () => {
-    const pset = C.applyFee(b, feeAsset || assetHex).finish(C.wollet);
+    const pset = finishNonReplaceablePset(C.applyFee(b, feeAsset || assetHex), C.wollet, C.wasm.Pset);
     const signed = C.signer.sign(pset);
     const finalized = C.wollet.finalize(signed);
     // The funding's id is known before it is broadcast: kept in the order's record first, so a page
@@ -7638,7 +7642,7 @@ async function takeCovenantWalkReview(q){
     ...rows(pv),
     ['Network fee', amtRow(feeAsset, covFeeAtoms(feeAsset)) + '  (estimate, per fill)'],
     ['How it fills', `Walks the order book now and fills what crosses your price, best price first. Any part that can't fill is NOT rested — a market order never leaves a resting order behind (switch to Limit for that). Each fill is one transaction that pays you in full or not at all.`],
-    ['Finality', 'Each fill confirms in about a minute · reverts only if Bitcoin reorgs.'],
+    ['Finality', 'Each fill confirms in about a minute · its block follows its Bitcoin anchor (valid transactions return to the mempool if reorganised).'],
   ];
   // CTA stays modalRows' default 'Confirm & sign' (task 19c): every rail's review sheet uses
   // one confirm label; the old 'Place market order' override made this one modal read
@@ -7728,7 +7732,7 @@ async function placeCovenantReview(q){
       : `Rests on-chain at your price and fills · fully or partially · whenever someone crosses it, even while this wallet is closed. A partial fill settles that part and leaves the rest resting.`],
     ['You can close the wallet', `The order rests on-chain; when it fills you are credited to a payout address only this wallet controls. Reopen any time to see it.`],
     ['If it does not fill', `Cancel any time to take it off the book. The ${pm.ticker} stays locked on-chain until the order expires, ${blocksAsTime(DEFAULT_ORDER_BLOCKS)} after it is placed; then Reclaim returns it.`],
-    ['Finality', 'Confirms in about a minute · reverts only if Bitcoin reorgs.'],
+    ['Finality', 'Confirms in about a minute · its block follows its Bitcoin anchor (valid transactions return to the mempool if reorganised).'],
   ];
   // Market order bigger than the resting book at this price: show the fill-now / rest split honestly.
   const split = isMarket ? marketFillSplit(payAtoms, recvAtoms) : null;
@@ -8831,7 +8835,7 @@ function renderMixedSwap(){
     [sub.ST.SETTLING]:  'Completing your trade · confirming on Bitcoin.',
     [sub.ST.REFUNDING]: 'Refunding your trade…',
     [sub.ST.REFUNDED]:  'Refund sent · your funds return once it confirms.',
-    [sub.ST.SETTLED]:   'Settled · the on-chain leg reverts only if Bitcoin reorgs.',
+    [sub.ST.SETTLED]:   'Settled · the on-chain block follows its Bitcoin anchor.',
     [sub.ST.FAILED]:    MIXED.htlc ? 'Could not complete · refund below to get your funds back.' : 'Could not complete · nothing was spent.',
   }[MIXED.state] || MIXED.state;
   const dir = MIXED.side === 'buy'
@@ -9038,7 +9042,7 @@ async function postPeggedBtcReview(q){
     ['⚠ Custody risk', 'To keep this order working while you are offline, your Bitcoin is held as pegged Bitcoin by an operator group, which adds custody risk a normal order does not have. Continue?'],
     ['If it cancels', 'Cancel anytime — your funds return to you as regular BTC.'],
     ['Heads up', 'This needs a few Bitcoin confirmations before the bid goes live; you can close the wallet and it resumes.'],
-    ['Finality', 'Reverts only if Bitcoin reverts.'],
+    ['Finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: 'Buy with BTC — rest this bid offline', kv });
   if (ok) ok.textContent = 'Rest this bid';
@@ -9084,7 +9088,7 @@ async function takePeggedCovenantReview(q, offer){
     ['You receive', C.fmtAtoms(btcSats, 8) + ' BTC'],
     ['Price', assetU>0 ? `1 ${am.ticker} = ${trim(btcU/assetU)} BTC` : '-'],
     ['How it works', 'You fill this on-chain and receive Bitcoin.'],
-    ['Finality', 'Reverts only if Bitcoin reverts.'],
+    ['Finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: `Sell ${am.ticker} for BTC`, kv });
   if (ok) ok.textContent = 'Fill bid';
@@ -9193,7 +9197,7 @@ async function reviewSame(q){
     ...(q.makerPaysFee
       ? [['Network fee', `Paid by the other side, in ${fm.ticker}: you receive the amount above in full.`]]
       : [['Network fee', amtRow(q.feeAsset, q.feeAmount) + '  (estimate)'], ['Fee paid in', fm.ticker]]),
-    ['Finality', 'Confirms in about a minute · reverts only if Bitcoin reorgs.'],
+    ['Finality', 'Confirms in about a minute · its block follows its Bitcoin anchor (valid transactions return to the mempool if reorganised).'],
     ['Outcome', 'Settles in full or not at all.'],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: 'Review swap', kv });
@@ -9214,7 +9218,7 @@ async function reviewSame(q){
         fee: (q.feeAmount != null ? Number(big(q.feeAmount)) / Math.pow(10, C.assetMeta(q.feeAsset).precision || 0) : null),
         feeTicker: q.feeAsset ? C.assetMeta(q.feeAsset).ticker : null,
         ...tradeMeta(q.assetP, q.assetR, q.amountP, q.amountR) });
-      C.toast('Swap sent · confirms in about a minute, reverts only if Bitcoin reorgs:', {href:'/explorer/tx/'+txid, label:String(txid).slice(0,18)+'…'});
+      C.toast('Swap sent · confirms in about a minute, block follows its Bitcoin anchor:', {href:'/explorer/tx/'+txid, label:String(txid).slice(0,18)+'…'});
       resetComposer();
       await C.sync();
       renderSwap();
@@ -9950,7 +9954,7 @@ async function postOfferReview(q){
     ['Price', payU>0 ? ratePerPayToLine(pay, receive, recvU/payU).str : '-'],
     ['Filling', 'Someone can fill it from the other side. This needs your wallet open to complete; for now the offer rests publicly and you can cancel it anytime.'],
     ['Expires', 'In 1 hour (re-post to refresh).'],
-    ['Finality', 'Confirms in about a minute · reverts only if Bitcoin reorgs.'],
+    ['Finality', 'Confirms in about a minute · its block follows its Bitcoin anchor (valid transactions return to the mempool if reorganised).'],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: 'Start this market', kv });
   if (ok) ok.textContent = 'Post offer';

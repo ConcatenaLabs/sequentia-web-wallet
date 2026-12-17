@@ -397,10 +397,11 @@ export function anchorDepthVerdict({ anchorHeight, btcTip, minAnchorDepth, legAt
   // 3 BITCOIN blocks — roughly half an hour — behind a UI that says "confirmed in ~1 block".
   //
   // Depth here counts BITCOIN blocks burying the SEQ block's anchor. A confirmed Sequentia
-  // block reverts only if its Bitcoin anchor is reorged, and it is final once that anchor
-  // is buried. Demanding 3 Bitcoin confirmations before claiming does not make the trade
-  // safer against anything except a Bitcoin reorg — which the UI states plainly ("final
-  // once its Bitcoin anchor is buried") and the taker accepts.
+  // block follows its Bitcoin anchor and is dropped if that anchor is reorged, while valid
+  // transactions return to the mempool and can be mined again. Demanding 3 Bitcoin
+  // confirmations before claiming does not make the trade safer against anything except a
+  // Bitcoin reorg — which the UI states plainly ("its block follows its Bitcoin anchor")
+  // and the taker accepts.
   //
   // So the offer's own figure is the authority, 0 included. An offer that genuinely
   // wants burial can still ask for it; the taker is never forced into a wait its
@@ -409,7 +410,7 @@ export function anchorDepthVerdict({ anchorHeight, btcTip, minAnchorDepth, legAt
   const min = Number.isFinite(minRaw) && minRaw > 0 ? Math.floor(minRaw) : 0;
   if (min === 0)
     return { ok: true, depth: 0, zeroConf: true,
-      reason: 'the offer asks for no anchor burial: confirmed on Sequentia, reverts only if Bitcoin reverts' };
+      reason: 'the offer asks for no anchor burial: confirmed on Sequentia; its block follows its Bitcoin anchor' };
   // Read STRICTLY. Number(null) is 0 — which is finite — so a null tip slipped past the
   // "unreadable" guard and came out as "depth 0 < required N": still fail-closed, but
   // reporting a shallow anchor when the truth was that we could not read the chain at

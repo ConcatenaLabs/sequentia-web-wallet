@@ -1607,7 +1607,7 @@
           <p>Swaps receive at your usual address unless you turn on <i>Receive this swap at a blinded address</i>, or tick <i>Receive at a blinded address of this wallet</i> in the review of a swap with a counterparty who completes it: they then blind the output that pays you. Unticked, it pays your usual address in the clear, like any transfer.</p>
         </details>
         <details id="faq-final"><summary>When is a payment final?</summary>
-          <p>It shows at once and is confirmed in about a minute. A confirmed payment stands as long as Bitcoin does not reorganise the block it anchors to.</p>
+          <p>It shows at once and is confirmed in about a minute. Each Sequentia block follows the Bitcoin block it anchors to: if Bitcoin reorganises that block, the Sequentia block is dropped, while valid transactions return to the mempool and can be mined again.</p>
         </details>
       </div>
       <!-- History's status words link here (statusHelp): what each means, in default mode's words. -->
@@ -1707,7 +1707,7 @@
             <tr><th>Swap</th><th>Time</th><th>Safe if Bitcoin reorganises?</th><th>In this wallet</th></tr>
             <tr><td>Lightning ↔ Lightning (any Sequentia asset or Bitcoin)</td><td>Instant</td><td>Yes: it's off-chain and unaffected, provided that the funding transaction is deeper than the Bitcoin reorg</td><td>Available</td></tr>
             <tr><td>Sequentia on-chain ↔ Sequentia on-chain</td><td>1 minute</td><td>Yes: a single transaction, which stands or falls as a whole</td><td>Available</td></tr>
-            <tr><td>Sequentia on-chain ↔ Bitcoin on-chain</td><td>About 10 minutes</td><td>Yes: the Sequentia side is only accepted in a block anchored after the Bitcoin side confirms, so a reorg undoes both together</td><td>Available</td></tr>
+            <tr><td>Sequentia on-chain ↔ Bitcoin on-chain</td><td>About 10 minutes</td><td>Lower risk: the Sequentia side is only accepted in a block anchored at or after the Bitcoin side confirms, and this wallet sends its own Sequentia swap locks non-replaceable with zero locktime. Sequentia blocks follow their Bitcoin anchor: a Bitcoin reorganisation drops the anchored Sequentia block, though valid transactions return to the mempool and can be mined again, so anchor alignment lowers the risk rather than eliminating it</td><td>Available</td></tr>
             <tr><td>Sequentia on-chain ↔ Sequentia over Lightning</td><td>1 minute</td><td>No: a reorg can undo the on-chain side, not the Lightning side</td><td>Not available</td></tr>
             <tr><td>Sequentia on-chain ↔ Bitcoin over Lightning</td><td>1 minute</td><td>No: a reorg can undo the on-chain side, not the Lightning side</td><td>Not available</td></tr>
             <tr><td>Sequentia over Lightning ↔ Bitcoin on-chain</td><td>About 10 minutes</td><td>No: a reorg can undo the on-chain side, not the Lightning side</td><td>Not available</td></tr>
@@ -1923,6 +1923,7 @@ import { nextReceiveIndex, shownReceiveIndex } from './receive-index.js';
 import { makeReceiveWatch } from './receive-watch.js';
 import { confidentialPlan, ownShare, liveFromRefusal, feeMarginAtoms as confidentialMargin } from './confidential-pay.js';
 import { faucetWalletId, faucetClaimed, faucetLabel, faucetAlreadyPaid, FAUCET_WORDS } from './faucet-wallet.js';
+import { finishNonReplaceablePset } from './swap-lock-finality.js';
 import { assetLightningRoute, lightningLimitUsd, receivableAssets, receiveState, receivePlan, statusMovesOn, isRouteRefusal, lnMaxPayment, fitsMax } from './asset-lightning.js';
 import { arkLimits, boardRoom, moveOutAtoms, moveOutSats, moveRetryMs, moveWaits, directUsd, goesToAddress, usdAtoms } from './ark-limits.js';
 import { mountLeafRail, postParams as leafPostParams, offerTtl as leafOfferTtl } from './leaf-rail.js';
@@ -3892,13 +3893,15 @@ const seqLeg = {
   },
   // Fund the SEQ asset HTLC: send `amountAtoms` of `assetHex` to the P2SH as an
   // explicit output via the proven TxBuilder -> sign -> finalize -> broadcast path.
+  // Sent final with sequence = 0xffffffff and locktime = 0 so honest BIP-125 mempools
+  // do not treat it as opt-in replaceable.
   async fund(redeemHex, assetHex, amountAtoms){
     const addr = new Address(this.htlcAddress(redeemHex));   // non-blinded HTLC P2SH; Address.parse() would reject it as non-blinded
     return withWollet(async () => {   // exclusive: a scan racing this build throws "recursive use" mid-swap
-      const pset = network.txBuilder()
+      const b = network.txBuilder()
         .addExplicitRecipient(addr, BigInt(amountAtoms), new AssetId(assetHex))
-        .feeRate(DEFAULT_FEERATE)
-        .finish(wollet);
+        .feeRate(DEFAULT_FEERATE);
+      const pset = finishNonReplaceablePset(b, wollet, Pset);
       const signed = signer.sign(pset);
       const finalized = wollet.finalize(signed);
       const txid = await client.broadcast(finalized);

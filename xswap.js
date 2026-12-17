@@ -43,9 +43,9 @@
 //  • SEQ equal standing — the SEQ asset is shown by its `assetMeta` ticker, no
 //    privileged "native" hero; BTC is the parent-chain leg, labelled as such.
 //  • Reference currency — amounts carry an `≈ <ref>` hint where priced.
-//  • Anchor-aware finality — the anchor gate + success copy say the Sequentia leg is
-//    bound to a Bitcoin block and can reorg only if Bitcoin does (never
-//    "instant/irreversible").
+//  • Anchor-aware finality — the anchor gate + success copy state that the Sequentia
+//    block follows its Bitcoin anchor (a Bitcoin reorg drops the anchored block, though
+//    valid transactions return to the mempool and can be mined again; never "instant/irreversible").
 //
 // THE BTC-LEG WRINKLE (see also the verify harness): in production the BTC leg
 // is a real Bitcoin testnet4 tx built/funded/refunded by btc.js. For headless
@@ -1240,11 +1240,12 @@ async function onLockBtc(){
 // POST and nothing to click.)
 
 // ---- step 4: anchor-ordering verification (FIRST-CLASS, MANDATORY GATE) ----
-// The Sequentia value-add. We REQUIRE the asset leg's OWN Bitcoin anchor >= btc_leg.height
-// before allowing the SEQ claim: the Sequentia leg is bound to a Bitcoin block at or
-// after the one your BTC lock confirmed in, so it can't outlive your BTC — if
-// Bitcoin reorgs your lock away, the Sequentia leg reorgs with it. We read the anchor of
-// the leg's OWN block (seq_leg.block_hash) from a full node (fetchLegAnchorEvidence) — the FIXED
+// We REQUIRE the asset leg's OWN Bitcoin anchor >= btc_leg.height before allowing the SEQ
+// claim: the Sequentia block anchors to a Bitcoin block at or after the one your BTC lock
+// confirmed in, so a Bitcoin reorg drops the anchored Sequentia block too (valid transactions
+// still return to the mempool and can be mined again; anchor alignment lowers the risk of one
+// side surviving without the other, without eliminating reorg risk). We read the anchor of the
+// leg's OWN block (seq_leg.block_hash) from a full node (fetchLegAnchorEvidence) — the FIXED
 // safety quantity, not the rising chain tip and not the maker's self-reported number.
 // Value-binding gate: the maker's locked Sequentia leg must match what we agreed to
 // buy (asset + at least the agreed amount). Without it, a malicious maker locks dust
@@ -1276,13 +1277,15 @@ function verifyLeg(){
 // verifyAnchor(legAnchor): gate on the SWAP LEG'S OWN Bitcoin anchor — the anchor of the Sequentia
 // block that CONTAINS the maker's HTLC (seq_leg.block_hash), read from a full node — NOT the chain
 // tip. A block's anchor is FIXED: it never rises as the chain advances, so the tip climbing past
-// your lock does NOT make the leg safe. Per doc/sequentia/03-bitcoin-anchoring.md, "a Sequentia leg
-// can never outlive the Bitcoin block it anchors" and must confirm "with an anchor height at or
-// above the Bitcoin leg's height". So the ONLY safe condition is a_seg >= bh:
+// your lock does NOT make the leg safe. Requiring a_seg >= bh ensures a Bitcoin reorg that drops
+// your BTC lock's block also drops the anchored Sequentia block (valid transactions still return
+// to the mempool and can be mined again, so anchor alignment lowers rather than eliminates reorg
+// risk):
 //   legAnchor < 0        -> the leg's block isn't confirmed/anchored yet (transient — WAIT for it).
-//   0 <= legAnchor < bh  -> the leg is anchored BEFORE your lock and is FIXED there: it can outlive
-//                           your BTC in a reorg, so DO NOT claim — refund. Waiting cannot fix this.
-//   legAnchor >= bh      -> safe to reveal the secret and claim.
+//   0 <= legAnchor < bh  -> the leg's block is anchored BEFORE your BTC lock and is FIXED there:
+//                           a Bitcoin reorg could drop your BTC lock's block without dropping the
+//                           Sequentia block, so DO NOT claim — refund. Waiting cannot fix this.
+//   legAnchor >= bh      -> anchor alignment satisfied (still gated on quorum certification).
 // (A wrong-asset/short-amount leg is rejected earlier and terminally by verifyLeg.)
 function verifyAnchor(legAnchor){
   if (!SWAP || !SWAP.seq_leg) return { ok: false, reason: 'no Sequentia leg yet' };
@@ -1297,7 +1300,7 @@ function verifyAnchor(legAnchor){
   if (!Number.isFinite(a) || a < 0)
     return { ok: false, anchor_height: a, btc_height: bh, unconfirmed: true, reason: 'the maker’s Sequentia leg is not yet confirmed and anchored to Bitcoin' };
   if (!(a >= bh))
-    return { ok: false, anchor_height: a, btc_height: bh, unsafe: true, reason: `the asset leg is anchored at Bitcoin height ${a}, BEFORE your BTC lock (${bh}); it could outlive your BTC in a reorg, so it is NOT safe to claim · refund your BTC after ${btcRefundText(SWAP.btc_locktime)}` };
+    return { ok: false, anchor_height: a, btc_height: bh, unsafe: true, reason: `the asset leg's block is anchored at Bitcoin height ${a}, BEFORE your BTC lock (${bh}); a Bitcoin reorg could drop your BTC lock's block without dropping this Sequentia block, so it is NOT safe to claim · refund your BTC after ${btcRefundText(SWAP.btc_locktime)}` };
   return { ok: true, anchor_height: a, btc_height: bh };
 }
 
@@ -1435,8 +1438,9 @@ async function seqTipHeight(){
 
 // The anchor gate WAITS only for the maker's asset block to CONFIRM and expose its own Bitcoin
 // anchor — NOT for the chain tip to advance. A block's anchor is fixed, so the tip is irrelevant to
-// it: once the leg confirms, its fate is decided. a_seg >= bh -> claim. a_seg < bh -> the leg is
-// anchored before your lock and can outlive your BTC in a reorg, so it is TERMINALLY unsafe (waiting
+// it: once the leg confirms, its anchor is fixed. a_seg >= bh -> claim.
+// a_seg < bh -> the leg's block is anchored before your BTC lock (a Bitcoin reorg could drop your
+// BTC lock's block without dropping the Sequentia block), so it is TERMINALLY unsafe (waiting
 // cannot help) -> refund. Bail to a refund near T_btc if the block never confirms. The secret is
 // never revealed while waiting. (Does NOT persist a claim-enabling value — claimSeq re-reads the
 // leg's live anchor from the node at claim time, so a stale/spoofed number can't pre-authorize it.)
@@ -2040,7 +2044,7 @@ function stepAnchorCard(){
     body.push(kvRow('Sequentia anchor_height', String(SWAP.seq_leg.anchor_height)));
     body.push(kvRow('Your BTC-leg height', String(SWAP.btc_leg.height)));
     if (gate.ok){
-      body.push(okLine(`Anchor verified: anchor_height ${gate.anchor_height} ≥ your BTC-leg height ${gate.btc_height} - the Sequentia leg is bound to a Bitcoin block ≥ your BTC lock, so it can't outlive your BTC.`));
+      body.push(okLine(`Anchor verified: anchor_height ${gate.anchor_height} ≥ your BTC-leg height ${gate.btc_height} - the Sequentia block anchors at or after your BTC lock (lowering reorg mismatch risk; valid transactions still return to the mempool if a block is reorganised).`));
     } else {
       body.push(errLine('Anchor NOT verified: ' + (gate.reason || 'ordering not satisfied') + ' - do NOT claim; refund the BTC leg after T_btc instead.'));
     }

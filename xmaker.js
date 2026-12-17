@@ -499,9 +499,9 @@ export async function RunMakerForward(session, lift, offer, onState, signal){
   const conf = await C.seqLeg.waitConf(funded.txid, seqRedeem);         // -> { vout, height, block_hash }
   // POST-FUNDING CHECK: read the anchor the confirming block actually committed.
   // The precondition makes this hold by construction on the honest path, but a
-  // Sequentia reorg can still land the funding on a lower-anchored branch — the
-  // one case where our asset leg could outlive the taker's BTC leg — and then we
-  // must not invite the claim. We keep the leg and refund it after T_seq. (This is
+  // Sequentia reorg can still land the funding on a lower-anchored branch — where
+  // a Bitcoin reorg could drop the taker's BTC lock block without dropping our
+  // asset block — and then we must not invite the claim. We keep the leg and refund it after T_seq. (This is
   // also the leg's REAL anchor height, which is what belongs on the wire; the
   // Sequentia block height is a different number.)
   //
@@ -735,7 +735,9 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
 
   // 8. ANCHOR GATE (self-derived, mandatory): the taker's asset block must anchor
   //    at a Bitcoin height >= our BTC-leg height, and the node's anchor status ok,
-  //    so a Bitcoin reorg that could undo our BTC lock also undoes the asset leg.
+  //    so a Bitcoin reorg that drops our BTC lock's block also drops the anchored
+  //    Sequentia block (valid transactions still return to the mempool and can be
+  //    mined again, so anchor alignment lowers rather than eliminates reorg risk).
   // Also require QUORUM CERTIFICATION of the asset block (in addition to the
   // anchor ordering), mirroring the daemon's VerifySeqLegSafe. Feature-detected:
   // certNull (field absent on an un-upgraded node) keeps anchor-only. This adds NO

@@ -35,7 +35,7 @@ async function youSend (asset) {
   assert.deepEqual(a.result, { pset: 'SIGNED' })
   return shown.pop().rows.find(([k]) => k === 'You send')[1]
 }
-const NONAME = (asset) => '100000000 of the smallest units of an asset this wallet has no name for (' + asset.slice(0, 8) + '…)'
+const NONAME = (asset) => '100 000 000 of the smallest units of an asset this wallet has no name for (' + asset.slice(0, 8) + '…)'
 
 test('every ticker assetMeta makes up reads as no name in the dialog', async () => {
   for (const asset of ['841a695e'.padEnd(64, '0'), 'oamp:unknown', 'oamp:known', '']) {
