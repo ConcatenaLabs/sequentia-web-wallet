@@ -10414,12 +10414,49 @@ async function oampResolvePrevouts(inputs){
   }));
   return prevouts;
 }
+// Verify the decoded effects of an OpenAMP transfer draft before offering confirmation or signing:
+// every output must be explicit (no confidential or unreadable outputs), every spent input of ours
+// must be the transferred asset, and what leaves our enclave must not exceed atoms + convertAtoms
+// while paying the requested amount. -> reason string on refusal, or null when valid.
+function oampTransferProblem(effects, { assetId, atoms, convertAtoms = 0n, self = false }){
+  if(!effects || !Array.isArray(effects.outputs)) return 'transfer draft outputs could not be decoded';
+  if(effects.any_confidential) return 'transfer draft contains confidential outputs the wallet cannot decode';
+  for(const o of effects.outputs){
+    if(o.asset==null || o.value==null) return 'transfer draft contains an unreadable output';
+    if(BigInt(o.value) < 0n) return 'transfer draft contains an invalid output amount';
+  }
+  const aid = String(assetId).toLowerCase();
+  const mineIn = (effects.inputs||[]).filter(i=>i.mine);
+  if(!mineIn.length) return 'transfer draft spends none of your enclave outputs';
+  let myIn = 0n;
+  for(const i of mineIn){
+    if(i.asset==null || i.value==null) return 'transfer draft spends an unreadable input';
+    if(String(i.asset).toLowerCase()!==aid) return 'transfer draft spends an input of another asset';
+    myIn += BigInt(i.value);
+  }
+  const conv = BigInt(convertAtoms ?? 0n);
+  if(conv < 0n) return 'transfer draft has a negative converted fee';
+  let myOut = 0n;
+  let hasRecipient = false;
+  for(const o of effects.outputs){
+    if(o.is_fee) continue;
+    if(String(o.asset).toLowerCase()!==aid) continue;
+    const v = BigInt(o.value);
+    if(o.mine) myOut += v;
+    if(Boolean(o.mine)===Boolean(self) && v===BigInt(atoms)) hasRecipient = true;
+  }
+  const maxOut = (self ? 0n : BigInt(atoms)) + conv;
+  if(myIn - myOut > maxOut) return 'transfer draft spends more of your asset than the transfer and fee';
+  if(!hasRecipient) return 'transfer draft does not pay the requested amount';
+  return null;
+}
 // Build -> RECOMPUTE + DECODE -> review -> sign -> complete a restricted-asset transfer (spec 1.6).
 // The wallet NEVER blind-signs the server's digest (spec 0.4(3)): for each enclave input it recomputes
 // the Elements taproot sighash itself from the returned tx + resolved prevouts + its enclave leaf and
-// control block, ABORTS on any mismatch, decodes the transaction, and shows the real effects before the
-// user confirms. Signing is deterministic BIP340 at m/5/0 inside Rust (openampSignSighash); no key
-// material touches JS. fee_mode "convert" nets the fee out of the transferred asset.
+// control block, ABORTS on any mismatch, decodes the transaction, refuses any confidential or
+// mismatched output, and shows the real effects before the user confirms. Signing is deterministic
+// BIP340 at m/5/0 inside Rust (openampSignSighash); no key material touches JS. fee_mode "convert"
+// pays the fee in the transferred asset.
 async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
   const meta=assetMeta('oamp:'+assetId);
   let draft, prevouts, effects, leaf, control, myScript, localDigests;
@@ -10448,8 +10485,11 @@ async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
         throw new Error('sighash mismatch at input '+s.input+' (local '+String(local).slice(0,16)+'… vs server '+String(s.sighash||'').slice(0,16)+'…); refusing to sign');
       localDigests[s.input]=local;
     }
-    // Decode the real effects with the resolved prevouts + my scripts for the confirm modal.
+    // Decode the real effects with the resolved prevouts + my scripts, and refuse any confidential
+    // or mismatched draft before offering confirmation or signing.
     effects=decodeEnclaveSpend(draft.tx, prevouts, [myScript]);
+    const problem=oampTransferProblem(effects, { assetId, atoms, convertAtoms: draft.convert_atoms ?? 0n, self: recipientAid===OAMP_AID });
+    if(problem) throw new Error(problem+'; refusing to sign');
   }catch(e){ $('sendErr').textContent='OpenAMP transfer failed: '+(e?.message??e); return; }
 
   // Build the confirm modal from the DECODED, LOCALLY VERIFIED effects (never the server's word).
@@ -10462,16 +10502,15 @@ async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
   if(draft.fee_sats!=null) kv.push(['Network fee', fmtAtoms(BigInt(draft.fee_sats), 8)+' tSEQ']);
   const spent=(effects.my_inputs_spent||[]).length;
   kv.push(['Spending', spent+' of your '+meta.ticker+' enclave '+(spent===1?'output':'outputs')]);
-  // The tx's transparent outputs, labelled by destination (receipt to you / recipient / network fee).
+  // The tx's explicit outputs, labelled by destination (receipt to you / recipient / network fee).
   const tickerOf=(hex)=> hex===assetId ? meta.ticker : (hex===POLICY_HEX ? 'tSEQ' : (assetMeta(hex).ticker||(hex?hex.slice(0,8)+'…':'?')));
   const precOf=(hex)=> hex===assetId ? meta.precision : (hex===POLICY_HEX ? 8 : (assetMeta(hex).precision||0));
   for(const o of (effects.outputs||[])){
     if(o.is_fee){ continue; }   // the explicit fee output is summarised above
-    const amt=(o.value!=null && o.asset) ? (fmtAtoms(BigInt(o.value), precOf(o.asset))+' '+tickerOf(o.asset)) : 'confidential';
+    const amt=fmtAtoms(BigInt(o.value), precOf(o.asset))+' '+tickerOf(o.asset);
     const dest=o.mine ? 'to you (change/receipt)' : 'to recipient';
     kv.push(['Output', amt+' '+dest]);
   }
-  if(effects.any_confidential) kv.push(['Note', 'This transaction contains confidential outputs the wallet cannot fully decode; review carefully.']);
 
   const {m, ok, st} = modalRows({title:'Confirm restricted-asset transfer', kv});
   ok.onclick=async()=>{
