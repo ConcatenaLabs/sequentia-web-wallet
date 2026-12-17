@@ -14,6 +14,6 @@ test('the review of a payment to a confidential address says what can still be w
   assert.equal(DEFAULT_WORDS.confidentialSeen, 'This payment’s amount and asset can still be worked out by anyone reading the chain.')
   assert.deepEqual(forbiddenIn(DEFAULT_WORDS.confidentialSeen), [])
   assert.match(html, /const seen = !devMode\(\) && rows\.some\(r=>isConfidentialAddress\(r\.addr\)\) \? \[\['', DEFAULT_WORDS\.confidentialSeen\]\] : \[\];/)
-  assert.match(html, /extra:\[\.\.\.byAddressNote\(false\), \.\.\.seen\]/)
+  assert.match(html, /extra:\[\.\.\.maxAgain, \.\.\.byAddressNote\(false\), \.\.\.seen\]/)
   assert.ok(contract.includes('"This payment’s amount and asset\n    can still be worked out by anyone reading the chain."'))
 })
