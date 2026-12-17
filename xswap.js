@@ -61,6 +61,7 @@ import * as xc from './xcourier.js';       // cross-chain courier transport (ord
 import { secp256k1 } from './btc.js';      // session key for the swap's reattach credential
 import * as seqob from './seqob.js';        // order-book relay client (fetchBook, base, Crypter)
 import { T4_WAIT } from './btc-wait.js';   // the one wording for a wait on testnet4 blocks
+import { checkLockChainFinality } from './swap-lock-finality.js';
 
 let C = null;            // the injected app context (see index.html initXswapTab)
 let XMARKETS = [];       // [{ btc_asset, seq_asset, name, seq_reserve, btc_reserve, price_seq_per_btc }]
@@ -770,15 +771,21 @@ async function runForwardCourier(q){
     setStepStatus('anchor', 'Checking the asset leg is anchored to a Bitcoin block at or above your lock…', true);
     let gate = await verifyAnchorFull();
     if (!gate.ok && gate.unconfirmed){
-      // The leg's block hasn't confirmed/anchored yet — wait for it to confirm (NOT for the tip).
-      // Bails to refund near T_btc, or immediately if the leg confirms anchored-before-your-lock.
+      // The leg's block hasn't confirmed/anchored yet (or a transient read error occurred) — wait and retry.
+      // Bails to refund near T_btc, or immediately if the leg is terminally unsafe (under-anchored or non-final).
       // The secret stays unrevealed throughout.
       gate = await awaitAnchor();
     }
-    if (!gate.ok){ SWAP.detail = gate.reason; saveSwap(); renderStepper();
+    if (!gate.ok){
+      if (gate.unsafe) SWAP.state = ST.FAILED;
+      SWAP.detail = gate.reason; saveSwap();
+      if (gate.finalityRefused) { try { await session.fail('seq_leg_not_final', gate.reason); } catch {} }
+      renderStepper();
       if ($('xswapErr')) $('xswapErr').textContent = (gate.timedout
         ? 'Anchor did not confirm before your refund window: ' + gate.reason
-        : 'Anchor check did not pass: ' + gate.reason + ' Your secret was NOT revealed; refund your BTC after ' + btcRefundText(SWAP.btc_locktime) + '.');
+        : gate.finalityRefused
+          ? 'Stopped before revealing your secret: ' + gate.reason
+          : 'Anchor check did not pass: ' + gate.reason + ' Your secret was NOT revealed; refund your BTC after ' + btcRefundText(SWAP.btc_locktime) + '.');
       return;
     }
 
@@ -920,7 +927,11 @@ async function resumeAnchorClaim(){
   try {
     let gate = await verifyAnchorFull();
     if (!gate.ok && gate.unconfirmed) gate = await awaitAnchor();
-    if (!gate.ok) { renderStepper(); return; }   // unsafe (anchored before lock) or timed out near T_btc; stepper shows refund guidance
+    if (!gate.ok) {
+      if (gate.unsafe) { SWAP.state = ST.FAILED; SWAP.detail = gate.reason; saveSwap(); }
+      renderStepper();
+      return;
+    }   // unsafe (anchored before lock / non-final) or timed out near T_btc; stepper shows refund guidance
     const txid = await claimSeq();
     renderStepper();
     C.toast && C.toast('Swap complete - asset claimed.',
@@ -1348,13 +1359,35 @@ async function fetchLegAnchorEvidence(){
   return { anchor: -1, statusOk: false, certified: null };   // unconfirmed/unreadable -> caller waits
 }
 
+async function fetchSeqTxHex(txid){
+  if (C && C.seqLeg && typeof C.seqLeg.txHex === 'function') return C.seqLeg.txHex(txid);
+  if (C && typeof C.fetchTxHex === 'function') return C.fetchTxHex(txid);
+  const base = (C && C.SEQ_ESPLORA) || (typeof location !== 'undefined' ? (location.origin + '/api') : '/api');
+  const r = await fetch(base + '/tx/' + encodeURIComponent(txid) + '/hex', { signal: AbortSignal.timeout(6000) });
+  if (!r.ok) return null;
+  const txt = (await r.text()).trim();
+  return txt || null;
+}
+
+async function fetchSeqTxAnchor(txid){
+  if (C && typeof C.fetchTxAnchor === 'function') return C.fetchTxAnchor(txid);
+  const base = (typeof location !== 'undefined' ? location.origin : '') + '/lsp';
+  const r = await fetch(base + '/anchor?tx=' + encodeURIComponent(txid), { signal: AbortSignal.timeout(6000) });
+  if (!r.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  const j = await r.json();
+  if (!j || !j.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  const raw = (j.anchor_height != null) ? Number(j.anchor_height) : NaN;
+  if (Number.isFinite(raw)) return { confirmed: true, anchorHeight: raw, statusKnown: true };
+  return { confirmed: false, anchorHeight: null, statusKnown: true };
+}
+
 // verifyAnchorFull is the CLAIM gate, and it is the JS twin of the daemon's
-// VerifySeqLegSafe — all THREE conjuncts, not just the ordering one:
+// VerifySeqLegSafe — all FOUR conjuncts:
 //   1. the leg block's own anchor >= our BTC-leg height   (verifyAnchor; TERMINAL when it fails)
 //   2. the node's anchorstatus is "ok"                    (transient; wait it out)
 //   3. the leg's block is quorum-certified                (transient; countersignatures accrue)
-// Before this, the wallet checked only (1) — weaker than both the Go taker and
-// the wallet's own reverse-direction maker gate in xmaker.js.
+//   4. the lock tx and its unanchored ancestor chain are final (nLockTime === 0, nSequence >= 0xfffffffe)
+//      — TERMINAL policy refusal on unsafe: true, transient retry on unreadable: true.
 async function verifyAnchorFull(){
   const ev = await fetchLegAnchorEvidence();
   const gate = verifyAnchor(ev.anchor);
@@ -1365,6 +1398,31 @@ async function verifyAnchorFull(){
   if (ev.certified === false)
     return { ok: false, anchor_height: ev.anchor, btc_height: gate.btc_height, unconfirmed: true,
       reason: 'the block holding the asset leg is not yet quorum-certified by the Sequentia committee' };
+  const fin = await checkLockChainFinality(SWAP && SWAP.seq_leg && SWAP.seq_leg.txid, {
+    safeAnchorHeight: gate.btc_height,
+    fetchTxHex: fetchSeqTxHex,
+    fetchTxAnchor: fetchSeqTxAnchor,
+  });
+  if (!fin.ok) {
+    if (fin.unsafe) {
+      return {
+        ok: false,
+        anchor_height: ev.anchor,
+        btc_height: gate.btc_height,
+        unsafe: true,
+        finalityRefused: true,
+        reason: `counterparty lock failed finality verification (${fin.reason}); do NOT claim · refund your BTC after ${btcRefundText(SWAP.btc_locktime)}`,
+      };
+    }
+    return {
+      ok: false,
+      anchor_height: ev.anchor,
+      btc_height: gate.btc_height,
+      unconfirmed: true,
+      unreadable: true,
+      reason: `could not read the counterparty’s lock transaction yet (${fin.reason})`,
+    };
+  }
   return gate;
 }
 
@@ -1464,10 +1522,12 @@ async function awaitAnchor(){
         return { ok: false, timedout: true, anchor_height: gate.anchor_height, btc_height: gate.btc_height,
           reason: `the maker's asset leg did not become claimable before its own Sequentia refund window (tip ${seqTip} ≥ T_seq ${SWAP.seq_locktime} − ${SEQ_REFUND_MARGIN}); refund the BTC leg after ${btcRefundText(SWAP.btc_locktime)}` };
     }
-    setStepStatus('anchor', (Number(gate.btc_height) > 0
-      ? `Waiting for the maker's asset block to confirm and anchor to Bitcoin (needs anchor ≥ your BTC height ${gate.btc_height})…`
-      : `Waiting for your BTC lock to mine (the anchor ordering is checked against its mined height)…`), true);
-    await sleep(20000);
+    setStepStatus('anchor', gate.unreadable
+      ? 'Could not read the counterparty’s asset lock yet — retrying automatically…'
+      : (Number(gate.btc_height) > 0
+        ? `Waiting for the maker's asset block to confirm and anchor to Bitcoin (needs anchor ≥ your BTC height ${gate.btc_height})…`
+        : `Waiting for your BTC lock to mine (the anchor ordering is checked against its mined height)…`), true);
+    await sleep((C && Number(C.anchorPollMs) > 0) ? Number(C.anchorPollMs) : 20000);
   }
 }
 
@@ -2101,7 +2161,7 @@ function errLine(t){ const d = C.el('div','status err'); d.textContent = t; retu
 // browser/DOM. Unused by the browser app (which imports initXswap/renderXswap).
 export const __test__ = {
   pick, normMarket, normSeqLeg,
-  lockBtcLeg, verifyAnchor, verifyAnchorFull, fetchLegAnchorEvidence, verifyLeg, claimSeq,
+  lockBtcLeg, verifyAnchor, verifyAnchorFull, awaitAnchor, resumeAnchorClaim, fetchLegAnchorEvidence, verifyLeg, claimSeq,
   takerDestSpkHex, broadcastSeqTx, startCountdown: () => {},
   // courier internals
   isForwardCrossOffer, bestForwardOffer, normCourierSeqLeg, fetchXquoteCourier, fetchXmarketsCourier,

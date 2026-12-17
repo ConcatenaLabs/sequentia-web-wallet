@@ -5598,6 +5598,7 @@ function subCommonDeps(){
     buildRedeem: (h, c, r, l) => C.wasm.buildSeqHtlcRedeemScript(h, c, r, l),
     htlcSpkHex: (redeem) => C.seqLeg.htlcSpkHex(redeem),
     readOutput: (txid, vout) => C.seqLeg.readOutput(txid, vout),
+    fetchTxHex: (txid) => C.seqLeg.txHex(txid),
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK: bind the anchor block to the ACTUAL funding txid's confirmed
     // status (never the maker-supplied leg.block_hash); verifySeqLeg / waitAnchorBuried fail closed unless the
     // funding tx is CONFIRMED — so a maker cannot pass a fake/mempool leg.
@@ -6503,7 +6504,7 @@ async function driveLspPayerBridge(rec){
       const why = String((e && e.message) || e || '');
       _drivingIds.delete(b.id);                    // the retry re-enters this driver
       if (retryableHandshakeFailure(why) && advanceSubswapToNextOffer(b, why)) return;
-      b.state = 'failed'; b.detail = 'This trade could not be completed - your funds are safe.'; saveSubswap();
+      b.state = 'failed'; b.detail = failDetail(e); saveSubswap();
     }
   } finally { _drivingIds.delete(b.id); }
   if (b.state === 'settled'){ try { C.toast('Swap settled · the asset is yours.'); } catch {} try { await C.sync(); } catch {} }
@@ -6545,12 +6546,15 @@ async function resumeOneSubswap(b){
     try {
       const node_key = await ensureBtcNodeKey();
       const r = await resumeReversePay({ hash_h: b.hash_h, bolt11: b.bolt11, asset: b.asset, leg: b.leg }, {
+        ...subCommonDeps(),
+        minAnchorDepth: recordAnchorDepth(b),
         payInvoice: async (bolt11, opts) => { const rr = await L.nodePay({ node_key, bolt11, wantHash: opts && opts.wantHash }).catch(() => null); return rr && rr.preimage ? rr.preimage : null; },
         sha256Hex: (hex) => sha256HexHex(hex), seqClaimKey: C.seqLeg.refundKey(), claimSeq: (p) => C.seqLeg.claim(p),
         seqTip: () => seqTipHeight(), claimMargin: 120,
       });
       if (r.ok && r.recovered){ b.preimage = r.preimage; b.seq_claim_txid = r.seqClaimTxid; b.state = 'settled'; saveSubswap(); try { C.toast('Swap settled · your payment settled and the asset is yours.'); } catch {} try { await C.sync(); } catch {} }
-      else { console.warn('[subswap] resume reverse-pay:', r.reason); b.detail = 'Completing your trade · re-checking your Lightning payment.'; saveSubswap(); }   // NEVER dropped
+      else if (r.unsafe){ console.warn('[subswap] resume reverse-pay refused:', r.reason); b.state = 'failed'; b.detail = failDetail(new Error(r.reason)); saveSubswap(); }
+      else { console.warn('[subswap] resume reverse-pay:', r.reason); b.detail = 'Completing your trade · re-checking your Lightning payment.'; saveSubswap(); }   // NEVER dropped on transient/unreadable
     } catch (e){ console.warn('[subswap] resume error:', e); b.detail = 'Completing your trade - your funds are safe.'; saveSubswap(); }
     return;
   }
@@ -6579,6 +6583,11 @@ async function resumeOneSubswap(b){
           await claimReverseSeqLeg({ preimage: b.preimage, leg, asset: b.asset },
             { seqClaimKey: claimKey, claimSeq: (p) => C.seqLeg.claim(p), seqTip: () => seqTipHeight(), claimMargin: 120, claimWindowGate: true });
           b.state = 'settled'; b.seq_claim_txid = b.seq_claim_txid || 'resumed'; saveSubswap(); try { C.toast('Swap settled · the asset is yours.'); } catch {} try { await C.sync(); } catch {}
+        } else if (v.unsafe){
+          console.warn('[subswap] resume payer-bridge refused:', v.reason);
+          b.state = 'failed'; b.detail = failDetail(new Error(v.reason)); saveSubswap();
+        } else if (v.unreadable){
+          b.detail = 'Checking the counterparty’s lock — retrying automatically.'; saveSubswap();
         }
       }
       // else: the maker's asset leg has not locked yet -> keep resumable (NEVER dropped).
@@ -9042,7 +9051,7 @@ async function postPeggedBtcReview(q){
     ['⚠ Custody risk', 'To keep this order working while you are offline, your Bitcoin is held as pegged Bitcoin by an operator group, which adds custody risk a normal order does not have. Continue?'],
     ['If it cancels', 'Cancel anytime — your funds return to you as regular BTC.'],
     ['Heads up', 'This needs a few Bitcoin confirmations before the bid goes live; you can close the wallet and it resumes.'],
-    ['Finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
+    ['Sequentia fill finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: 'Buy with BTC — rest this bid offline', kv });
   if (ok) ok.textContent = 'Rest this bid';
@@ -9088,7 +9097,7 @@ async function takePeggedCovenantReview(q, offer){
     ['You receive', C.fmtAtoms(btcSats, 8) + ' BTC'],
     ['Price', assetU>0 ? `1 ${am.ticker} = ${trim(btcU/assetU)} BTC` : '-'],
     ['How it works', 'You fill this on-chain and receive Bitcoin.'],
-    ['Finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
+    ['Sequentia fill finality', `Confirmed on Sequentia; ${ANCHOR_FINAL} (a Bitcoin reorg drops the block, while valid transactions return to the mempool and can be mined again).`],
   ];
   const { m: modal, ok, st } = C.modalRows({ title: `Sell ${am.ticker} for BTC`, kv });
   if (ok) ok.textContent = 'Fill bid';

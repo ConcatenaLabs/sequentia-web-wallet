@@ -41,7 +41,7 @@ function revToHex (b) {
 // Parse a Sequentia / Elements transaction from its hex. Shared with restricted-trade.js so every
 // reader in the wallet follows the node's wire format (including Sequentia's 1-byte issuance
 // denomination after amount and inflation keys, and peg-in input flags).
-// -> { version, flags, locktime, inputs: [{ txid (display), vout, sequence, issuance, pegin, witness: [hex] }],
+// -> { version, flags, locktime, inputs: [{ txid (display), vout, sequence, issuance, pegin, isPegin, witness: [hex] }],
 //      outputs: [{ asset (display) | null, value (BigInt) | null, script (hex), nonce, surjection?, rangeproof? }],
 //      bodyEnd, noWit }
 export function parseElementsTx (hex) {
@@ -83,7 +83,7 @@ export function parseElementsTx (hex) {
     const sequence = u32()
     // An issuance: blinding nonce, entropy (64 B), amount, inflation keys, and Sequentia's denomination byte.
     if (issuance) { need(64); conf(8, [8, 9]); conf(8, [8, 9]); need(1) }
-    inputs.push({ txid: revToHex(h), vout, sequence, issuance, pegin, witness: [] })
+    inputs.push({ txid: revToHex(h), vout, sequence, issuance, pegin, isPegin: pegin, witness: [] })
   }
   const nout = varint()
   const outputs = []

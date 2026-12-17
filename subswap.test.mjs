@@ -11,6 +11,32 @@ import {
   dispatchSubswap, runTakerReverseSubmarine, runTakerSubmarine, runLspPayerBridge, claimReverseSeqLeg, resumeReversePay,
   bolt11AmountMsat, bolt11PaymentHash, bolt11MinFinalCltv, holdCltvSafeVsTseq, sizeSubswapTake, waitAnchorBuried,
 } from './subswap.js';
+import { parseElementsTx } from './own-txs.js';
+import { sha256 } from './btc.js';
+
+// Minimal final Elements transaction (locktime=0, input sequence=0xffffffff) so mock
+// fixtures exercise the real wire-byte lock finality check end-to-end.
+function makeFinalSeqTx(parentTxid = '12'.repeat(32)) {
+  const fromHex = (h) => Uint8Array.from({ length: h.length / 2 }, (_, i) => parseInt(h.slice(i * 2, i * 2 + 2), 16));
+  const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const parts = [
+    Uint8Array.of(2, 0, 0, 0, 0, 1),                      // version=2, flags=0, 1 input
+    fromHex(parentTxid).reverse(),
+    Uint8Array.of(0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff), // vout=0, scriptSig='', seq=0xffffffff
+    Uint8Array.of(1, 1),                                  // 1 output, explicit asset
+    fromHex('aa'.repeat(32)).reverse(),
+    Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0x03, 0xe8),       // explicit value 1000
+    Uint8Array.of(0, 0),                                  // null nonce, empty script
+    Uint8Array.of(0, 0, 0, 0),                            // locktime=0
+  ];
+  let n = 0; for (const p of parts) n += p.length;
+  const raw = new Uint8Array(n); let o = 0; for (const p of parts) { raw.set(p, o); o += p.length; }
+  const hex = toHex(raw);
+  const d = sha256(sha256(parseElementsTx(hex).noWit));
+  let txid = ''; for (let i = d.length - 1; i >= 0; i--) txid += d[i].toString(16).padStart(2, '0');
+  return { txid, hex };
+}
+const FINAL_LOCK = makeFinalSeqTx();
 
 // makeBolt11 — build a bech32 bolt11 the wallet's PURE decoders (bolt11PaymentHash / bolt11AmountMsat /
 // bolt11MinFinalCltv) parse end-to-end, with a chosen payment_hash and min_final_cltv ('c'). The decoders
@@ -50,7 +76,7 @@ const HVEC = '0001020304050607080900010203040506070809000102030405060708090102';
 const BOLT11_VEC = 'lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp';
 const VEC_MSAT = 250000000n;   // lnbc2500u
 const goodRedeemVec = buildRedeem(HVEC, MYCLAIM, MAKERREFUND, LOCK);
-const legVec = { txid: 'cc'.repeat(32), vout: 0, amount: 1000, asset: GOLD, redeem_script: goodRedeemVec, locktime: LOCK, block_hash: 'dd'.repeat(32) };
+const legVec = { txid: FINAL_LOCK.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: goodRedeemVec, locktime: LOCK, block_hash: 'dd'.repeat(32) };
 
 // ===========================================================================
 // PURE core: rebuildAndCheckRedeem — proves the asset HTLC's claim branch is MY key on H.
@@ -64,7 +90,7 @@ console.log('ok: rebuildAndCheckRedeem binds the HTLC claim branch to MY key on 
 // ===========================================================================
 // PURE core: checkLegBinding — the leg binds to the SIGNED offer (amount exact, asset exact, locktime).
 // ===========================================================================
-const legOK = { txid: 'cc'.repeat(32), vout: 0, amount: 1000, asset: GOLD, redeem_script: goodRedeem, locktime: LOCK, block_hash: 'dd'.repeat(32) };
+const legOK = { txid: FINAL_LOCK.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: goodRedeem, locktime: LOCK, block_hash: 'dd'.repeat(32) };
 assert.equal(checkLegBinding({ leg: legOK, expectAsset: GOLD, expectAtoms: 1000, expectLocktime: LOCK }).ok, true, 'a leg matching the offer binds');
 assert.equal(checkLegBinding({ leg: { ...legOK, amount: 999 }, expectAsset: GOLD, expectAtoms: 1000, expectLocktime: LOCK }).ok, false, 'a leg underpaying the offer amount is rejected');
 assert.equal(checkLegBinding({ leg: { ...legOK, asset: 'ee'.repeat(32) }, expectAsset: GOLD, expectAtoms: 1000 }).ok, false, 'a leg with the wrong asset id is rejected');
@@ -103,6 +129,7 @@ function verifyDeps(over = {}) {
   return {
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(goodRedeem) }),
+    fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK: verifySeqLeg reads the anchor block from the ACTUAL txid's confirmed
     // status, never the maker-supplied leg.block_hash. Default: confirmed, in legOK's block.
     txStatus: async () => ({ confirmed: true, block_hash: legOK.block_hash, block_height: 100 }),
@@ -353,6 +380,7 @@ function buyDeps(over = {}) {
     expect: { asset: GOLD, atoms: 1000n, msat: over._expectMsat != null ? over._expectMsat : VEC_MSAT },
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(leg.redeem_script) }),
+    fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK for the anchor POLL (waitAnchorBuried): confirmed, in the leg's block.
     txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
     anchorHeightOf: async () => 100, btcTip: async () => 106,
@@ -403,7 +431,7 @@ function buyDeps(over = {}) {
 {
   // FUND-SAFETY (0-conf): a still-mempool (unconfirmed) funding is refused — the anchor POLL waits for the
   // funding tx to CONFIRM (via txStatus) and never pays against a 0-conf mempool leg.
-  const deps = buyDeps({ txStatus: async () => ({ confirmed: false, block_hash: null }) });
+  const deps = buyDeps({ txStatus: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? { confirmed: false, block_hash: null } : { confirmed: true, block_hash: 'dd'.repeat(32) }) });
   await assert.rejects(runTakerReverseSubmarine(deps), /anchor|buried|confirm/i, 'a 0-conf (unconfirmed) funding is refused');
   assert.deepEqual(deps.order, [], 'the invoice was NEVER paid against a 0-conf mempool funding');
   console.log('ok: runTakerReverseSubmarine refuses to pay against a 0-conf (mempool) asset HTLC funding');
@@ -450,7 +478,7 @@ function buyDeps(over = {}) {
 // (fc=8, delta=820 => rlock=920) sizing the pure gate test uses, instead of the unrealistic LOCK=5000 delta.
 function subLockDeps(rlock, fc, over = {}){
   const rRedeem = buildRedeem(HVEC, MYCLAIM, MAKERREFUND, rlock);
-  const rLeg = { txid: 'cc'.repeat(32), vout: 0, amount: 1000, asset: GOLD, redeem_script: rRedeem, locktime: rlock, block_hash: 'dd'.repeat(32) };
+  const rLeg = { txid: FINAL_LOCK.txid, vout: 0, amount: 1000, asset: GOLD, redeem_script: rRedeem, locktime: rlock, block_hash: 'dd'.repeat(32) };
   return buyDeps({ _leg: rLeg,
     session: fakeSession([{ type: 'sub_asset_locked', hash_h: HVEC, maker_refund_pub: MAKERREFUND, seq_locktime: rlock, bolt11: makeBolt11({ payHashHex: HVEC, cltv: fc }), leg: rLeg }]),
     ...over });
@@ -523,6 +551,7 @@ function payerDeps(over = {}) {
     randomSecret: async () => P, sha256Hex: async (hex) => (hex === P ? hh : 'ee'.repeat(32)),
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(leg.redeem_script) }),
+    fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
     txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
     anchorHeightOf: async () => 100, btcTip: async () => 106, seqTip: async () => 100,
     minAnchorDepth: 3, max0ConfAtoms: 0,
@@ -725,9 +754,15 @@ function payerDeps(over = {}) {
 // ===========================================================================
 {
   const rec = { hash_h: HVEC, bolt11: BOLT11_VEC, asset: GOLD, leg: { ...legVec, redeem_script: goodRedeemVec } };
+  const resumeChainDeps = {
+    fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
+    txStatus: async () => ({ confirmed: true, block_hash: legVec.block_hash, block_height: 100 }),
+    anchorHeightOf: async () => 100, btcTip: async () => 106,
+  };
   // (1) The payment had already settled: the idempotent re-pay returns the cached P; we verify + claim.
   let claimed = null;
   const r = await resumeReversePay(rec, {
+    ...resumeChainDeps,
     payInvoice: async () => P, sha256Hex: async (hex) => (hex === P ? HVEC : 'ee'.repeat(32)),
     seqClaimKey: { secret_hex: 'ff'.repeat(32) }, claimSeq: async (c) => { claimed = c; return 'recovered-claim'; },
     seqTip: async () => 100, claimMargin: 120,
@@ -737,6 +772,7 @@ function payerDeps(over = {}) {
   // (2) The payment has NOT settled yet: recovered:false, never dropped, never claimed.
   let claimedAt2 = false;
   const r2 = await resumeReversePay(rec, {
+    ...resumeChainDeps,
     payInvoice: async () => null, seqClaimKey: { secret_hex: 'ff'.repeat(32) }, claimSeq: async () => { claimedAt2 = true; return 'x'; },
     seqTip: async () => 100, claimMargin: 120,
   });
@@ -744,6 +780,7 @@ function payerDeps(over = {}) {
   // (3) Past the claim window: do NOT (re)pay — the maker may have refunded the asset (no loss).
   let paidAt3 = false;
   const r3 = await resumeReversePay(rec, {
+    ...resumeChainDeps,
     payInvoice: async () => { paidAt3 = true; return P; }, seqClaimKey: { secret_hex: 'ff'.repeat(32) }, claimSeq: async () => 'x',
     seqTip: async () => LOCK, claimMargin: 120,   // tip == T_seq -> window closed
   });

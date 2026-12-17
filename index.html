@@ -1923,7 +1923,7 @@ import { nextReceiveIndex, shownReceiveIndex } from './receive-index.js';
 import { makeReceiveWatch } from './receive-watch.js';
 import { confidentialPlan, ownShare, liveFromRefusal, feeMarginAtoms as confidentialMargin } from './confidential-pay.js';
 import { faucetWalletId, faucetClaimed, faucetLabel, faucetAlreadyPaid, FAUCET_WORDS } from './faucet-wallet.js';
-import { finishNonReplaceablePset } from './swap-lock-finality.js';
+import { finishNonReplaceablePset, isTxRbfReplaceable } from './swap-lock-finality.js';
 import { assetLightningRoute, lightningLimitUsd, receivableAssets, receiveState, receivePlan, statusMovesOn, isRouteRefusal, lnMaxPayment, fitsMax } from './asset-lightning.js';
 import { arkLimits, boardRoom, moveOutAtoms, moveOutSats, moveRetryMs, moveWaits, directUsd, goesToAddress, usdAtoms } from './ark-limits.js';
 import { mountLeafRail, postParams as leafPostParams, offerTtl as leafOfferTtl } from './leaf-rail.js';
@@ -4020,6 +4020,14 @@ const seqLeg = {
       // HTLC it verified. checkFundingOutput fails CLOSED when spk is absent, so surface it verbatim.
       const spk = o.scriptpubkey || o.scriptPubKey || o.scriptpubkey_hex || null;
       return (value != null && asset) ? { value, asset, spk } : null;   // blinded outputs lack explicit value/asset
+    } catch { return null; }
+  },
+  async txHex(txid){
+    try {
+      const r = await fetch(`${ESPLORA}/tx/${encodeURIComponent(txid)}/hex`);
+      if (!r.ok) return null;
+      const t = (await r.text()).trim();
+      return t || null;
     } catch { return null; }
   },
   // Bind a funding tx to its CONFIRMED block: read /tx/<txid>/status and return { confirmed, block_hash,
@@ -11650,10 +11658,11 @@ function historyRows(){
     const delta=t.balance().toJSON();
     // The fee this transaction paid and in which asset (Sequentia's fee can be any priced asset):
     // read from its fee output, trying the assets it moved first.
-    let fee=null;
+    let fee=null, replaceable=false;
     try{
       const tx=t.tx();
       for(const h of [...Object.keys(delta), POLICY_HEX]){ const f=tx.fee(new AssetId(h)); if(f>0n){ fee={ hex:h, atoms:f.toString() }; break; } }
+      replaceable = isTxRbfReplaceable(tx.toString());
     }catch{}
     // What moved, without the fee: when this wallet paid the fee, its delta in the fee asset includes it.
     const moved={};
@@ -11673,7 +11682,7 @@ function historyRows(){
     if(wePaid && !legs.length) type='self';   // only the fee left: a payment to this wallet itself
     if(type==='unknown' && isSwapLegs(legs)) type='swap';
     const main = legs[0] || (fee ? { hex:fee.hex, atoms:'-'+fee.atoms } : { hex:POLICY_HEX, atoms:'0' });
-    return { txid, height:heightOf(t)||0, ts:t.timestamp()||(seen[txid]||[])[1]||0, type, hex:main.hex, atoms:main.atoms, legs, fee: wePaid ? fee : null };
+    return { txid, height:heightOf(t)||0, ts:t.timestamp()||(seen[txid]||[])[1]||0, type, hex:main.hex, atoms:main.atoms, legs, fee: wePaid ? fee : null, replaceable };
   });
 }
 // Which History rows are fills of one order. A trade the swap logged with several transactions is
@@ -11932,7 +11941,7 @@ function renderHistory(){
     else if(live && !r.height && !replaced && !spedUp.has(txid) && (type==='outgoing' || type==='incoming' || type==='self')){
       const acts=el('div','row'); acts.style.cssText='gap:6px;margin-top:6px;flex-wrap:wrap';
       const mk=(label,fn)=>{ const x=el('button','ghost',label); x.style.cssText='padding:4px 10px;font-size:12px'; x.onclick=fn; return x; };
-      if(type==='outgoing' || type==='self'){
+      if((type==='outgoing' || type==='self') && r.replaceable === true){
         acts.appendChild(mk('Bump fee', ()=>bumpFeeDialog(txid)));   // RBF: same payment, higher fee
         acts.appendChild(mk('Replace…', ()=>replaceDialog(txid)));   // RBF: same inputs, new outputs
       }
@@ -12207,7 +12216,9 @@ function keepBtcRows(rows){
 //    miner evaluates as a package) and pays a HIGH child fee funded from the wallet in a
 //    producer-accepted asset (default tSEQ) — NOT confined to the pinned output's asset. For a
 //    parent stuck on too low a fee; CPFP can't rescue a wrong-fee-asset stranding (use Replace).
-// RBF is on by default (every send signals it), so any send is replaceable.
+// Standard wallet sends signal BIP-125 RBF by default, while non-replaceable transactions
+// (such as final swap locks with every input sequence >= 0xfffffffe) hide Bump fee / Replace
+// and use Speed up (CPFP) instead.
 // Add one recipient to a builder, mirroring buildSendPset's blinded/explicit + policy/asset handling.
 function addOneRecipient(b, addrStr, assetHex, amtStr){
   const a=new Address(addrStr);
@@ -12227,16 +12238,17 @@ function stuckTx(txid){
   const T = 10000;
   let vsize = 250;
   try{ vsize = Math.max(60, (wollet.cpfpSuggestedFeerate(new Txid(txid), T) / T - 1) * 1100); }catch{}
-  let feeHex = null, feeAtoms = 0n;
+  let feeHex = null, feeAtoms = 0n, replaceable = false;
   try{
     const tx = t.tx();
     for(const h of Object.keys(feeRates).filter(k => /^[0-9a-f]{64}$/.test(k)).concat([POLICY_HEX])){
       const f = tx.fee(new AssetId(h)); if(f > 0n){ feeHex = h; feeAtoms = f; break; }
     }
     if(!feeHex) for(const h of Object.keys(balObj())){ const f = tx.fee(new AssetId(h)); if(f > 0n){ feeHex = h; feeAtoms = f; break; } }
+    replaceable = isTxRbfReplaceable(tx.toString());
   }catch{}
   const priced = feeHex && feeRateEntry(feeHex) && feeRateEntry(feeHex).rate > 0;
-  return { vsize, feeHex, feeAtoms, priced, feeRef: priced ? refAtomsOf(feeHex, feeAtoms) : 0 };
+  return { vsize, feeHex, feeAtoms, priced, feeRef: priced ? refAtomsOf(feeHex, feeAtoms) : 0, replaceable };
 }
 // Assets this wallet can pay a rescue fee in: held, above zero, and priced by the network. Most
 // valuable holding first; no asset is listed ahead of the others for what it is.
@@ -12310,6 +12322,7 @@ function replaceDialog(txid){ return rbfDialog(txid, true); }
 // it replaces, and the dialog says what both pay.
 function rbfDialog(txid, replace){
   let stuck; try{ stuck = stuckTx(txid); }catch(e){ toast(prettyErr(e)); return; }
+  if(!stuck.replaceable){ toast('This transaction does not signal replace-by-fee; use Speed up (CPFP) instead.'); return; }
   const m = el('div','modal'), c = el('div','card');
   c.appendChild(el('label','lbl', replace ? 'Replace transaction (RBF)' : 'Replace with a higher fee (RBF)'));
   c.appendChild(el('div','sub', replace
@@ -12403,7 +12416,9 @@ function cpfpDialog(txid){
   c.appendChild(el('div','sub','Sends a small transaction to yourself that spends this one and pays a higher fee, so a producer takes both together.'));
   if(stuck.feeHex && !stuck.priced) c.appendChild(el('div','sub', stuckLine(stuck, 'The stuck transaction')));
   if(stuck.feeHex && !stuck.priced){
-    c.appendChild(el('div','err','It pays its fee in an asset no producer prices, so no child can make it worth mining. Use Replace and pay the fee in another asset.'));
+    c.appendChild(el('div','err', stuck.replaceable
+      ? 'It pays its fee in an asset no producer prices, so no child can make it worth mining. Use Replace and pay the fee in another asset.'
+      : 'It pays its fee in an asset no producer prices, so no child can make it worth mining, and this transaction does not signal replace-by-fee.'));
   }
   let fee;
   try{
