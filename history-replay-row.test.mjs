@@ -193,11 +193,11 @@ test('after a sync with no update, the page asks the explorer only for spenders 
 // The page's guard for a gone spender, its own text, with the replay, the explorer and the read from
 // empty stubbed: `answers` id -> HTTP status, or 'throw'; `held` what the read from empty leaves.
 function goneSpender (answers) {
-  const p = { asked: [], reads: 0, plan: [], throwRead: false }
+  const p = { asked: [], reads: 0, plan: [], throwRead: false, unreadable: false }
   p.sb = run(fn1('function goneCandidates(') + line1('const _goneRead') + fn1('async function spenderGone(') + fn1('async function readForGoneSpender(') +
     '\nthis.spenderGone = spenderGone; this.read = readForGoneSpender; this.goneRead = () => [..._goneRead];', {
     ESPLORA: 'E', console: { warn () {} }, isStaleTipError: () => false,
-    replayView: () => ({ entries: [], plan: p.plan }),
+    replayView: () => (p.unreadable ? null : { entries: [], plan: p.plan }),
     fetch: async (u) => { p.asked.push(u); const a = answers[u.split('/').pop()]; if (a === 'throw') throw new Error('net'); return { status: a ?? 200 } },
     rebuildFromEmpty: async () => { p.reads++; if (p.throwRead) throw new Error('cut') } })
   p.sync = () => p.sb.read()
@@ -252,4 +252,35 @@ test('only a 404 is gone: a 502, a thrown request and a 200 are not', async () =
   assert.equal(await p.sb.spenderGone(), 'y')
   // The request is not answered from the browser's cache.
   assert.match(fn1('async function spenderGone('), /fetch\(ESPLORA\+'\/tx\/'\+id, \{ cache:'no-store' \}\)/)
+})
+
+test('two gone spenders are each read once, with no redundant re-reads (#887)', async () => {
+  const p = goneSpender({ x: 404, y: 404 })
+  p.plan = [{ id: 'a', why: 'spent', by: 'x', byHeight: null }, { id: 'b', why: 'spent', by: 'y', byHeight: null }]
+  await p.sync()
+  assert.equal(p.reads, 1)
+  assert.deepEqual([...p.sb.goneRead()], ['x'])
+  assert.deepEqual(p.asked, ['E/tx/x'])
+  await p.sync()
+  assert.equal(p.reads, 2)
+  assert.deepEqual([...p.sb.goneRead()].sort(), ['x', 'y'])
+  assert.deepEqual(p.asked, ['E/tx/x', 'E/tx/y'])
+  await p.sync(); await p.sync()
+  assert.equal(p.reads, 2, 'neither gone spender triggers a redundant re-read')
+  assert.deepEqual(p.asked, ['E/tx/x', 'E/tx/y'], 'neither is asked about again while guarded')
+})
+
+test('an unreadable replay does not prune the gone-spender guard (#887)', async () => {
+  const p = goneSpender({ x: 404 }); p.plan = spentBy('x')
+  await p.sync()
+  assert.equal(p.reads, 1)
+  assert.deepEqual([...p.sb.goneRead()], ['x'])
+  p.unreadable = true
+  await p.sync()
+  assert.equal(p.reads, 1)
+  assert.deepEqual([...p.sb.goneRead()], ['x'], 'guard stays intact while the replay cannot be read')
+  p.unreadable = false
+  await p.sync()
+  assert.equal(p.reads, 1, 'still guarded once the replay is readable again')
+  assert.equal(p.asked.length, 1, 'not asked again after the unreadable sync')
 })
