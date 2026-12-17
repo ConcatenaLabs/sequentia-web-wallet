@@ -23,12 +23,15 @@ const MIN = 60_000
 
 // An explorer answering exactly as the recorded one: the coin under the id as computed, nothing
 // under the reversed id. `extra` adds answers; a path in `fail` answers 500.
+// Like the real Sequentia explorer (electrs), /tx/<id>/status answers { confirmed: false } for any
+// unknown id; only /tx/<id> answers null (404).
 function explorer (extra = {}, fail = []) {
   const asked = []
   const get = async (path) => {
     asked.push(path)
     if (fail.some((f) => path.includes(f))) throw new Error('explorer 500 for ' + path)
     if (path in extra) return extra[path]
+    if (/^\/tx\/[^/]+\/status$/.test(path)) return { confirmed: false }
     const m = path.match(/^\/scripthash\/([0-9a-f]{64})\/(utxo|txs)$/)
     if (m) return m[2] === 'utxo' ? (REC.utxo[m[1]] || []) : []
     return null
@@ -61,7 +64,7 @@ test('one empty answer is never enough: the funding by its id, then a second loo
   // Young: nothing is decided.
   assert.deepEqual(await locateFunding(record({ fundTxid: fund, created: Date.now() - 2 * MIN }), explorer(empty)), { wait: 'young' })
   // The funding is in the mempool: found by its id though the script's index has not caught up.
-  const inPool = explorer({ ...empty, [`/tx/${fund}/status`]: { confirmed: false }, [`/tx/${fund}`]: { txid: fund, vout: [{ scriptpubkey: REC.script }] } })
+  const inPool = explorer({ ...empty, [`/tx/${fund}`]: { txid: fund, status: { confirmed: false }, vout: [{ scriptpubkey: REC.script }] } })
   assert.deepEqual(await locateFunding(record({ fundTxid: fund }), inPool), { found: { txid: fund, vout: 0 } })
   // Unknown by its id too: absent, noted once, put away only when absent again ten minutes later.
   const gone = explorer(empty)
@@ -69,7 +72,8 @@ test('one empty answer is never enough: the funding by its id, then a second loo
   const t0 = Date.now()
   const res = await locateFunding(rec, gone, t0)
   assert.deepEqual(res, { absent: true })
-  assert.ok(gone.asked.includes(`/tx/${fund}/status`), 'the second read is the funding by its id')
+  assert.ok(gone.asked.includes(`/tx/${fund}`), 'the second read is the funding by its id')
+  assert.ok(!gone.asked.includes(`/tx/${fund}/status`), 'existence is never read from /status')
   assert.equal(applyLocate(rec, res, t0), 'noted')
   assert.equal(applyLocate(rec, res, t0 + ABSENT_RECHECK_MS - 1), 'wait')
   assert.equal(applyLocate(rec, res, t0 + ABSENT_RECHECK_MS), 'archive')
@@ -80,7 +84,7 @@ test('one empty answer is never enough: the funding by its id, then a second loo
 
 test('a read that fails decides nothing', async () => {
   await assert.rejects(() => locateFunding(record(), explorer({}, ['/utxo'])))
-  await assert.rejects(() => locateFunding(record({ fundTxid: 'cd'.repeat(32) }), explorer({ [`/scripthash/${REC.forward}/utxo`]: [] }, ['/status'])))
+  await assert.rejects(() => locateFunding(record({ fundTxid: 'cd'.repeat(32) }), explorer({ [`/scripthash/${REC.forward}/utxo`]: [] }, [`/tx/${'cd'.repeat(32)}`])))
 })
 
 test('a record older than the funding id asks the wallet\'s own history instead', async () => {

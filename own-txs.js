@@ -20,47 +20,114 @@
 // the wallet holds now and the broadcasts' bytes, at every sync, with nothing remembered between.
 export const OWN_TX_MAX_AGE_MS = 60 * 60_000
 
+function hexBytes (hex) {
+  const s = String(hex ?? '')
+  if (s.length % 2 || !/^[0-9a-f]*$/i.test(s)) throw new Error('invalid transaction hex')
+  const out = new Uint8Array(s.length / 2)
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+function toHex (b) {
+  let s = ''
+  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0')
+  return s
+}
+function revToHex (b) {
+  let s = ''
+  for (let i = b.length - 1; i >= 0; i--) s += b[i].toString(16).padStart(2, '0')
+  return s
+}
+
+// Parse a Sequentia / Elements transaction from its hex. Shared with restricted-trade.js so every
+// reader in the wallet follows the node's wire format (including Sequentia's 1-byte issuance
+// denomination after amount and inflation keys, and peg-in input flags).
+// -> { version, flags, locktime, inputs: [{ txid (display), vout, sequence, issuance, pegin, witness: [hex] }],
+//      outputs: [{ asset (display) | null, value (BigInt) | null, script (hex), nonce, surjection?, rangeproof? }],
+//      bodyEnd, noWit }
+export function parseElementsTx (hex) {
+  const b = hexBytes(hex)
+  let p = 0
+  const need = (n) => { if (p + n > b.length) throw new Error('the transaction is cut short'); const s = b.subarray(p, p + n); p += n; return s }
+  const u32 = () => { const s = need(4); return (s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24)) >>> 0 }
+  const varint = () => {
+    const f = need(1)[0]
+    if (f < 0xfd) return f
+    if (f === 0xfd) { const s = need(2); return s[0] | (s[1] << 8) }
+    if (f === 0xfe) return u32()
+    const lo = u32(); const hi = u32(); return hi * 2 ** 32 + lo
+  }
+  const vbytes = () => need(varint())
+  const conf = (explicitLen, prefixes) => {
+    const t = need(1)[0]
+    if (t === 0) return { kind: 'null', bytes: new Uint8Array(0) }
+    if (t === 1) return { kind: 'explicit', bytes: need(explicitLen) }
+    if (prefixes.includes(t)) return { kind: 'commitment', bytes: need(32) }
+    throw new Error('an unknown confidential prefix ' + t)
+  }
+  const start = p
+  const version = u32()
+  const flags = need(1)[0]
+  if (flags & ~1) throw new Error('unknown transaction flags ' + flags)
+  const afterFlags = p
+  const nin = varint()
+  const inputs = []
+  for (let i = 0; i < nin; i++) {
+    const h = need(32); let vout = u32()
+    let issuance = false, pegin = false
+    if (vout !== 0xffffffff) {
+      issuance = !!(vout & 0x80000000)
+      pegin = !!(vout & 0x40000000)
+      vout = vout & 0x3fffffff
+    }
+    vbytes()
+    const sequence = u32()
+    // An issuance: blinding nonce, entropy (64 B), amount, inflation keys, and Sequentia's denomination byte.
+    if (issuance) { need(64); conf(8, [8, 9]); conf(8, [8, 9]); need(1) }
+    inputs.push({ txid: revToHex(h), vout, sequence, issuance, pegin, witness: [] })
+  }
+  const nout = varint()
+  const outputs = []
+  for (let i = 0; i < nout; i++) {
+    const a = conf(32, [10, 11]); const v = conf(8, [8, 9]); const n = conf(32, [2, 3])
+    const script = toHex(vbytes())
+    let value = null
+    if (v.kind === 'explicit') { value = 0n; for (const x of v.bytes) value = (value << 8n) | BigInt(x) }
+    outputs.push({
+      asset: a.kind === 'explicit' ? revToHex(a.bytes) : null,
+      value,
+      script,
+      nonce: n.kind === 'null' ? null : toHex(n.bytes),
+    })
+  }
+  const locktime = u32()
+  const bodyEnd = p
+  if (flags & 1) {
+    for (const i of inputs) {
+      vbytes(); vbytes()
+      const n = varint(); for (let k = 0; k < n; k++) i.witness.push(toHex(vbytes()))
+      const m = varint(); for (let k = 0; k < m; k++) vbytes()
+    }
+    for (const o of outputs) { o.surjection = vbytes().length; o.rangeproof = vbytes().length }
+  }
+  if (p !== b.length) throw new Error('the transaction has bytes past its end')
+  // The transaction without its witness (flags 0), for computing txid.
+  const noWit = new Uint8Array(bodyEnd - start)
+  noWit.set(b.subarray(start, afterFlags - 1), 0)
+  noWit[afterFlags - 1 - start] = 0
+  noWit.set(b.subarray(afterFlags, bodyEnd), afterFlags - start)
+  return { version, flags, locktime, inputs, outputs, bodyEnd, noWit }
+}
+
 // A transaction read from its own bytes (an Elements transaction: the kit's Transaction lists neither
 // its inputs nor its outputs). -> { ins, outs }: `ins` the coins it spends, as "txid:vout"; `outs`
 // [{ asset, value, script }]: the asset id and the value when they are in the clear (else null), and
 // the output's script in hex ('' for the fee output). Null when the bytes cannot be read.
 export function readTxBytes (hex) {
   try {
-    const b = String(hex)
-    let p = 8 // version
-    const byte = () => { const v = parseInt(b.substr(p, 2), 16); if (Number.isNaN(v)) throw new Error('short'); p += 2; return v }
-    const take = (n) => { if (p + 2 * n > b.length) throw new Error('short'); const s = b.substr(p, 2 * n); p += 2 * n; return s }
-    const varint = () => { const f = byte(); if (f < 0xfd) return f; let n = 0; const len = f === 0xfd ? 2 : f === 0xfe ? 4 : 8; for (let i = 0; i < len; i++) n += byte() * 2 ** (8 * i); return n }
-    const value = () => { const f = byte(); if (f === 0) return null; if (f === 1) return BigInt('0x' + take(8)); if (f === 8 || f === 9) { take(32); return null } throw new Error('value') }
-    p += 2 // the witness flag
-    const n = varint()
-    if (n < 1 || n > 10000) return null
-    const ins = []
-    for (let i = 0; i < n; i++) {
-      const id = take(32)
-      if (!/^[0-9a-f]{64}$/i.test(id)) return null
-      let vout = 0; for (let k = 0; k < 4; k++) vout += byte() * 2 ** (8 * k)
-      take(varint()) // scriptSig
-      take(4) // sequence
-      if (vout === 0xffffffff) continue // a coinbase spends nothing
-      // An issuance: blinding nonce, entropy, amount, inflation keys, and Sequentia's denomination byte.
-      if (vout & 0x80000000) { take(64); value(); value(); take(1) }
-      ins.push(id.match(/../g).reverse().join('').toLowerCase() + ':' + (vout & 0x3fffffff))
-    }
-    const m = varint()
-    if (m > 10000) return null
-    const outs = []
-    for (let i = 0; i < m; i++) {
-      // The asset: null (0x00), in the clear (0x01) or a commitment (0x0a, 0x0b).
-      const af = byte()
-      if (af !== 0 && af !== 1 && af !== 10 && af !== 11) throw new Error('asset')
-      const a = af === 0 ? null : take(32)
-      const v = value()
-      // The nonce: none (0x00), in the clear (0x01) or a public key (0x02, 0x03).
-      const nf = byte(); if (nf === 1 || nf === 2 || nf === 3) take(32); else if (nf !== 0) throw new Error('nonce')
-      const script = take(varint())
-      outs.push({ asset: af === 1 ? a.match(/../g).reverse().join('').toLowerCase() : null, value: v, script: script.toLowerCase() })
-    }
+    const t = parseElementsTx(hex)
+    if (t.inputs.length < 1 || t.inputs.length > 10000 || t.outputs.length > 10000) return null
+    const ins = t.inputs.filter((i) => i.vout !== 0xffffffff).map((i) => `${i.txid}:${i.vout}`)
+    const outs = t.outputs.map((o) => ({ asset: o.asset, value: o.value, script: o.script }))
     return { ins, outs }
   } catch { return null }
 }

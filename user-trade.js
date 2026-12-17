@@ -2302,14 +2302,16 @@ export function createEngine (deps) {
         // A trade whose broadcast did not answer: it was made once the chain knows it. One whose page
         // closed while what it pays from was moving to the chain is followed while that move runs
         // (#697), up to RESTRICTED_MOVE_MOST_MS: it is never ended as not made meanwhile.
-        const st = rec.txid ? await Promise.resolve(deps.restricted.status(rec.txid)).catch(() => 'unknown') : 'unknown'
+        let st = 'unknown'
+        if (rec.txid) { try { st = await Promise.resolve(deps.restricted.status(rec.txid)) } catch { return rec } }
         const moving = !rec.txid && rec.movingSince && now() - rec.movingSince < RESTRICTED_MOVE_MOST_MS && deps.restricted.moving &&
           await Promise.resolve(deps.restricted.moving()).catch(() => true)
         if (st !== 'unknown') { rec.state = 'sent'; rec.sentAt = now() } else if (moving) return rec
         else { delete rec.movingSince; notFound('not made') }
       } else if (rec.source === 'onchain-fill') {
         // A FILL whose broadcast did not answer: it is the wallet's once the node knows it.
-        const st = rec.txid ? await Promise.resolve(deps.onchain.status(rec.txid)).catch(() => 'unknown') : 'unknown'
+        let st = 'unknown'
+        if (rec.txid) { try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { return rec } }
         if (st !== 'unknown') { rec.state = 'sent'; rec.sentAt = now() } else notFound('not broadcast')
       } else if (rec.source === 'btc-gateway' && rec.hash) {
         // Selling: a payment under the hash is the wallet's lock. Buying: a receive under it.
@@ -2332,7 +2334,8 @@ export function createEngine (deps) {
   // takes (another taker spent the order first, and the node dropped it) moved nothing: Returned
   // once it has not been seen for UNCERTAIN_MS.
   async function advanceOnchain (rec) {
-    const st = await Promise.resolve(deps.onchain.status(rec.txid)).catch(() => 'unknown')
+    let st
+    try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { return rec }
     rec.chainState = st
     if (st === 'final') { rec.state = 'settled'; rec.settledAt = now() }
     else if (st === 'unknown') {

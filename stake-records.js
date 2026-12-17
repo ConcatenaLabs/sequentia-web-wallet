@@ -267,9 +267,9 @@ export async function findDelegation(ctx){
         const j = await json(ctx, `/tx/${c.txid}/outspend/${c.vout}`);
         if (j && j.spent) continue;                 // superseded, or already reclaimed
       }
-      const st = await json(ctx, `/tx/${c.txid}/status`);
-      if (!st) continue;                            // not on chain nor in the mempool
-      c.confirmed = !!st.confirmed;
+      const tx = await json(ctx, `/tx/${c.txid}`);
+      if (!tx) continue;                            // not on chain nor in the mempool
+      c.confirmed = !!(tx.status && tx.status.confirmed);
       return c;
     } catch { /* transient: try the next candidate */ }
   }
@@ -358,24 +358,55 @@ export async function commitJoin(ctx, p){
   return { authTxid, createTxid };
 }
 
+// Classify a node broadcast refusal that proves the inputs are permanently spent.
+// Transient relay/network/5xx errors and mempool conflicts must never retire stored join recovery hex.
+function isPermanentSpentRefusal(e){
+  const m = String((e && e.message) || e || '');
+  return /bad-txns-inputs-missingorspent|missing-?inputs|inputs-missingorspent|already[- ]spent/i.test(m);
+}
+
+// Classify a node broadcast refusal indicating the transaction is already on the node
+// (confirmed or in the mempool) even when the explorer has not indexed it yet.
+function isAlreadyKnown(e){
+  const m = String((e && e.message) || e || '');
+  return /already in block chain|txn-already-known|txn-already-in-mempool/i.test(m);
+}
+
 // Finish or retire the join this browser has in flight. Returns what it did.
 export async function resumeJoin(ctx){
   const p = readStore(ctx, PENDING_JOIN_KEY, null);
   if (!p) return 'none';
-  const created = await json(ctx, `/tx/${p.createTxid}/status`);
-  if (created && created.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
+  const created = await json(ctx, `/tx/${p.createTxid}`);
+  if (created && created.status && created.status.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
   if (created) return 'waiting';                   // in the mempool
-  const authed = await json(ctx, `/tx/${p.authTxid}/status`);
-  try {
-    if (!authed) await ctx.broadcast(p.authHex);
-    await ctx.broadcast(p.createHex);
-    return 'rebroadcast';
-  } catch (e) {
-    // Past the grace window and still refused: the payment's inputs went
-    // elsewhere, so neither transaction can ever be mined. Nothing was lost.
-    if (!authed && now(ctx) - (p.time || 0) > GRACE_MS){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
-    throw e;
+  const authed = await json(ctx, `/tx/${p.authTxid}`);
+  if (!authed){
+    let authErr = null;
+    try { await ctx.broadcast(p.authHex); }
+    catch (e) {
+      // If authTx already confirmed on the node while the explorer lagged (404),
+      // authHex fails with a spent-input or already-in-chain error even though
+      // createHex can still spend the staking-key coin. Try createHex before
+      // concluding the join is dead.
+      if (!isPermanentSpentRefusal(e) && !isAlreadyKnown(e)) throw e;
+      authErr = e;
+    }
+    try {
+      await ctx.broadcast(p.createHex);
+      return 'rebroadcast';
+    } catch (e2) {
+      // Past the grace window and both authHex and createHex failed with
+      // permanent spent-input refusals: neither transaction is on chain nor
+      // accepted, so nothing is stranded at the staking key.
+      if (authErr && isPermanentSpentRefusal(authErr) && isPermanentSpentRefusal(e2) && now(ctx) - (p.time || 0) > GRACE_MS){
+        writeStore(ctx, PENDING_JOIN_KEY, null);
+        return 'abandoned';
+      }
+      throw e2;
+    }
   }
+  await ctx.broadcast(p.createHex);
+  return 'rebroadcast';
 }
 
 // ---------------------------------------------------------------- moving and leaving
@@ -527,4 +558,4 @@ export async function broadcastStep(ctx, entryTxid, step, built){
   return ctx.broadcast(built.rawHex);
 }
 
-export const __test__ = { recordsFromKeyHistory, spendRecipe };
+export const __test__ = { recordsFromKeyHistory, spendRecipe, isPermanentSpentRefusal };
