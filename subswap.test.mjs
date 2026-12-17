@@ -125,15 +125,19 @@ console.log('ok: anchorDepthVerdict gates on Bitcoin-anchor depth (with a bounde
 // ===========================================================================
 // verifySeqLeg — the composed fund-safety gate over a fake chain reader.
 // ===========================================================================
+const PARENT_OLD_BLK = '00'.repeat(32);
 function verifyDeps(over = {}) {
   return {
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(goodRedeem) }),
     fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
     // CONFIRMED-FUNDING + TXID-BOUND BLOCK: verifySeqLeg reads the anchor block from the ACTUAL txid's confirmed
-    // status, never the maker-supplied leg.block_hash. Default: confirmed, in legOK's block.
-    txStatus: async () => ({ confirmed: true, block_hash: legOK.block_hash, block_height: 100 }),
-    anchorHeightOf: async () => 100,
+    // status, never the maker-supplied leg.block_hash. Default: lock confirmed in legOK's block (anchor 100),
+    // honest parent confirmed in an earlier block (anchor 99 < 100).
+    txStatus: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid
+      ? { confirmed: true, block_hash: legOK.block_hash, block_height: 100, statusKnown: true }
+      : { confirmed: true, block_hash: PARENT_OLD_BLK, block_height: 99, statusKnown: true }),
+    anchorHeightOf: async (bh) => (bh === PARENT_OLD_BLK ? 99 : 100),
     btcTip: async () => 106,
     ...over,
   };
@@ -158,8 +162,10 @@ assert.equal((await verifySeqLeg(base, verifyDeps({ txStatus: async () => null }
   const decoyDeps = verifyDeps({ txStatus: async () => ({ confirmed: true, block_hash: REALBLK }),
     anchorHeightOf: async (bh) => bh === REALBLK ? 105 : 100 });   // real block depth 2 (<3); decoy depth 7
   assert.equal((await verifySeqLeg({ ...base, leg: legDecoy }, decoyDeps)).ok, false, 'verifySeqLeg binds the anchor block to the ACTUAL txid (a maker decoy leg.block_hash cannot fake depth)');
-  const honestDeps = verifyDeps({ txStatus: async () => ({ confirmed: true, block_hash: REALBLK }),
-    anchorHeightOf: async (bh) => bh === REALBLK ? 100 : 999 });   // real block depth 7 (>=3)
+  const honestDeps = verifyDeps({ txStatus: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid
+      ? { confirmed: true, block_hash: REALBLK, statusKnown: true }
+      : { confirmed: true, block_hash: PARENT_OLD_BLK, statusKnown: true }),
+    anchorHeightOf: async (bh) => bh === REALBLK ? 100 : (bh === PARENT_OLD_BLK ? 99 : 999) });   // real block depth 7 (>=3)
   assert.equal((await verifySeqLeg({ ...base, leg: legDecoy }, honestDeps)).ok, true, 'verifySeqLeg passes when the txid-bound (real) block is anchor-buried enough');
 }
 console.log('ok: verifySeqLeg composes the checks into ONE fund-safety gate (claim=my key + amount/asset + REQUIRED P2SH + CONFIRMED + txid-bound anchor)');
@@ -381,9 +387,12 @@ function buyDeps(over = {}) {
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(leg.redeem_script) }),
     fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
-    // CONFIRMED-FUNDING + TXID-BOUND BLOCK for the anchor POLL (waitAnchorBuried): confirmed, in the leg's block.
-    txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
-    anchorHeightOf: async () => 100, btcTip: async () => 106,
+    // CONFIRMED-FUNDING + TXID-BOUND BLOCK for the anchor POLL (waitAnchorBuried): lock confirmed in leg's block
+    // (anchor 100), honest parent confirmed in an earlier block (anchor 99 < 100).
+    txStatus: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid
+      ? { confirmed: true, block_hash: leg.block_hash, block_height: 100, statusKnown: true }
+      : { confirmed: true, block_hash: PARENT_OLD_BLK, block_height: 99, statusKnown: true }),
+    anchorHeightOf: async (bh) => (bh === PARENT_OLD_BLK ? 99 : 100), btcTip: async () => 106,
     seqTip: async () => 100,
     sha256Hex: async (hex) => (hex === P ? hh : 'ee'.repeat(32)),
     payInvoice: async () => { order.push('pay'); return P; },
@@ -552,8 +561,10 @@ function payerDeps(over = {}) {
     buildRedeem, htlcSpkHex,
     readOutput: async () => ({ value: 1000n, asset: GOLD, spk: htlcSpkHex(leg.redeem_script) }),
     fetchTxHex: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid ? FINAL_LOCK.hex : null),
-    txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
-    anchorHeightOf: async () => 100, btcTip: async () => 106, seqTip: async () => 100,
+    txStatus: async (id) => (String(id).toLowerCase() === FINAL_LOCK.txid
+      ? { confirmed: true, block_hash: leg.block_hash, block_height: 100, statusKnown: true }
+      : { confirmed: true, block_hash: PARENT_OLD_BLK, block_height: 99, statusKnown: true }),
+    anchorHeightOf: async (bh) => (bh === PARENT_OLD_BLK ? 99 : 100), btcTip: async () => 106, seqTip: async () => 100,
     minAnchorDepth: 3, max0ConfAtoms: 0,
     lspSwap: async () => { order.push('swap'); return { job_id: 'job-1', poll: '/swap/job-1' }; },
     lspSwapStatus: async () => ({ bridge_terms: { hash_h: hh, maker_seq_refund_pub: MAKERREFUND, seq_locktime: LOCK }, maker_seq_leg: leg }),

@@ -125,9 +125,9 @@ async function legAnchorEvidence(txid, blockHashFallback){
   // shape. Such a context owns its own freshness policy, so the txid-first
   // re-derivation below is a property of the HTTP path only; an absent anchor is
   // still UNKNOWN (-1) rather than 0, which is the distinction that matters.
-  if (C && C.anchorHeightOf){
+  if (C && C.anchorHeightOf && C.anchorStatusOk){
     const a = await C.anchorHeightOf(blockHashFallback);
-    const okStatus = C.anchorStatusOk ? await C.anchorStatusOk() : false;
+    const okStatus = await C.anchorStatusOk();
     const cert = C.posCertifiedOf ? await C.posCertifiedOf(blockHashFallback) : null;
     return { anchor: (a == null ? -1 : Number(a)), statusOk: !!okStatus,
              certified: cert, onActiveChain: a != null };
@@ -169,25 +169,35 @@ async function fetchSeqTxHex(txid){
   return txt || null;
 }
 
+function parseFiniteAnchorHeight(v){
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
 async function fetchSeqTxAnchor(txid){
   if (C && typeof C.fetchTxAnchor === 'function') return C.fetchTxAnchor(txid);
-  if (C && C.seqLeg && typeof C.seqLeg.txStatus === 'function' && C.anchorHeightOf){
+  if (C && C.seqLeg && typeof C.seqLeg.txStatus === 'function' && typeof C.anchorHeightOf === 'function'){
     let st = null; try { st = await C.seqLeg.txStatus(txid); } catch { st = null; }
-    if (!st || typeof st.confirmed !== 'boolean') return { confirmed: false, anchorHeight: null, statusKnown: false };
+    if (!st || typeof st !== 'object' || st.statusKnown === false || typeof st.confirmed !== 'boolean') {
+      return { confirmed: false, anchorHeight: null, statusKnown: false };
+    }
     if (!st.confirmed) return { confirmed: false, anchorHeight: null, statusKnown: true };
     const bh = st.block_hash || st.blockhash || null;
-    if (!bh) return { confirmed: false, anchorHeight: null, statusKnown: false };
-    let ah = null; try { ah = await anchorHeightOf(bh); } catch { ah = null; }
-    if (ah == null || !Number.isFinite(Number(ah))) return { confirmed: false, anchorHeight: null, statusKnown: false };
-    return { confirmed: true, anchorHeight: Number(ah), statusKnown: true };
+    if (!bh) return { confirmed: true, anchorHeight: null, statusKnown: false };
+    let ah = null; try { ah = parseFiniteAnchorHeight(await anchorHeightOf(bh)); } catch { ah = null; }
+    if (ah == null) return { confirmed: true, anchorHeight: null, statusKnown: false };
+    return { confirmed: true, anchorHeight: ah, statusKnown: true };
   }
   const r = await fetch(ANCHOR_BASE() + '/anchor?tx=' + encodeURIComponent(txid), { signal: AbortSignal.timeout(6000) });
   if (!r.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
   const j = await r.json();
   if (!j || !j.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
-  const raw = (j.anchor_height != null) ? Number(j.anchor_height) : NaN;
-  if (Number.isFinite(raw)) return { confirmed: true, anchorHeight: raw, statusKnown: true };
-  return { confirmed: false, anchorHeight: null, statusKnown: true };
+  if (j.on_active_chain === false) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  const raw = parseFiniteAnchorHeight(j.anchor_height);
+  if (raw != null) return { confirmed: true, anchorHeight: raw, statusKnown: true };
+  if (j.confirmed === false && j.in_mempool === true) return { confirmed: false, anchorHeight: null, statusKnown: true };
+  return { confirmed: false, anchorHeight: null, statusKnown: false };
 }
 
 // claimWindowClosed is fundWindowClosed's counterpart for the CLAIMANT: it reports
@@ -878,5 +888,5 @@ function randHex16(){ const a = new Uint8Array(8); (crypto || window.crypto).get
 const T_DEFAULTS = { ...T };
 function setTiming(o){ Object.assign(T, o ? o : T_DEFAULTS); }
 
-export const __test__ = { RunMakerForward, settleMakerForward, buildForwardCrossOffer, RunMakerReverse, buildReverseCrossOffer, readPreimageOnChain, sha256Hex, setC: (c) => { C = c; },
+export const __test__ = { RunMakerForward, settleMakerForward, buildForwardCrossOffer, RunMakerReverse, buildReverseCrossOffer, readPreimageOnChain, fetchSeqTxAnchor, sha256Hex, setC: (c) => { C = c; },
   setTiming, resumeMakerSwaps, loadState, saveMakerSwap, dropMakerSwap, _resetResume: () => { _resumed = false; } };

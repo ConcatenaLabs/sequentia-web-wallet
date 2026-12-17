@@ -172,6 +172,17 @@ export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
 
 const ZERO_TXID = '00'.repeat(32);
 
+function hasCoinbaseInput(parsed) {
+  if (!parsed || !Array.isArray(parsed.inputs)) return false;
+  for (const inp of parsed.inputs) {
+    if (!inp || typeof inp.txid !== 'string') continue;
+    if (inp.txid.trim().toLowerCase() === ZERO_TXID && (inp.vout >>> 0) === 0xffffffff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function enqueueNonRootInputs(parsed, depth, visited, queue) {
   if (!parsed || !Array.isArray(parsed.inputs)) return;
   for (const inp of parsed.inputs) {
@@ -197,6 +208,7 @@ function enqueueNonRootInputs(parsed, depth, visited, queue) {
 //   fetchTxAnchor: (txid: string) => Promise<{ confirmed: boolean, anchorHeight: number | null, statusKnown?: boolean } | null>,
 //   maxDepth?: number (default 8),
 //   maxTxs?: number (default 32),
+//   maxLookups?: number (default 32),
 //   lockHex?: string,
 // }
 export async function checkLockChainFinality(txid, opts = {}) {
@@ -210,6 +222,7 @@ export async function checkLockChainFinality(txid, opts = {}) {
     fetchTxAnchor,
     maxDepth = 8,
     maxTxs = 32,
+    maxLookups = 32,
     lockHex,
   } = opts || {};
 
@@ -224,6 +237,7 @@ export async function checkLockChainFinality(txid, opts = {}) {
   }
   const depthCap = Number.isInteger(maxDepth) && maxDepth >= 0 ? maxDepth : 8;
   const txCap = Number.isInteger(maxTxs) && maxTxs >= 1 ? maxTxs : 32;
+  const lookupCap = Number.isInteger(maxLookups) && maxLookups >= 1 ? maxLookups : 32;
 
   let rootHex = lockHex;
   if (rootHex === undefined) {
@@ -264,9 +278,22 @@ export async function checkLockChainFinality(txid, opts = {}) {
   enqueueNonRootInputs(rootParsed, 1, visited, queue);
 
   let checkedTxs = 1;
+  let anchorLookups = 0;
   let head = 0;
   while (head < queue.length) {
     const { txid: parentTxid, depth } = queue[head++];
+
+    if (anchorLookups >= lookupCap) {
+      const retryable = safeAnchorHeight == null;
+      return {
+        ok: false,
+        unsafe: !retryable,
+        unreadable: retryable,
+        txid: parentTxid,
+        reason: 'lock ancestor chain exceeds finality lookup limit',
+      };
+    }
+    anchorLookups++;
 
     let info;
     try {
@@ -292,7 +319,11 @@ export async function checkLockChainFinality(txid, opts = {}) {
 
     if (safeAnchorHeight != null) {
       if (info.confirmed) {
-        if (typeof info.anchorHeight !== 'number' || !Number.isFinite(info.anchorHeight)) {
+        if (
+          typeof info.anchorHeight !== 'number' ||
+          !Number.isFinite(info.anchorHeight) ||
+          (info.anchorHeight === 0 && info.statusKnown !== true)
+        ) {
           return {
             ok: false,
             unsafe: false,
@@ -312,10 +343,11 @@ export async function checkLockChainFinality(txid, opts = {}) {
     }
 
     if (depth > depthCap || checkedTxs >= txCap) {
+      const retryable = safeAnchorHeight == null;
       return {
         ok: false,
-        unsafe: true,
-        unreadable: false,
+        unsafe: !retryable,
+        unreadable: retryable,
         txid: parentTxid,
         reason: 'lock ancestor chain exceeds finality check limit',
       };
@@ -367,10 +399,19 @@ export async function checkLockChainFinality(txid, opts = {}) {
         reason: 'could not parse ancestor ' + parentTxid + ' hex: ' + ((e && e.message) || String(e)),
       };
     }
+    if (safeAnchorHeight != null && info.confirmed && hasCoinbaseInput(parentParsed)) {
+      return {
+        ok: false,
+        unsafe: true,
+        unreadable: false,
+        txid: parentTxid,
+        reason: 'ancestor ' + parentTxid + ' is a coinbase transaction in the reorg window',
+      };
+    }
     enqueueNonRootInputs(parentParsed, depth + 1, visited, queue);
   }
 
-  return { ok: true, txid: rootTxid, locktime: 0, inputs: rootRes.inputs, checkedTxs };
+  return { ok: true, txid: rootTxid, locktime: 0, inputs: rootRes.inputs, checkedTxs, anchorLookups };
 }
 
 // Return true iff a Sequentia/Elements transaction explicitly signals BIP-125 opt-in RBF

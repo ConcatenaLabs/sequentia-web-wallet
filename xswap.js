@@ -1369,16 +1369,36 @@ async function fetchSeqTxHex(txid){
   return txt || null;
 }
 
+function parseFiniteAnchorHeight(v){
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
 async function fetchSeqTxAnchor(txid){
   if (C && typeof C.fetchTxAnchor === 'function') return C.fetchTxAnchor(txid);
+  if (C && C.seqLeg && typeof C.seqLeg.txStatus === 'function' && typeof C.anchorHeightOf === 'function'){
+    let st = null; try { st = await C.seqLeg.txStatus(txid); } catch { st = null; }
+    if (!st || typeof st !== 'object' || st.statusKnown === false || typeof st.confirmed !== 'boolean') {
+      return { confirmed: false, anchorHeight: null, statusKnown: false };
+    }
+    if (!st.confirmed) return { confirmed: false, anchorHeight: null, statusKnown: true };
+    const bh = st.block_hash || st.blockhash || null;
+    if (!bh) return { confirmed: true, anchorHeight: null, statusKnown: false };
+    let ah = null; try { ah = parseFiniteAnchorHeight(await C.anchorHeightOf(bh)); } catch { ah = null; }
+    if (ah == null) return { confirmed: true, anchorHeight: null, statusKnown: false };
+    return { confirmed: true, anchorHeight: ah, statusKnown: true };
+  }
   const base = (typeof location !== 'undefined' ? location.origin : '') + '/lsp';
   const r = await fetch(base + '/anchor?tx=' + encodeURIComponent(txid), { signal: AbortSignal.timeout(6000) });
   if (!r.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
   const j = await r.json();
   if (!j || !j.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
-  const raw = (j.anchor_height != null) ? Number(j.anchor_height) : NaN;
-  if (Number.isFinite(raw)) return { confirmed: true, anchorHeight: raw, statusKnown: true };
-  return { confirmed: false, anchorHeight: null, statusKnown: true };
+  if (j.on_active_chain === false) return { confirmed: false, anchorHeight: null, statusKnown: false };
+  const raw = parseFiniteAnchorHeight(j.anchor_height);
+  if (raw != null) return { confirmed: true, anchorHeight: raw, statusKnown: true };
+  if (j.confirmed === false && j.in_mempool === true) return { confirmed: false, anchorHeight: null, statusKnown: true };
+  return { confirmed: false, anchorHeight: null, statusKnown: false };
 }
 
 // verifyAnchorFull is the CLAIM gate, and it is the JS twin of the daemon's
@@ -2161,7 +2181,7 @@ function errLine(t){ const d = C.el('div','status err'); d.textContent = t; retu
 // browser/DOM. Unused by the browser app (which imports initXswap/renderXswap).
 export const __test__ = {
   pick, normMarket, normSeqLeg,
-  lockBtcLeg, verifyAnchor, verifyAnchorFull, awaitAnchor, resumeAnchorClaim, fetchLegAnchorEvidence, verifyLeg, claimSeq,
+  lockBtcLeg, verifyAnchor, verifyAnchorFull, awaitAnchor, resumeAnchorClaim, fetchLegAnchorEvidence, fetchSeqTxAnchor, verifyLeg, claimSeq,
   takerDestSpkHex, broadcastSeqTx, startCountdown: () => {},
   // courier internals
   isForwardCrossOffer, bestForwardOffer, normCourierSeqLeg, fetchXquoteCourier, fetchXmarketsCourier,

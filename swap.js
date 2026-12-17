@@ -64,7 +64,7 @@ import { matchFromTake, makerRailsFromOffer, describeBridge, bridgedTakeSupporte
 // P2P SUBMARINE taker client (both directions) + the LSP payer leg-bridge client (the buy fallback). The
 // rail-crossing matrix settles PEER-TO-PEER whenever the maker is interactive + can accept BTC-LN, and the
 // LSP leg-bridge ONLY on a genuine mismatch (an on-chain-only / passive maker). See subswap.js.
-import { runTakerReverseSubmarine, runTakerSubmarine, runLspPayerBridge, claimReverseSeqLeg, resumeReversePay, dispatchSubswap, sizeSubswapTake, walkBook, verifySeqLeg as verifySubswapSeqLeg } from './subswap.js';
+import { runTakerReverseSubmarine, runTakerSubmarine, runLspPayerBridge, claimReverseSeqLeg, resumeReversePay, dispatchSubswap, sizeSubswapTake, walkBook, verifySeqLeg as verifySubswapSeqLeg, verifyConfirmedLockFinality as verifySubswapLockFinality } from './subswap.js';
 import { finishNonReplaceablePset } from './swap-lock-finality.js';
 
 let C = null;            // injected app context (see index.html initSwapTab)
@@ -5559,7 +5559,14 @@ function payerBridgeDisabledNote(route){
 // --- chain read helpers (anchor depth + tips), same endpoints the wallet's watchers use ------------------
 async function anchorHeightOf(blockHash){
   if (!blockHash) return null;
-  try { const a = await fetch(location.origin + '/anchor/' + blockHash).then(r => r.ok ? r.json() : null); return a && a.anchorheight != null ? Number(a.anchorheight) : null; } catch { return null; }
+  if (C && typeof C.anchorHeightOf === 'function') return C.anchorHeightOf(blockHash);
+  try {
+    const a = await fetch(location.origin + '/anchor/' + encodeURIComponent(blockHash)).then(r => r.ok ? r.json() : null);
+    const h = a && a.anchorheight != null ? a.anchorheight : (a && a.anchor_height != null ? a.anchor_height : null);
+    if (typeof h === 'number' && Number.isFinite(h)) return h;
+    if (typeof h === 'string' && h.trim() !== '' && Number.isFinite(Number(h))) return Number(h);
+    return null;
+  } catch { return null; }
 }
 async function btcTipHeight(){ try { const t = await fetch(location.origin + '/testnet4/api/blocks/tip/height').then(r => r.ok ? r.text() : null); return t != null ? parseInt(t.trim(), 10) : null; } catch { return null; } }
 async function seqTipHeight(){ try { const t = await fetch(location.origin + '/api/blocks/tip/height').then(r => r.ok ? r.text() : null); return t != null ? parseInt(t.trim(), 10) : null; } catch { return null; } }
@@ -6527,41 +6534,68 @@ async function resumeOneSubswap(b){
   // (A) A BUY that already learned P + verified the leg (state 'claiming'): re-claim idempotently (a crash
   //     between the irreversible act and the claim must never strand the asset — we hold P).
   if ((b.kind === 'p2p-buy' || b.kind === 'lsp-payer-buy') && b.preimage && b.leg && b.leg.txid){
-    try { await claimReverseSeqLeg({ preimage: b.preimage, leg: b.leg, asset: b.asset },
-      // CLAIM-WINDOW GATE: an LSP-payer buy still holds the secret self-custody, so claiming is what FIRST reveals
-      // it — gate the window (never reveal it if the asset can no longer be claimed before its timeout). A p2p buy
-      // ALREADY revealed the secret by PAYING its invoice, so it must always re-claim to recover its asset (no gate).
-      { seqClaimKey: C.seqLeg.refundKey(), claimSeq: (p) => C.seqLeg.claim(p),
-        seqTip: () => seqTipHeight(), claimMargin: 120, claimWindowGate: (b.kind === 'lsp-payer-buy') });
+    try {
+      if (b.kind === 'lsp-payer-buy'){
+        // P is still self-custody until the claim reveals it for the first time: verify the lock +
+        // ancestor finality with safeAnchorHeight = lockAnchorHeight BEFORE publishing the claim.
+        const claimKey = C.seqLeg.refundKey();
+        const common = subCommonDeps();
+        const refundPub = b.leg.maker_refund_pub || null;
+        let v;
+        if (refundPub && b.hash_h && b.leg.redeem_script && b.asset_atoms != null) {
+          v = await verifySubswapSeqLeg({
+            hashH: b.hash_h, myClaimPub: claimKey.public_key, makerRefundPub: refundPub,
+            leg: b.leg, expectAsset: b.asset, expectAtoms: BigInt(b.asset_atoms),
+            expectLocktime: Number(b.leg.locktime),
+            minAnchorDepth: recordAnchorDepth(b), max0ConfAtoms: 0,
+          }, common);
+        } else {
+          v = await verifySubswapLockFinality(b.leg, {
+            minAnchorDepth: recordAnchorDepth(b), max0ConfAtoms: 0,
+          }, common);
+        }
+        if (!v.ok){
+          if (v.unsafe){
+            console.warn('[subswap] resume claiming payer-bridge refused:', v.reason);
+            b.state = 'failed'; b.detail = failDetail(new Error(v.reason)); saveSubswap();
+          } else {
+            b.detail = 'Checking the counterparty’s lock — retrying automatically.'; saveSubswap();
+          }
+          return;
+        }
+      }
+      await claimReverseSeqLeg({ preimage: b.preimage, leg: b.leg, asset: b.asset },
+        // CLAIM-WINDOW GATE: an LSP-payer buy still holds the secret self-custody, so claiming is what FIRST reveals
+        // it — gate the window (never reveal it if the asset can no longer be claimed before its timeout). A p2p buy
+        // ALREADY revealed the secret by PAYING its invoice, so it must always re-claim to recover its asset (no gate).
+        { seqClaimKey: C.seqLeg.refundKey(), claimSeq: (p) => C.seqLeg.claim(p),
+          seqTip: () => seqTipHeight(), claimMargin: 120, claimWindowGate: (b.kind === 'lsp-payer-buy') });
       b.state = 'settled'; b.seq_claim_txid = b.seq_claim_txid || 'resumed'; saveSubswap(); try { C.toast('Swap settled · the asset is yours.'); } catch {} try { await C.sync(); } catch {} }
     catch (e){ console.warn('[subswap] resume claim error:', e); b.detail = 'Completing your trade - your funds are safe.'; saveSubswap(); }   // leave RESUMABLE; a retry re-claims (we hold P)
     return;
   }
   // (B) CRASH GAP — a reverse-submarine BUY that persisted its leg + bolt11 + H BEFORE the (irreversible) pay
-  //     but crashed before learning P (state 'paying'). It MAY have paid, so it must NEVER be silently dropped:
-  //     re-query the node for the settled payment on H (idempotent re-pay returns the cached preimage), verify
-  //     sha256(P)==H, then claim. Guarded by the claim window (past T_seq we do NOT re-pay). Not recovered ->
-  //     keep resumable (a retry re-queries next boot).
+  //     but crashed before learning P (state 'paying'). It MAY have paid, so it must NEVER be silently dropped
+  //     or marked terminal 'failed': re-query the node for the settled payment on H (idempotent re-pay returns
+  //     the cached preimage), verify sha256(P)==H, then claim. Guarded by the claim window (past T_seq we do
+  //     NOT re-pay). Not recovered -> keep resumable (a retry re-queries next boot).
   if (b.kind === 'p2p-buy' && b.state === 'paying' && b.leg && b.leg.txid && b.bolt11 && !b.preimage){
     try {
       const node_key = await ensureBtcNodeKey();
       const r = await resumeReversePay({ hash_h: b.hash_h, bolt11: b.bolt11, asset: b.asset, leg: b.leg }, {
-        ...subCommonDeps(),
-        minAnchorDepth: recordAnchorDepth(b),
         payInvoice: async (bolt11, opts) => { const rr = await L.nodePay({ node_key, bolt11, wantHash: opts && opts.wantHash }).catch(() => null); return rr && rr.preimage ? rr.preimage : null; },
         sha256Hex: (hex) => sha256HexHex(hex), seqClaimKey: C.seqLeg.refundKey(), claimSeq: (p) => C.seqLeg.claim(p),
         seqTip: () => seqTipHeight(), claimMargin: 120,
       });
       if (r.ok && r.recovered){ b.preimage = r.preimage; b.seq_claim_txid = r.seqClaimTxid; b.state = 'settled'; saveSubswap(); try { C.toast('Swap settled · your payment settled and the asset is yours.'); } catch {} try { await C.sync(); } catch {} }
-      else if (r.unsafe){ console.warn('[subswap] resume reverse-pay refused:', r.reason); b.state = 'failed'; b.detail = failDetail(new Error(r.reason)); saveSubswap(); }
-      else { console.warn('[subswap] resume reverse-pay:', r.reason); b.detail = 'Completing your trade · re-checking your Lightning payment.'; saveSubswap(); }   // NEVER dropped on transient/unreadable
+      else { console.warn('[subswap] resume reverse-pay:', r.reason); b.detail = 'Completing your trade · re-checking your Lightning payment.'; saveSubswap(); }   // NEVER dropped or failed
     } catch (e){ console.warn('[subswap] resume error:', e); b.detail = 'Completing your trade - your funds are safe.'; saveSubswap(); }
     return;
   }
   // (C) An LSP PAYER-bridge BUY whose hold is HELD (P self-custody, persisted early) but the maker's asset leg
   //     had not yet arrived (state 'held'/'confirming'): re-poll the LSP for the relayed leg, VERIFY it binds
-  //     MY key on H + anchor-buried, then claim with P. Never dropped (the hold may be HELD — only a verified
-  //     asset-in-our-key claim reveals P and lets the LSP recoup).
+  //     MY key on H + anchor-buried + finality with safeAnchorHeight = lockAnchorHeight, then claim with P.
+  //     Never dropped (the hold may be HELD — only a verified asset-in-our-key claim reveals P and lets the LSP recoup).
   if (b.kind === 'lsp-payer-buy' && b.preimage && (b.job_id || b.poll) && !(b.leg && b.leg.txid) && (b.state === 'held' || b.state === 'confirming')){
     try {
       const j = await L.swapStatus(b.poll || b.job_id).catch(() => null);
@@ -6574,9 +6608,9 @@ async function resumeOneSubswap(b){
           leg: { txid: ml.txid, vout: ml.vout, amount: ml.amount, asset: ml.asset || b.asset, redeem_script: ml.redeem_script, locktime: ml.locktime, block_hash: ml.block_hash },
           expectAsset: b.asset, expectAtoms: BigInt(b.asset_atoms), expectLocktime: Number(terms.seq_locktime) || ml.locktime,
           minAnchorDepth: recordAnchorDepth(b), max0ConfAtoms: 0,
-        }, { ...subCommonDeps(), anchorHeightOf: (bh) => anchorHeightOf(bh || ml.block_hash) });
+        }, subCommonDeps());
         if (v.ok){
-          const leg = { txid: ml.txid, vout: ml.vout, amount: String(ml.amount), asset: b.asset, redeem_script: v.redeem, locktime: Number(terms.seq_locktime) || ml.locktime };
+          const leg = { txid: ml.txid, vout: ml.vout, amount: String(ml.amount), asset: b.asset, redeem_script: v.redeem, locktime: Number(terms.seq_locktime) || ml.locktime, maker_refund_pub: terms.maker_seq_refund_pub };
           b.leg = leg; b.state = 'claiming'; saveSubswap();
           // CLAIM-WINDOW GATE (bare-P LSP-payer resume): never reveal the secret if the asset can no longer be
           // claimed strictly before its timeout — else the LSP could settle its HELD Bitcoin while the maker refunds.
