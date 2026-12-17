@@ -1343,6 +1343,8 @@ async function fetchLegAnchorEvidence(){
     // confirmed yet was condemned, and awaitAnchor gave up on the spot instead of
     // waiting one more block. An absent anchor means UNKNOWN, so map it to -1 and
     // take the WAIT path.
+    if (j && j.on_active_chain === false)
+      return { anchor: -1, statusOk: false, certified: null };
     const rawAnchor = (j && j.anchor_height != null) ? Number(j.anchor_height) : NaN;
     if (j && j.ok && Number.isFinite(rawAnchor))
       return {

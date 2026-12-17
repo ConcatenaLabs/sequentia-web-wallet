@@ -658,6 +658,18 @@ function wireSeqAmount(atoms){
   return n;
 }
 
+async function readSeqTip(deps) {
+  if (!deps || typeof deps.seqTip !== 'function') return null;
+  try {
+    const raw = await deps.seqTip();
+    if (raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runTakerReverseSubmarine(deps) {
   const log = deps.log || (() => {});
   const nap = deps.sleep || _sleep;
@@ -722,8 +734,8 @@ export async function runTakerReverseSubmarine(deps) {
     //    window is already too small (a maker could otherwise refund the asset out from under a paid taker).
     const seqLt = Number(locked.seq_locktime);
     const claimMargin = Number(deps.claimMargin || 120);
-    let seqTip1 = null; try { seqTip1 = Number(await deps.seqTip()); } catch { seqTip1 = null; }
-    if (seqTip1 == null || !Number.isFinite(seqTip1)) { await session.fail('SEQ_TIP_UNREADABLE', 'seq tip'); throw new Error('reverse submarine: the Sequentia tip is unreadable (cannot gate the claim window; failing closed)'); }
+    const seqTip1 = await readSeqTip(deps);
+    if (seqTip1 == null) { await session.fail('SEQ_TIP_UNREADABLE', 'seq tip'); throw new Error('reverse submarine: the Sequentia tip is unreadable (cannot gate the claim window; failing closed)'); }
     if (!(seqLt > seqTip1 + claimMargin)) { await session.fail('BAD_LOCKTIME', 'seq_locktime leaves too small a claim window'); throw new Error(`reverse submarine: seq_locktime ${seqLt} vs tip ${seqTip1} leaves < ${claimMargin}-block claim window`); }
 
     // 4. ANCHOR GATE (P1): POLL until the asset HTLC funding block is Bitcoin-anchor-buried >= min_anchor_depth
@@ -791,8 +803,8 @@ export async function runTakerReverseSubmarine(deps) {
     }
     // 7. RE-CHECK the claim window immediately before the irreversible pay (the tip may have advanced during
     //    the anchor poll; never pay into a window that has since closed).
-    let seqTip2 = null; try { seqTip2 = Number(await deps.seqTip()); } catch { seqTip2 = null; }
-    if (seqTip2 == null || !Number.isFinite(seqTip2) || !(seqLt > seqTip2 + claimMargin)) {
+    const seqTip2 = await readSeqTip(deps);
+    if (seqTip2 == null || !(seqLt > seqTip2 + claimMargin)) {
       await session.fail('BAD_LOCKTIME', 'seq claim window closed before pay');
       throw new Error(`reverse submarine: the claim window closed before paying (seq_locktime ${seqLt} vs tip ${seqTip2}) — NOT paying`);
     }
@@ -876,9 +888,9 @@ export async function claimReverseSeqLeg(rec, deps) {
     // locktime must therefore REFUSE, never fall through to an ungated claim.
     const lt = Number(leg.locktime);
     if (leg.locktime == null || !Number.isFinite(lt)) throw new Error('claimReverseSeqLeg: the leg has no readable timeout - failing closed on the claim window (never reveal the secret without a known claim window)');
-    let tip = null; try { tip = Number(await deps.seqTip()); } catch { tip = null; }
+    const tip = await readSeqTip(deps);
     const margin = Number(deps.claimMargin || 120);
-    if (tip == null || !Number.isFinite(tip)) throw new Error('claimReverseSeqLeg: the Sequentia tip is unreadable - failing closed on the claim window (never reveal the secret without time to claim)');
+    if (tip == null) throw new Error('claimReverseSeqLeg: the Sequentia tip is unreadable - failing closed on the claim window (never reveal the secret without time to claim)');
     if (!(lt > tip + margin)) throw new Error(`claimReverseSeqLeg: seq_locktime ${leg.locktime} vs tip ${tip} leaves < ${margin}-block claim window - NOT claiming (revealing the secret now risks a refund-race loss)`);
   }
   const txid = await deps.claimSeq({ txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset_id: rec.asset || leg.asset,
@@ -897,19 +909,30 @@ export async function claimReverseSeqLeg(rec, deps) {
 // deps: { payInvoice(bolt11)->preimageHex|null, sha256Hex?, seqClaimKey:{secret_hex}, claimSeq, seqTip?, claimMargin?, onClaimed? }
 export async function resumeReversePay(rec, deps) {
   if (!rec || !rec.leg || !rec.leg.txid || !rec.bolt11 || !_hex64(rec.hash_h)) throw new Error('resumeReversePay: need a persisted leg + bolt11 + H');
-  // Claim-window safety: only (re)drive the payment while the asset HTLC is still ours to claim.
-  if (rec.leg.locktime != null && typeof deps.seqTip === 'function') {
-    let tip = null; try { tip = Number(await deps.seqTip()); } catch { tip = null; }
-    const margin = Number(deps.claimMargin || 120);
-    if (tip != null && Number.isFinite(tip) && !(Number(rec.leg.locktime) > tip + margin))
-      return { ok: false, recovered: false, reason: 'the claim window has closed; NOT re-paying (no loss)' };
-  }
-  // Already in 'paying' (persisted strictly AFTER pre-pay finality + anchor gates passed): the original
-  // payInvoice may already have settled on the Lightning node before the crash. Proceed directly to
-  // idempotent payInvoice to recover any settled preimage and claim the asset — never gate recovery of an
-  // already-'paying' trade behind finality/anchor refusals.
+  const wantHash = String(rec.hash_h).toLowerCase();
+  // Read-only settled-payment lookup (when available): if the original payInvoice already settled before
+  // the crash, recover the cached preimage and claim even if the claim window has narrowed, without ever
+  // initiating a brand-new payment into a closing window.
   let preimage = null;
-  try { preimage = await deps.payInvoice(rec.bolt11, { wantHash: String(rec.hash_h).toLowerCase() }); } catch { preimage = null; }   // idempotent: cached P if already settled
+  if (typeof deps.lookupPayment === 'function') {
+    try { preimage = await deps.lookupPayment(wantHash, rec.bolt11); } catch { preimage = null; }
+  }
+  if (!preimage || !_hex64(String(preimage).toLowerCase())) {
+    // Claim-window safety: only (re)drive payInvoice while the asset HTLC is still ours to claim.
+    // Fail closed if seqTip is unreadable or non-finite so we never initiate a fresh payment blindly.
+    if (rec.leg.locktime != null && typeof deps.seqTip === 'function') {
+      const tip = await readSeqTip(deps);
+      const margin = Number(deps.claimMargin || 120);
+      if (tip == null)
+        return { ok: false, recovered: false, reason: 'Sequentia tip is unreadable; deferring payment retry' };
+      if (!(Number(rec.leg.locktime) > tip + margin))
+        return { ok: false, recovered: false, reason: 'the claim window has closed; NOT re-paying (no loss)' };
+    }
+    // Already in 'paying' (persisted strictly AFTER pre-pay finality + anchor gates passed): proceed
+    // directly to idempotent payInvoice to recover any settled preimage and claim the asset — never gate
+    // recovery of an already-'paying' trade behind finality/anchor refusals.
+    try { preimage = await deps.payInvoice(rec.bolt11, { wantHash }); } catch { preimage = null; }   // idempotent: cached P if already settled
+  }
   if (!preimage || !_hex64(String(preimage).toLowerCase())) return { ok: false, recovered: false, reason: 'the BTC-LN payment has not settled yet — keep resumable' };
   preimage = String(preimage).toLowerCase();
   if (deps.sha256Hex) {
@@ -1237,7 +1260,11 @@ export async function runLspPayerBridge(deps) {
     if (Date.now() > verifyDeadline) break;
     await nap(pollMs);
   }
-  if (!v.ok) throw new Error('payer bridge: the maker asset leg failed verification (NOT claiming; the hold expires no-loss): ' + v.reason);
+  if (!v.ok) {
+    const err = new Error('payer bridge: the maker asset leg failed verification (NOT claiming; the hold expires no-loss): ' + v.reason);
+    if (v.unsafe) { err.unsafe = true; err.code = 'SEQ_LEG_NOT_FINAL'; }
+    throw err;
+  }
 
   // ANCHOR GATE (POLL, mirror runTakerReverseSubmarine step 4): WAIT until the asset HTLC funding block is
   // Bitcoin-anchor-buried >= min_anchor_depth (a fresh 0–2 conf leg is WAITED OUT, not aborted after the hold is
@@ -1272,7 +1299,10 @@ export async function runLspPayerBridge(deps) {
     }
     if (postFin.ok) break;
     if (postFin.unsafe) {
-      throw new Error('payer bridge: the maker asset leg failed finality verification (NOT claiming; the hold expires no-loss): ' + postFin.reason);
+      throw Object.assign(
+        new Error('payer bridge: the maker asset leg failed finality verification (NOT claiming; the hold expires no-loss): ' + postFin.reason),
+        { unsafe: true, code: 'SEQ_LEG_NOT_FINAL' },
+      );
     }
     if (Date.now() > postFinDeadline) {
       throw new Error('payer bridge: could not verify maker asset leg finality (NOT claiming; the hold expires no-loss): ' + postFin.reason);
@@ -1286,8 +1316,8 @@ export async function runLspPayerBridge(deps) {
   // still captures our Bitcoin (no asset for us). Gate on a fresh seqTip; deps.seqTip is the same reader the
   // reverse submarine uses (in subCommonDeps). Fail closed on an unreadable tip.
   const claimMargin = Number(deps.claimMargin || 120);
-  let seqTip1 = null; try { seqTip1 = Number(await deps.seqTip()); } catch { seqTip1 = null; }
-  if (seqTip1 == null || !Number.isFinite(seqTip1)) throw new Error('payer bridge: the Sequentia tip is unreadable - failing closed on the claim window (NOT revealing P)');
+  const seqTip1 = await readSeqTip(deps);
+  if (seqTip1 == null) throw new Error('payer bridge: the Sequentia tip is unreadable - failing closed on the claim window (NOT revealing P)');
   if (!(seqLt > seqTip1 + claimMargin)) throw new Error(`payer bridge: seq_locktime ${seqLt} vs tip ${seqTip1} leaves < ${claimMargin}-block claim window - NOT claiming (revealing P now risks a refund-race loss)`);
 
   const legFull = { txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset: deps.asset, redeem_script: v.redeem, locktime: seqLt, maker_refund_pub: legRefundPub };
@@ -1296,10 +1326,13 @@ export async function runLspPayerBridge(deps) {
 
   // RE-CHECK the claim window with a FRESH seqTip immediately before the irreversible claim (the tip may have
   // advanced during the anchor poll / persist; never reveal P into a window that has since closed).
-  let seqTip2 = null; try { seqTip2 = Number(await deps.seqTip()); } catch { seqTip2 = null; }
-  if (seqTip2 == null || !Number.isFinite(seqTip2) || !(seqLt > seqTip2 + claimMargin))
+  const seqTip2 = await readSeqTip(deps);
+  if (seqTip2 == null || !(seqLt > seqTip2 + claimMargin))
     throw new Error(`payer bridge: the claim window closed before the claim (seq_locktime ${seqLt} vs tip ${seqTip2}) - NOT revealing P`);
 
+  // Persist claim_attempted strictly AFTER seqTip2 passes and immediately BEFORE claimSeq broadcasts P.
+  // Do not swallow persist errors here: if we cannot durably record claim_attempted, abort before revealing P.
+  rec.claim_attempted = true; if (deps.persist) deps.persist(rec);
   const claimTxid = await deps.claimSeq({ txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset_id: deps.asset,
     redeem_script: v.redeem, claim_secret: claimSecret, secret_hex: preimage });
   rec.state = 'settled'; rec.seq_claim_txid = claimTxid; if (deps.persist) { try { deps.persist(rec); } catch {} }

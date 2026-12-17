@@ -1548,15 +1548,88 @@ test('isTxRbfReplaceable distinguishes BIP-125 replaceable txs from final (non-r
   assert.match(html, /initXmaker\(\{[\s\S]*?anchorHeightOf,[\s\S]*?\}\);/);
   assert.match(html, /async txStatus\(txid\)[\s\S]*?statusKnown:\s*false[\s\S]*?statusKnown:\s*true/);
 
-  // Verify swap.js labels pegged-BTC rows clearly, verifies lsp-payer-buy claiming resume before
-  // revealing P, and never flips an already-'paying' record to terminal 'failed'.
+  // Verify swap.js labels pegged-BTC rows clearly, keeps already-paying and already-claiming
+  // records resumable (never terminal 'failed'), verifies held payer-bridge legs before claiming,
+  // and keeps held records resumable on non-unsafe payer-bridge drive errors.
   const swapSrc = fs.readFileSync(new URL('./swap.js', import.meta.url), 'utf8');
   const pegLabels = swapSrc.match(/\['Sequentia fill finality'/g) || [];
   assert.equal(pegLabels.length, 2, 'both pegged-BTC review rows must use the "Sequentia fill finality" label');
   const payingBranch = swapSrc.match(/if \(b\.kind === 'p2p-buy' && b\.state === 'paying'[\s\S]*?return;\s*\}/);
   assert.ok(payingBranch, 'found resumeOneSubswap paying recovery branch');
   assert.doesNotMatch(payingBranch[0], /b\.state\s*=\s*'failed'/, 'resumeOneSubswap must NEVER mark an already-paying record as terminal failed');
-  const claimingBranch = swapSrc.match(/if \(\(b\.kind === 'p2p-buy' \|\| b\.kind === 'lsp-payer-buy'\) && b\.preimage && b\.leg && b\.leg\.txid\)[\s\S]*?claimReverseSeqLeg/);
+  assert.match(payingBranch[0], /L\.nodeHistory[\s\S]*?lookupPayment/, 'resumeOneSubswap paying branch must wire L.nodeHistory into lookupPayment');
+  const claimingBranch = swapSrc.match(/if \(\(b\.kind === 'p2p-buy' \|\| b\.kind === 'lsp-payer-buy'\) && b\.preimage && b\.leg && b\.leg\.txid\)[\s\S]*?return;\s*\}/);
   assert.ok(claimingBranch, 'found resumeOneSubswap claiming branch');
-  assert.match(claimingBranch[0], /verifySubswapSeqLeg[\s\S]*?verifySubswapLockFinality/, 'lsp-payer-buy claiming resume must verify lock+ancestor finality before claimReverseSeqLeg');
+  assert.doesNotMatch(claimingBranch[0], /b\.state\s*=\s*'failed'/, 'resumeOneSubswap claiming branch must NEVER abandon an already-claiming trade');
+  assert.match(claimingBranch[0], /b\.kind === 'lsp-payer-buy' && !b\.claim_attempted/, 'pre-broadcast lsp-payer-buy claiming resume must re-verify finality without flipping to failed');
+  const heldBranch = swapSrc.match(/if \(b\.kind === 'lsp-payer-buy' && b\.preimage && \(b\.job_id \|\| b\.poll\)[\s\S]*?return;\s*\}/);
+  assert.ok(heldBranch, 'found resumeOneSubswap held branch');
+  assert.match(heldBranch[0], /verifySubswapSeqLeg/, 'lsp-payer-buy held resume must verify lock+ancestor finality before entering claiming');
+  assert.match(swapSrc, /b\.preimage && b\.state === 'held' && !unsafeRefusal/, 'driveLspPayerBridge catch must keep held (not pre-payHold confirming) records resumable on non-unsafe errors');
+
+  // Verify xswap.js fetchLegAnchorEvidence rejects orphaned blocks (on_active_chain === false).
+  const xswapSrc = fs.readFileSync(new URL('./xswap.js', import.meta.url), 'utf8');
+  assert.match(xswapSrc, /j && j\.on_active_chain === false/, 'fetchLegAnchorEvidence must reject on_active_chain === false');
+});
+
+test('resumeReversePay recovers settled preimage via read-only lookupPayment even past claim window, and fails closed on unreadable seqTip', async () => {
+  const { resumeReversePay } = await import('./subswap.js');
+  const h256 = (hex) => Buffer.from(sha256(Buffer.from(hex, 'hex'))).toString('hex');
+  let payCalled = 0;
+  let claimedTx = null;
+  const settledPreimage = 'aa'.repeat(32);
+  const settledHash = h256(settledPreimage);
+  const pastRes = await resumeReversePay(
+    { hash_h: settledHash, bolt11: 'lntb1test', asset: 'cc'.repeat(32), leg: { txid: 'dd'.repeat(32), vout: 0, amount: '1000', redeem_script: '51', locktime: 500 } },
+    {
+      lookupPayment: async () => settledPreimage,
+      payInvoice: async () => { payCalled++; return null; },
+      sha256Hex: async (h) => h256(h),
+      seqClaimKey: { secret_hex: '11'.repeat(32) },
+      claimSeq: async () => { claimedTx = 'ee'.repeat(32); return claimedTx; },
+      seqTip: async () => 500, // at/past locktime
+      claimMargin: 120,
+    },
+  );
+  assert.equal(pastRes.ok, true);
+  assert.equal(pastRes.recovered, true);
+  assert.equal(payCalled, 0, 'settled lookupPayment must not invoke payInvoice');
+  assert.equal(claimedTx, 'ee'.repeat(32));
+
+  // Unsettled + unreadable seqTip must fail closed (never invoke payInvoice blindly).
+  let blindPayCalled = 0;
+  const tipErrRes = await resumeReversePay(
+    { hash_h: settledHash, bolt11: 'lntb1test', asset: 'cc'.repeat(32), leg: { txid: 'dd'.repeat(32), vout: 0, amount: '1000', redeem_script: '51', locktime: 500 } },
+    {
+      lookupPayment: async () => null,
+      payInvoice: async () => { blindPayCalled++; return null; },
+      sha256Hex: async (h) => h256(h),
+      seqClaimKey: { secret_hex: '11'.repeat(32) },
+      claimSeq: async () => 'ee'.repeat(32),
+      seqTip: async () => { throw new Error('esplora down'); },
+      claimMargin: 120,
+    },
+  );
+  assert.equal(tipErrRes.ok, false);
+  assert.equal(tipErrRes.recovered, false);
+  assert.equal(blindPayCalled, 0, 'unreadable seqTip must fail closed and not call payInvoice');
+
+  // Unsettled + seqTip returning null (matching production seqTipHeight() on HTTP error)
+  // must NOT coerce null to 0 and must fail closed without calling payInvoice.
+  let nullTipPayCalled = 0;
+  const nullTipRes = await resumeReversePay(
+    { hash_h: settledHash, bolt11: 'lntb1test', asset: 'cc'.repeat(32), leg: { txid: 'dd'.repeat(32), vout: 0, amount: '1000', redeem_script: '51', locktime: 500 } },
+    {
+      lookupPayment: async () => null,
+      payInvoice: async () => { nullTipPayCalled++; return null; },
+      sha256Hex: async (h) => h256(h),
+      seqClaimKey: { secret_hex: '11'.repeat(32) },
+      claimSeq: async () => 'ee'.repeat(32),
+      seqTip: async () => null,
+      claimMargin: 120,
+    },
+  );
+  assert.equal(nullTipRes.ok, false);
+  assert.equal(nullTipRes.recovered, false);
+  assert.equal(nullTipPayCalled, 0, 'null seqTip must not coerce to 0 and must not call payInvoice');
 });
