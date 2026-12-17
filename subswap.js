@@ -52,7 +52,6 @@ import { chooseSettlementPath, planSettlement } from './tooling/lsp/settlement-r
 import { matchFromTake, makerRailsFromOffer, crossingShapeSupported } from './tooling/lsp/bridge-driver.mjs';
 import { requiredTakerHold, HOLD_LIFE_DEFAULTS } from './tooling/lsp/leg-bridge.mjs';
 import { bolt11AmountMsat, bolt11PaymentHash, bolt11MinFinalCltv, bolt11Asset } from './bolt11.js';
-import { checkLockTxFinality } from './swap-lock-finality.js';
 export { bolt11AmountMsat, bolt11PaymentHash, bolt11MinFinalCltv, bolt11Asset };
 
 // DEFAULT_NODE_MAX_CLTV — the CLN default --max-cltv-expiry (blocks). Our OWN hosted BTC-LN node cannot route a
@@ -425,27 +424,6 @@ export function anchorDepthVerdict({ anchorHeight, btcTip, minAnchorDepth, legAt
   return { ok: true, depth, reason: `asset HTLC anchor-buried (depth ${depth} >= ${min})` };
 }
 
-// checkLockTxFinalityLive — re-read the counterparty's Sequentia lock transaction raw wire hex
-// via deps.readTxHex(txid) and refuse any replaceable (nSequence < 0xfffffffe) or timelocked
-// (nLockTime !== 0) lock before revealing a secret or paying a Lightning invoice. Fails closed
-// whenever readTxHex is missing, returns null/empty, or yields unparseable hex.
-async function checkLockTxFinalityLive(txid, deps) {
-  if (!txid) return { ok: false, reason: 'the asset HTLC funding tx has no txid (failing closed)' };
-  if (!deps || typeof deps.readTxHex !== 'function') {
-    return { ok: false, reason: 'no lock transaction hex reader wired to verify finality (failing closed)' };
-  }
-  let hex = null;
-  try { hex = await deps.readTxHex(txid); } catch { hex = null; }
-  if (!hex) {
-    return { ok: false, notFound: true, reason: 'the asset HTLC funding transaction hex was not found on-chain (not yet visible?)' };
-  }
-  const fin = checkLockTxFinality(hex);
-  if (!fin.ok) {
-    return { ok: false, unsafe: true, reason: `the asset HTLC funding transaction is unsafe (${fin.reason}) — refusing replaceable or timelocked lock` };
-  }
-  return { ok: true };
-}
-
 // verifySeqLeg — compose ALL the checks with real I/O (deps). This is the single
 // fund-safety gate the taker runs on the counterparty's on-chain asset HTLC BEFORE its
 // irreversible act. It rebuilds + byte-checks the redeem, binds the leg to the offer,
@@ -472,9 +450,6 @@ export async function verifySeqLeg({
   const expectSpkHex = (typeof deps.htlcSpkHex === 'function') ? (() => { try { return deps.htlcSpkHex(r.redeem); } catch { return null; } })() : null;
   const f = checkFundingOutput({ output: output && { ...output, spk: output.spk }, expectSpkHex, expectAtoms, expectAsset });
   if (!f.ok) return { ok: false, reason: f.reason };
-  // 3b. Lock transaction finality gate: re-read raw tx hex and refuse replaceable or timelocked locks.
-  const fin = await checkLockTxFinalityLive(leg.txid, deps);
-  if (!fin.ok) return { ok: false, reason: fin.reason, unsafe: !!fin.unsafe };
   // 4. Anchor-depth gate (the ONLY step that can be skipped, and only for a 0-conf front). CONFIRMED-FUNDING +
   //    TXID-BOUND BLOCK: require the funding tx be CONFIRMED and derive the anchor block from the ACTUAL txid's
   //    OWN confirmed block (deps.txStatus), NEVER the maker-supplied leg.block_hash — so a maker cannot pass a
@@ -683,13 +658,6 @@ export async function runTakerReverseSubmarine(deps) {
     // (it cannot promise less than the invoice's min_final_cltv), so pinning the cap to fc keeps the pay feasible
     // while never itself extending the window. The gate already proved this fc is safe (settleDeadline < T_seq).
     const payMaxCltv = Number(finalCltv) || 0;
-    // 7c. Re-read the counterparty's lock transaction wire hex immediately before the irreversible
-    //     payInvoice so a replaceable or timelocked lock can never slip past cached state.
-    const finBeforePay = await checkLockTxFinalityLive(leg.txid, deps);
-    if (!finBeforePay.ok) {
-      await session.fail('UNSAFE_LOCK_TX', finBeforePay.reason);
-      throw new Error('reverse submarine: ' + finBeforePay.reason);
-    }
     log('[subswap/buy] asset HTLC verified, window-gated + anchor-buried (%s); hold-CLTV safe (final_cltv %d, settle-by ~seq %d < T_seq %d, btc tip %s); paying the invoice',
       anchor.reason, Number(finalCltv), cltvGate.settleDeadlineSeq, seqLt, (btcTipNow == null ? '?' : btcTipNow));
 
@@ -751,10 +719,6 @@ export async function claimReverseSeqLeg(rec, deps) {
     const margin = Number(deps.claimMargin || 120);
     if (tip == null || !Number.isFinite(tip)) throw new Error('claimReverseSeqLeg: the Sequentia tip is unreadable - failing closed on the claim window (never reveal the secret without time to claim)');
     if (!(lt > tip + margin)) throw new Error(`claimReverseSeqLeg: seq_locktime ${leg.locktime} vs tip ${tip} leaves < ${margin}-block claim window - NOT claiming (revealing the secret now risks a refund-race loss)`);
-    // Lock finality gate (bare-P self-custody resume): re-read the lock tx wire hex immediately
-    // before revealing P on-chain; refuse replaceable or timelocked locks.
-    const fin = await checkLockTxFinalityLive(leg.txid, deps);
-    if (!fin.ok) throw new Error('claimReverseSeqLeg: ' + fin.reason + ' - NOT claiming (secret not revealed)');
   }
   const txid = await deps.claimSeq({ txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset_id: rec.asset || leg.asset,
     redeem_script: leg.redeem_script, claim_secret: claimSecret, secret_hex: rec.preimage });
@@ -1136,10 +1100,6 @@ export async function runLspPayerBridge(deps) {
   let seqTip2 = null; try { seqTip2 = Number(await deps.seqTip()); } catch { seqTip2 = null; }
   if (seqTip2 == null || !Number.isFinite(seqTip2) || !(seqLt > seqTip2 + claimMargin))
     throw new Error(`payer bridge: the claim window closed before the claim (seq_locktime ${seqLt} vs tip ${seqTip2}) - NOT revealing P`);
-  // Re-read the lock transaction wire hex immediately before revealing P via claimSeq.
-  const finBeforeClaim = await checkLockTxFinalityLive(leg.txid, deps);
-  if (!finBeforeClaim.ok)
-    throw new Error('payer bridge: ' + finBeforeClaim.reason + ' (NOT revealing P; the hold expires no-loss)');
 
   const claimTxid = await deps.claimSeq({ txid: leg.txid, vout: leg.vout, amount: String(leg.amount), asset_id: deps.asset,
     redeem_script: v.redeem, claim_secret: claimSecret, secret_hex: preimage });

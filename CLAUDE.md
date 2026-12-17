@@ -375,7 +375,8 @@ Match them; do not invent a new pattern.
   wait; an asset leg whose block anchors below the BTC lock height is **terminally** unsafe,
   because a Bitcoin reorganization could drop the BTC lock's block without dropping the anchored
   Sequentia block (even with aligned anchors, valid transactions return to the mempool on a reorg
-  and can be mined again, so buyers also refuse replaceable or timelocked lock transactions).
+  and can be mined again; this wallet sends its own Sequentia swap locks final with
+  `sequence = 0xffffffff` and `locktime = 0`).
   Unknown must be represented as `-1`, never `0` — `0` reads as the terminal verdict. There is no
   auto-advance past this gate.
 - **Fail closed.** Missing callbacks throw rather than defaulting; an empty asset stays empty

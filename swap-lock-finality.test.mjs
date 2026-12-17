@@ -1,6 +1,7 @@
 // Unit tests for #873:
-//   Part A — Buyer-side lock finality gate (checkLockTxFinality + xswap / xmaker / subswap gates)
-//   Part B — Non-replaceable PSETv2 rewriter (makePsetNonReplaceable + finishNonReplaceablePset + lwk_wasm round-trip)
+//   Part A — checkLockTxFinality (locktime, RBF sequence, and expectedTxid double-SHA256 verification)
+//   Part B — Non-replaceable PSETv2 rewriter (makePsetNonReplaceable, BIP-370 key ordering,
+//            finishNonReplaceablePset, and real lwk_wasm Pset round-trip)
 //
 // Run: node --test swap-lock-finality.test.mjs
 import { test } from 'node:test';
@@ -15,15 +16,8 @@ import {
   finishNonReplaceablePset,
 } from './swap-lock-finality.js';
 import { parseElementsTx } from './own-txs.js';
+import { sha256 } from './btc.js';
 import { psetOf } from './restricted-trade.js';
-import { __test__ as XSWAP, initXswap } from './xswap.js';
-import { __test__ as XMAKER, RunMakerReverse, initXmaker } from './xmaker.js';
-import {
-  verifySeqLeg,
-  runTakerReverseSubmarine,
-  runLspPayerBridge,
-  claimReverseSeqLeg,
-} from './subswap.js';
 
 // ---------------------------------------------------------------------------
 // Helpers to encode real Elements/Sequentia wire transactions and PSETv2 binaries
@@ -49,14 +43,28 @@ const toB64 = (b) => Buffer.from(b).toString('base64');
 
 const ASSET_A = '11'.repeat(32);
 
-function encodeElementsTx({ inputs = [{ txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }], outputs = [{ asset: ASSET_A, value: 1000n, script: '0014' + '33'.repeat(20) }], locktime = 0, version = 2 } = {}) {
+function txidOfHex(hex) {
+  const { noWit } = parseElementsTx(hex);
+  const d = sha256(sha256(noWit));
+  let s = '';
+  for (let i = d.length - 1; i >= 0; i--) s += d[i].toString(16).padStart(2, '0');
+  return s;
+}
+
+function encodeElementsTx({
+  inputs = [{ txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }],
+  outputs = [{ asset: ASSET_A, value: 1000n, script: '0014' + '33'.repeat(20) }],
+  locktime = 0,
+  version = 2,
+  witness = false,
+} = {}) {
   const be8 = (v) => {
     let x = BigInt(v);
     const b = new Uint8Array(8);
     for (let i = 7; i >= 0; i--) { b[i] = Number(x & 0xffn); x >>= 8n; }
     return b;
   };
-  const parts = [u32le(version), Uint8Array.of(0), compact(inputs.length)];
+  const parts = [u32le(version), Uint8Array.of(witness ? 1 : 0), compact(inputs.length)];
   for (const inp of inputs) {
     parts.push(fromHex(inp.txid).reverse(), u32le(inp.vout), Uint8Array.of(0), u32le(inp.sequence >>> 0));
   }
@@ -65,6 +73,17 @@ function encodeElementsTx({ inputs = [{ txid: '22'.repeat(32), vout: 0, sequence
     parts.push(Uint8Array.of(1), fromHex(o.asset).reverse(), Uint8Array.of(1), be8(o.value), Uint8Array.of(0), vb(fromHex(o.script || '')));
   }
   parts.push(u32le(locktime >>> 0));
+  if (witness) {
+    for (const inp of inputs) {
+      const stack = inp.witness || [new Uint8Array(64).fill(0x5a)];
+      parts.push(Uint8Array.of(0), Uint8Array.of(0), compact(stack.length));
+      for (const item of stack) parts.push(vb(item));
+      parts.push(Uint8Array.of(0));
+    }
+    for (let i = 0; i < outputs.length; i++) {
+      parts.push(Uint8Array.of(0), Uint8Array.of(0));
+    }
+  }
   return toHex(cat(parts));
 }
 
@@ -109,6 +128,46 @@ function buildCustomPsetV2({
   return cat(parts);
 }
 
+// Parse PSETv2 maps to inspect raw key order directly.
+function readPsetInputKeys(bytes) {
+  let pos = 5; // skip pset\xff
+  const readVarint = () => {
+    const f = bytes[pos++];
+    if (f < 0xfd) return f;
+    if (f === 0xfd) { const v = bytes[pos] | (bytes[pos + 1] << 8); pos += 2; return v; }
+    throw new Error('unexpected varint');
+  };
+  const readMap = () => {
+    const entries = [];
+    for (;;) {
+      const kLen = readVarint();
+      if (kLen === 0) break;
+      const key = bytes.slice(pos, pos + kLen); pos += kLen;
+      const vLen = readVarint();
+      const value = bytes.slice(pos, pos + vLen); pos += vLen;
+      entries.push({ key, value });
+    }
+    return entries;
+  };
+  const global = readMap();
+  const inCount = global.find((e) => e.key.length === 1 && e.key[0] === 0x04).value[0];
+  const inputs = [];
+  for (let i = 0; i < inCount; i++) inputs.push(readMap());
+  return inputs;
+}
+
+function findLwkPkgDir() {
+  const candidates = [
+    process.env.LWK_PKG,
+    process.env.SWK_PKG,
+    path.resolve('pkg'),
+    path.resolve('../SWK/lwk_wasm/pkg'),
+    path.resolve('../../SWK/lwk_wasm/pkg'),
+  ].filter(Boolean);
+  return candidates.find((d) =>
+    fs.existsSync(path.join(d, 'lwk_wasm.js')) && fs.existsSync(path.join(d, 'lwk_wasm_bg.wasm')));
+}
+
 const FINAL_TX_HEX = encodeElementsTx({ locktime: 0, inputs: [{ txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
 const NON_RBF_TX_HEX = encodeElementsTx({ locktime: 0, inputs: [{ txid: '22'.repeat(32), vout: 0, sequence: NON_RBF_SEQUENCE }] });
 const RBF_TX_HEX = encodeElementsTx({ locktime: 0, inputs: [{ txid: '22'.repeat(32), vout: 0, sequence: 0xfffffffd }] });
@@ -116,7 +175,7 @@ const TIMELOCK_HEIGHT_TX_HEX = encodeElementsTx({ locktime: 250000, inputs: [{ t
 const TIMELOCK_TIME_TX_HEX = encodeElementsTx({ locktime: 1750000000, inputs: [{ txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }] });
 
 // ===========================================================================
-// Part A.1 — checkLockTxFinality pure tests on encoded Elements tx hex
+// Part A — checkLockTxFinality pure tests on encoded Elements tx hex
 // ===========================================================================
 test('checkLockTxFinality accepts locktime=0 with all inputs 0xffffffff or 0xfffffffe', () => {
   const r1 = checkLockTxFinality(FINAL_TX_HEX);
@@ -137,6 +196,51 @@ test('checkLockTxFinality accepts locktime=0 with all inputs 0xffffffff or 0xfff
   const r3 = checkLockTxFinality(multiOk);
   assert.equal(r3.ok, true);
   assert.equal(r3.inputs, 2);
+});
+
+test('checkLockTxFinality verifies expectedTxid via double-SHA256 of witness-stripped noWit bytes and fails closed on mismatch', () => {
+  const expected = txidOfHex(FINAL_TX_HEX);
+  const okLower = checkLockTxFinality(FINAL_TX_HEX, expected);
+  assert.equal(okLower.ok, true);
+  assert.equal(okLower.txid, expected);
+
+  const okUpper = checkLockTxFinality(FINAL_TX_HEX, expected.toUpperCase());
+  assert.equal(okUpper.ok, true);
+  assert.equal(okUpper.txid, expected);
+
+  // Witness transaction (flags=1) must hash its witness-stripped noWit bytes to the same txid.
+  const witTxHex = encodeElementsTx({
+    locktime: 0,
+    inputs: [{ txid: '22'.repeat(32), vout: 0, sequence: FINAL_SEQUENCE }],
+    witness: true,
+  });
+  assert.notEqual(witTxHex, FINAL_TX_HEX);
+  const okWit = checkLockTxFinality(witTxHex, expected);
+  assert.equal(okWit.ok, true, 'witness tx must verify against its witness-stripped txid');
+  assert.equal(okWit.txid, expected);
+
+  // Mismatched txid (e.g., substituting a different valid final tx) must fail closed.
+  const otherTxid = 'ab'.repeat(32);
+  const mismatch = checkLockTxFinality(FINAL_TX_HEX, otherTxid);
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.unsafe, true);
+  assert.equal(mismatch.txid, expected);
+  assert.equal(mismatch.expectedTxid, otherTxid);
+  assert.match(mismatch.reason, /txid mismatch/i);
+
+  // Invalid expectedTxid values fail closed.
+  for (const bad of ['', '   ', '1234', 'zz'.repeat(32), 12345, {}]) {
+    const r = checkLockTxFinality(FINAL_TX_HEX, bad);
+    assert.equal(r.ok, false, `expectedTxid=${String(bad)} must fail closed`);
+    assert.equal(r.unsafe, true);
+  }
+
+  // Parsed object without noWit fails closed when expectedTxid is supplied.
+  const noBytesObj = { locktime: 0, inputs: [{ sequence: FINAL_SEQUENCE }] };
+  const rNoWit = checkLockTxFinality(noBytesObj, expected);
+  assert.equal(rNoWit.ok, false);
+  assert.equal(rNoWit.unsafe, true);
+  assert.match(rNoWit.reason, /noWit/i);
 });
 
 test('checkLockTxFinality rejects any RBF-signaling input (0xfffffffd, 0x00000000, or 2nd input)', () => {
@@ -192,283 +296,6 @@ test('checkLockTxFinality fails closed on 0 inputs, empty hex, malformed hex, or
 });
 
 // ===========================================================================
-// Part A.2 — Buyer claim gates (xswap.js, xmaker.js, subswap.js)
-// ===========================================================================
-test('xswap.js: verifyAnchorFull and claimSeq refuse RBF, timelocked, and unreadable locks BEFORE revealing secret', async () => {
-  const store = new Map();
-  globalThis.localStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, String(v)),
-    removeItem: (k) => store.delete(k),
-  };
-  globalThis.document = { getElementById: () => null };
-
-  let currentTxHex = FINAL_TX_HEX;
-  let hexReads = 0;
-  let broadcastCount = 0;
-
-  globalThis.fetch = async (url) => {
-    const u = String(url);
-    if (u.includes('/anchor?')) return { ok: true, json: async () => ({ ok: true, anchor_height: 142600, anchor_status: 'ok', poscertified: true }) };
-    if (u.endsWith('/anchor')) return { ok: true, json: async () => ({ ok: true, height: 16500, anchor_status: 'ok' }) };
-    if (/\/tx\/[^/]+\/hex$/.test(u)) {
-      hexReads++;
-      if (currentTxHex === null) return { ok: false, status: 404, text: async () => '' };
-      return { ok: true, text: async () => currentTxHex };
-    }
-    return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
-  };
-
-  initXswap({
-    SEQ_ESPLORA: 'http://esplora.test/api',
-    DEFAULT_FEERATE: 100,
-    EXCHANGE_RATE_SCALE: 1e8,
-    feeRateFor: () => 1e8,
-    assetMeta: () => ({ ticker: 'GOLD', precision: 8 }),
-    broadcastSeqTx: async () => { broadcastCount++; return 'claimtxid'; },
-    wasm: {
-      buildSeqHtlcRedeemScript: (h, c, r, l) => `R:${h}:${c}:${r}:${l}`,
-      buildSeqHtlcClaimTx: () => 'deadbeef',
-    },
-    wollet: { address: () => ({ address: () => ({ toUnconfidential: () => ({ scriptPubkey: () => ({ bytes: () => [0x00, 0x14, 0xaa] }) }) }) }) },
-  });
-
-  const makeSwap = () => ({
-    state: XSWAP.ST.SEQ_LOCKED,
-    market: { seq_asset: ASSET_A },
-    hash_hex: 'cd'.repeat(32),
-    secret_hex: 'ab'.repeat(32),
-    seq_claim_pub: '02claim',
-    seq_claim_secret: 'ee'.repeat(32),
-    maker_seq_refund_pub: '02refund',
-    btc_locktime: 142900,
-    seq_locktime: 16740,
-    seq_amount: 5000000n,
-    btc_leg: { txid: 'btcleg', vout: 0, height: 142600, amount: 25000n },
-    seq_leg: {
-      txid: 'seqleg1234', vout: 0, asset_id: ASSET_A, amount: 5000000n,
-      redeem_script: `R:${'cd'.repeat(32)}:02claim:02refund:16740`, block_hash: 'blk1',
-    },
-  });
-
-  // 1. RBF lock refused terminally; claimSeq never broadcasts.
-  currentTxHex = RBF_TX_HEX;
-  XSWAP.setSwap(makeSwap());
-  const gRbf = await XSWAP.verifyAnchorFull();
-  assert.equal(gRbf.ok, false);
-  assert.equal(gRbf.unsafe, true);
-  assert.match(gRbf.reason, /replace-by-fee/i);
-  await assert.rejects(XSWAP.claimSeq(), /replace-by-fee|unsafe/i);
-  assert.equal(broadcastCount, 0, 'secret must NEVER be revealed on RBF lock');
-
-  // 2. Timelocked lock refused terminally; claimSeq never broadcasts.
-  currentTxHex = TIMELOCK_HEIGHT_TX_HEX;
-  const gLock = await XSWAP.verifyAnchorFull();
-  assert.equal(gLock.ok, false);
-  assert.equal(gLock.unsafe, true);
-  assert.match(gLock.reason, /nLockTime/i);
-  await assert.rejects(XSWAP.claimSeq(), /nLockTime|unsafe/i);
-  assert.equal(broadcastCount, 0, 'secret must NEVER be revealed on timelocked lock');
-
-  // 3. Unreadable tx hex fails closed at claimSeq (no broadcast).
-  currentTxHex = null;
-  const gMissing = await XSWAP.verifyAnchorFull();
-  assert.equal(gMissing.ok, false);
-  assert.equal(gMissing.unconfirmed, true);
-  await assert.rejects(XSWAP.claimSeq(), /finality|read/i);
-  assert.equal(broadcastCount, 0, 'secret must NEVER be revealed when lock hex is unreadable');
-
-  // 4. Live re-read check: verify passes on FINAL_TX_HEX, then hex flips to RBF before claimSeq -> refused!
-  currentTxHex = FINAL_TX_HEX;
-  const readsBefore = hexReads;
-  assert.equal((await XSWAP.verifyAnchorFull()).ok, true);
-  assert.equal(hexReads, readsBefore + 1);
-  currentTxHex = RBF_TX_HEX;
-  await assert.rejects(XSWAP.claimSeq(), /replace-by-fee/i);
-  assert.equal(hexReads, readsBefore + 2, 'claimSeq must re-read raw tx hex live, never using cached metadata');
-  assert.equal(broadcastCount, 0);
-
-  // 5. Valid non-replaceable lock proceeds to claim.
-  currentTxHex = FINAL_TX_HEX;
-  const txid = await XSWAP.claimSeq();
-  assert.equal(txid, 'claimtxid');
-  assert.equal(broadcastCount, 1);
-  XSWAP.clearSwap();
-});
-
-test('xmaker.js (RunMakerReverse): refuses RBF, timelocked, and unreadable locks BEFORE revealing secret', async () => {
-  const store = new Map();
-  globalThis.localStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, String(v)),
-    removeItem: (k) => store.delete(k),
-  };
-
-  async function runCase(readTxHexImpl) {
-    let claimCalled = false;
-    let refunded = false;
-    let btcTipNow = 142500; // btcLocktime = 142500 + 100 = 142600; waitConf advances btcTipNow past locktime so refundReverseBtc executes immediately
-    const sent = [];
-    const ctx = {
-      btcTip: async () => btcTipNow,
-      seqTip: async () => 16500,
-      anchorHeightOf: async () => 142600,
-      anchorStatusOk: async () => true,
-      posCertifiedOf: async () => true,
-      wasm: {
-        buildSeqHtlcRedeemScript: (h, c, r, l) => `R:${h}:${c}:${r}:${l}`,
-        generateSwapSecret: () => ({ secret_hex: 'aa'.repeat(32), hash_hex: 'bb'.repeat(32) }),
-      },
-      signer: { htlcKeypair: () => ({ public_key: '02makerSeqClaim', secret_hex: 'ee'.repeat(32) }) },
-      btcLeg: {
-        refundKey: () => ({ public_key: '02makerBtcRefund', secret_hex: 'ff'.repeat(32) }),
-        fund: async (_r, amount) => ({ txid: 'maker_btc_txid', vout: 0, height: 142600, amount }),
-        findFunding: async () => ({ confirmed: true, height: 142600 }),
-        refund: async () => { refunded = true; return 'btc_refund_txid'; },
-      },
-      seqLeg: {
-        waitConf: async () => { btcTipNow = 142700; return { vout: 0, height: 16700, block_hash: 'seqblk' }; },
-        readOutput: async () => ({ value: 5000000n, asset: ASSET_A }),
-        ...(readTxHexImpl ? { readTxHex: readTxHexImpl } : {}),
-        claim: async () => { claimCalled = true; return 'seq_claim_txid'; },
-      },
-    };
-    initXmaker(ctx);
-    XMAKER.setC(ctx);
-    XMAKER.setTiming({ poll: 5 });
-
-    const scripted = [
-      { type: 'terms_request', taker_seq_refund_pub: '03takerSeqRef', taker_btc_claim_pub: '03takerBtcClaim' },
-      { type: 'seq_leg_funded', leg: { txid: 'taker_seq_txid', vout: 0, amount: 5000000, asset: ASSET_A, block_hash: 'seqblk', anchor_height: 142600 } },
-    ];
-    let i = 0;
-    const session = {
-      send: async (m) => sent.push(m),
-      recv: async () => scripted[i++],
-      fail: async (code, message) => sent.push({ type: 'fail', code, message }),
-      close: () => {},
-    };
-    const offer = {
-      pair: { base_asset: ASSET_A, quote_asset: 'BTC' },
-      offer_amount: '25000', want_amount: '5000000', base_amount: '5000000',
-    };
-    const res = await RunMakerReverse(session, { sessionId: 's1', offerId: 'o1', takeAmount: 5000000n }, offer);
-    XMAKER.setTiming(null);
-    return { res, claimCalled, refunded, sent };
-  }
-
-  for (const [label, reader] of [
-    ['RBF lock', async () => RBF_TX_HEX],
-    ['timelocked lock', async () => TIMELOCK_HEIGHT_TX_HEX],
-    ['unreadable lock (null)', async () => null],
-    ['unwired readTxHex', null],
-  ]) {
-    const out = await runCase(reader);
-    assert.equal(out.claimCalled, false, `${label}: claim must NEVER be called`);
-    assert.equal(out.sent.some((m) => m.type === 'secret_revealed'), false, `${label}: secret must NEVER be revealed`);
-    assert.equal(out.refunded, true, `${label}: must route to BTC refund`);
-    assert.equal(out.res.settled, false);
-  }
-
-  // Re-read gate: 1st read succeeds (after waitConf), 2nd read (immediately before claim) returns RBF -> refused!
-  let calls = 0;
-  const outReread = await runCase(async () => (++calls === 1 ? FINAL_TX_HEX : RBF_TX_HEX));
-  assert.equal(calls, 2, 'must re-read lock tx hex immediately before revealing secret');
-  assert.equal(outReread.claimCalled, false, 're-read RBF must block claim before secret reveal');
-  assert.equal(outReread.refunded, true);
-});
-
-test('subswap.js: verifySeqLeg, runTakerReverseSubmarine, runLspPayerBridge, and bare-P claimReverseSeqLeg refuse unsafe locks', async () => {
-  const H = '11'.repeat(32);
-  const P = 'dd'.repeat(32);
-  const MYCLAIM = '02' + 'a'.repeat(64);
-  const MAKERREFUND = '03' + 'b'.repeat(64);
-  const LOCK = 500;
-  const buildRedeem = (h, c, r, l) => `${h}:${c}:${r}:${l}`;
-  const htlcSpkHex = (rdm) => 'a914' + Buffer.from(rdm).toString('hex').slice(0, 40) + '87';
-  const redeem = buildRedeem(H, MYCLAIM, MAKERREFUND, LOCK);
-  const leg = { txid: 'aa'.repeat(32), vout: 0, amount: 1000, asset: ASSET_A, redeem_script: redeem, locktime: LOCK, block_hash: 'bb'.repeat(32) };
-
-  const baseDeps = (over = {}) => ({
-    buildRedeem, htlcSpkHex,
-    readOutput: async () => ({ value: 1000n, asset: ASSET_A, spk: htlcSpkHex(redeem) }),
-    readTxHex: async () => FINAL_TX_HEX,
-    txStatus: async () => ({ confirmed: true, block_hash: leg.block_hash, block_height: 100 }),
-    anchorHeightOf: async () => 100,
-    btcTip: async () => 106,
-    seqTip: async () => 100,
-    ...over,
-  });
-  const baseArgs = { hashH: H, myClaimPub: MYCLAIM, makerRefundPub: MAKERREFUND, leg, expectAsset: ASSET_A, expectAtoms: 1000, expectLocktime: LOCK, minAnchorDepth: 3, max0ConfAtoms: 0 };
-
-  assert.equal((await verifySeqLeg(baseArgs, baseDeps())).ok, true);
-  assert.equal((await verifySeqLeg(baseArgs, baseDeps({ readTxHex: async () => RBF_TX_HEX }))).ok, false);
-  assert.equal((await verifySeqLeg(baseArgs, baseDeps({ readTxHex: async () => TIMELOCK_HEIGHT_TX_HEX }))).ok, false);
-  assert.equal((await verifySeqLeg(baseArgs, baseDeps({ readTxHex: async () => null }))).ok, false);
-  assert.equal((await verifySeqLeg(baseArgs, baseDeps({ readTxHex: undefined }))).ok, false);
-
-  // runTakerReverseSubmarine: refuses RBF lock BEFORE calling payInvoice
-  let paid = false;
-  const revSession = {
-    sent: [], failed: null,
-    async send(m) { this.sent.push(m); },
-    async recv() { return { type: 'sub_asset_locked', hash_h: H, maker_refund_pub: MAKERREFUND, seq_locktime: LOCK, bolt11: 'lnbc1p...', leg }; },
-    async fail(code, message) { this.failed = { code, message }; },
-    close() {},
-  };
-  await assert.rejects(
-    runTakerReverseSubmarine({
-      ...baseDeps({ readTxHex: async () => RBF_TX_HEX }),
-      session: revSession,
-      seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
-      expect: { asset: ASSET_A, atoms: 1000n, msat: 500000n },
-      payInvoice: async () => { paid = true; return P; },
-      claimSeq: async () => 'claimtx',
-      sha256Hex: async () => H,
-      minAnchorDepth: 3, max0ConfAtoms: 0, claimMargin: 120, anchorWaitMs: 50, anchorPollMs: 1,
-    }),
-    /replace-by-fee|unsafe/i,
-  );
-  assert.equal(paid, false, 'reverse submarine must NEVER pay BTC-LN against an RBF asset lock');
-
-  // runLspPayerBridge: refuses timelocked lock BEFORE calling claimSeq (P never revealed)
-  let bridgeClaimed = false;
-  await assert.rejects(
-    runLspPayerBridge({
-      ...baseDeps({ readTxHex: async () => TIMELOCK_TIME_TX_HEX }),
-      asset: ASSET_A, assetAtoms: 1000, btcSats: 500n,
-      offer: { id: 'o1', maker: MAKERREFUND },
-      seqClaimKey: { public_key: MYCLAIM, secret_hex: 'ff'.repeat(32) },
-      randomSecret: async () => P,
-      sha256Hex: async () => H,
-      lspSwap: async () => ({ job_id: 'j1', poll: '/swap/j1' }),
-      lspSwapStatus: async () => ({ bridge_terms: { hash_h: H, maker_seq_refund_pub: MAKERREFUND, seq_locktime: LOCK }, maker_seq_leg: leg }),
-      lspBridgeHold: async () => ({ ok: true, node_id: '02' + 'd'.repeat(64), payment_hash: H, amount_msat: 500000, hold_min_final_cltv: 210 }),
-      payHold: async () => null,
-      claimSeq: async () => { bridgeClaimed = true; return 'claimtx'; },
-      minAnchorDepth: 3, max0ConfAtoms: 0, pollMs: 1, handshakeWaitMs: 50, legWaitMs: 50,
-    }),
-    /nLockTime|unsafe/i,
-  );
-  assert.equal(bridgeClaimed, false, 'payer bridge must NEVER reveal P against a timelocked asset lock');
-
-  // claimReverseSeqLeg with claimWindowGate (bare-P self-custody resume): refuses RBF lock
-  let resumeClaimed = false;
-  await assert.rejects(
-    claimReverseSeqLeg({ preimage: P, leg, asset: ASSET_A }, {
-      seqClaimKey: { secret_hex: 'ff'.repeat(32) },
-      claimSeq: async () => { resumeClaimed = true; return 'x'; },
-      readTxHex: async () => RBF_TX_HEX,
-      seqTip: async () => 100,
-      claimMargin: 120,
-      claimWindowGate: true,
-    }),
-    /replace-by-fee|unsafe/i,
-  );
-  assert.equal(resumeClaimed, false, 'bare-P resume must NEVER reveal P against an RBF lock');
-});
-
-// ===========================================================================
 // Part B — makePsetNonReplaceable & finishNonReplaceablePset
 // ===========================================================================
 test('makePsetNonReplaceable patches existing 0x10 and inserts missing 0x10 across multi-input/multi-output PSETv2 with blinded fields', () => {
@@ -513,6 +340,27 @@ test('makePsetNonReplaceable patches existing 0x10 and inserts missing 0x10 acro
   assert.equal(makePsetNonReplaceable(b64Out), b64Out);
 });
 
+test('makePsetNonReplaceable inserts missing 0x10 BEFORE 0xfc proprietary keys in canonical BIP-370 lexicographic order', () => {
+  // Input map has [0x0e, 0x0f, 0xfc...] with no 0x10.
+  const psetBytes = buildCustomPsetV2({
+    inputs: [{
+      txid: '66'.repeat(32),
+      vout: 0,
+      extras: [prop(0x0a, Uint8Array.of(0xe8, 0x03, 0, 0, 0, 0, 0, 0))], // 0xfc "pset" 0x0a (explicit value 1000)
+    }],
+    outputs: [{ value: 1000n, script: '', asset: ASSET_A }],
+  });
+
+  const beforeKeys = readPsetInputKeys(psetBytes)[0].map((e) => e.key[0]);
+  assert.deepEqual(beforeKeys, [0x0e, 0x0f, 0xfc]);
+
+  const patched = makePsetNonReplaceable(psetBytes);
+  const afterEntries = readPsetInputKeys(patched)[0];
+  const afterKeys = afterEntries.map((e) => e.key[0]);
+  assert.deepEqual(afterKeys, [0x0e, 0x0f, 0x10, 0xfc], '0x10 must be inserted before 0xfc in canonical BIP-370 order');
+  assert.deepEqual(afterEntries[2].value, Uint8Array.of(0xff, 0xff, 0xff, 0xff));
+});
+
 test('makePsetNonReplaceable rejects non-zero global fallback locktime and non-zero per-input required locktimes', () => {
   const nonZeroFallback = buildCustomPsetV2({
     globalExtras: [kv(0x03, null, u32le(500000))],
@@ -555,12 +403,8 @@ test('finishNonReplaceablePset supports native disableRbf()/replaceable(false) a
   assert.equal(constructedWith, makePsetNonReplaceable(psetB64));
 });
 
-test('lwk_wasm Pset round-trip: patched PSET extracts tx with all inputs 0xffffffff, locktime 0, passing checkLockTxFinality', async (t) => {
-  const candidates = [
-    path.resolve('pkg'),
-    '/home/aejkohl/SWK/lwk_wasm/pkg',
-  ];
-  const pkgDir = candidates.find((d) => fs.existsSync(path.join(d, 'lwk_wasm.js')) && fs.existsSync(path.join(d, 'lwk_wasm_bg.wasm')));
+test('lwk_wasm Pset round-trip: patched PSET (including [0x0e, 0x0f, 0xfc] insertion) extracts tx with 0xffffffff, locktime 0, and matching txid', async (t) => {
+  const pkgDir = findLwkPkgDir();
   if (!pkgDir) {
     t.skip('lwk_wasm pkg not built/present in this environment');
     return;
@@ -590,7 +434,9 @@ test('lwk_wasm Pset round-trip: patched PSET extracts tx with all inputs 0xfffff
   ]);
   const patchedB64 = makePsetNonReplaceable(rawPsetB64);
   const pset = new Pset(patchedB64);
-  const extractedHex = pset.extractTx().toString();
+  const extractedTx = pset.extractTx();
+  const extractedHex = extractedTx.toString();
+  const wasmTxid = extractedTx.txid().toString();
   const parsed = parseElementsTx(extractedHex);
 
   assert.equal(parsed.locktime, 0, 'extracted tx locktime must be 0');
@@ -598,18 +444,28 @@ test('lwk_wasm Pset round-trip: patched PSET extracts tx with all inputs 0xfffff
   for (let i = 0; i < parsed.inputs.length; i++) {
     assert.equal(parsed.inputs[i].sequence, FINAL_SEQUENCE, `input ${i} sequence must be 0xffffffff`);
   }
-  const fin = checkLockTxFinality(extractedHex);
-  assert.equal(fin.ok, true, 'patched tx must pass checkLockTxFinality');
+  const fin = checkLockTxFinality(extractedHex, wasmTxid);
+  assert.equal(fin.ok, true, 'patched tx must pass checkLockTxFinality with lwk_wasm txid');
+  assert.equal(fin.txid, wasmTxid);
+  assert.equal(checkLockTxFinality(extractedHex, '00'.repeat(32)).ok, false, 'wrong txid must fail closed');
 
-  // Also test PSET where 0x10 was omitted entirely from an input
-  const noSeqPset = buildCustomPsetV2({
-    inputs: [{ txid: '55'.repeat(32), vout: 0 }], // no 0x10
+  // Input map with [0x0e, 0x0f, 0xfc...] (no 0x10) -> 0x10 inserted before 0xfc -> real lwk_wasm round-trip
+  const propNoSeqPset = buildCustomPsetV2({
+    inputs: [{
+      txid: '55'.repeat(32),
+      vout: 0,
+      extras: [prop(0x0a, Uint8Array.of(0xe8, 0x03, 0, 0, 0, 0, 0, 0))], // 0xfc "pset" 0x0a
+    }],
     outputs: [{ value: 1000n, script: '', asset: ASSET_A }],
   });
-  const patchedNoSeq = makePsetNonReplaceable(toB64(noSeqPset));
-  const extractedNoSeq = new Pset(patchedNoSeq).extractTx().toString();
-  const parsedNoSeq = parseElementsTx(extractedNoSeq);
-  assert.equal(parsedNoSeq.locktime, 0);
-  assert.equal(parsedNoSeq.inputs[0].sequence, FINAL_SEQUENCE);
-  assert.equal(checkLockTxFinality(extractedNoSeq).ok, true);
+  const patchedPropBytes = makePsetNonReplaceable(propNoSeqPset);
+  const patchedKeys = readPsetInputKeys(patchedPropBytes)[0].map((e) => e.key[0]);
+  assert.deepEqual(patchedKeys, [0x0e, 0x0f, 0x10, 0xfc]);
+
+  const extractedPropTx = new Pset(toB64(patchedPropBytes)).extractTx();
+  const extractedPropHex = extractedPropTx.toString();
+  const parsedProp = parseElementsTx(extractedPropHex);
+  assert.equal(parsedProp.locktime, 0);
+  assert.equal(parsedProp.inputs[0].sequence, FINAL_SEQUENCE);
+  assert.equal(checkLockTxFinality(extractedPropHex, extractedPropTx.txid().toString()).ok, true);
 });

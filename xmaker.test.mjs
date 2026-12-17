@@ -135,8 +135,6 @@ const fakeCR = {
   seqLeg: {
     waitConf: async (_txid, _redeem) => ({ vout: 0, height: 16700, block_hash: 'seqblkR' }),
     readOutput: async (_txid, _vout) => ({ value: 5000000n, asset: 'GOLDHEX' }),
-    readTxHex: async (_txid) => '02000000' + '00' + '01' + '22'.repeat(32) + '00000000' + '00' + 'ffffffff'
-      + '01' + '01' + '11'.repeat(32) + '01' + '00000000000003e8' + '00' + '00' + '00000000',
     claim: async (args) => { rClaim = args; return 'seq_claim_txid'; },
   },
 };
@@ -375,8 +373,6 @@ ok(Object.keys(__test__.loadState()).length === 0, 'after resume all records are
       refundKey: () => ({ public_key: '02makerSeqRefund2', secret_hex: 'cc'.repeat(32) }),
       waitConf: async (txid) => ({ vout: 1, height: 16700, block_hash: 'seqblock2' }),
       readOutput: async () => ({ asset: 'GOLDHEX', value: 5000000n }),
-      readTxHex: async () => '02000000' + '00' + '01' + '22'.repeat(32) + '00000000' + '00' + 'ffffffff'
-        + '01' + '01' + '11'.repeat(32) + '01' + '00000000000003e8' + '00' + '00' + '00000000',
       claim: async () => { seqClaimed = true; return 'seq_claim_txid2'; },
     },
   };

@@ -35,10 +35,10 @@ test('resolveSubasSellMinConf preserves valid values >= 2 (floored to integer)',
   assert.equal(resolveSubasSellMinConf(' 4 '), 4);
 });
 
-test('resolveSubasMinBtcConf defaults to 2 when unset/invalid and honors explicit non-negative values', () => {
-  assert.equal(DEFAULT_SUBAS_MIN_BTC_CONF, 2);
+test('resolveSubasMinBtcConf defaults to 0 for xsubas buy and honors explicit non-negative values', () => {
+  assert.equal(DEFAULT_SUBAS_MIN_BTC_CONF, 0);
   for (const d of [undefined, null, '', '   ', 'NaN', NaN, -1, '-5', Infinity, 'abc']) {
-    assert.equal(resolveSubasMinBtcConf(d), 2, `default for ${String(d)} must be 2`);
+    assert.equal(resolveSubasMinBtcConf(d), 0, `buy default for ${String(d)} must be 0`);
   }
   assert.equal(resolveSubasMinBtcConf('0'), 0);
   assert.equal(resolveSubasMinBtcConf(0), 0);
@@ -46,6 +46,23 @@ test('resolveSubasMinBtcConf defaults to 2 when unset/invalid and honors explici
   assert.equal(resolveSubasMinBtcConf('2'), 2);
   assert.equal(resolveSubasMinBtcConf('3'), 3);
   assert.equal(resolveSubasMinBtcConf(6), 6);
+});
+
+test('xsubas buy defaults to 0 while xsubas-sell always enforces >= 2 even when SUBAS_MIN_BTC_CONF=0', () => {
+  const buyConfUnset = resolveSubasMinBtcConf(undefined);
+  const sellConfUnset = resolveSubasSellMinConf(undefined ?? undefined);
+  assert.equal(buyConfUnset, 0);
+  assert.equal(sellConfUnset, 2);
+
+  const buyConfZero = resolveSubasMinBtcConf('0');
+  const sellConfFromZero = resolveSubasSellMinConf(undefined ?? '0');
+  assert.equal(buyConfZero, 0);
+  assert.equal(sellConfFromZero, 2);
+
+  const sellConfOverride = resolveSubasSellMinConf('4' ?? '0');
+  assert.equal(sellConfOverride, 4);
+  const sellConfUnsafeOverride = resolveSubasSellMinConf('0' ?? '4');
+  assert.equal(sellConfUnsafeOverride, 2);
 });
 
 test('buildSubasSellArgs never passes -min-btc-conf < 2 on Bitcoin HTLC path', () => {
@@ -101,11 +118,10 @@ test('buildSubasSellArgs also enforces -min-btc-conf >= 2 on mixed same-chain Se
   assert.equal(args[idx + 1], '2', 'quote-asset HTLC on xsubas-sell must never pass 0 or 1');
 });
 
-test('lsp-server.mjs wires subasSellMinBtcConf and buildSubasSellArgs without 0-conf default', () => {
+test('lsp-server.mjs wires xsubas buy default 0 and xsubas-sell >= 2 floor via buildSubasSellArgs', () => {
   const src = fs.readFileSync(new URL('./lsp-server.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(src, /SUBAS_MIN_BTC_CONF\s*\|\|\s*0/, 'CFG must not default SUBAS_MIN_BTC_CONF to 0');
   assert.doesNotMatch(src, /LP fronts the reorg risk/, 'misleading comment must not remain');
-  assert.match(src, /subasSellMinBtcConf:\s*resolveSubasSellMinConf\(/);
-  assert.match(src, /subasMinBtcConf:\s*resolveSubasMinBtcConf\(/);
+  assert.match(src, /subasMinBtcConf:\s*resolveSubasMinBtcConf\(process\.env\.SUBAS_MIN_BTC_CONF\)/);
+  assert.match(src, /subasSellMinBtcConf:\s*resolveSubasSellMinConf\(process\.env\.SUBAS_SELL_MIN_BTC_CONF\s*\?\?\s*process\.env\.SUBAS_MIN_BTC_CONF\)/);
   assert.match(src, /buildSubasSellArgs\(/);
 });

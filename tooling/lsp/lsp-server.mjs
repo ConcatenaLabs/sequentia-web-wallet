@@ -222,15 +222,15 @@ const CFG = {
   refundFeeFallbackSatPerVb: Number(process.env.REFUND_FEE_FALLBACK_SATVB || 20), // when estimatesmartfee has no data (fresh testnet), assume this sat/vB
   refundBumpFactor: Number(process.env.REFUND_BUMP_FACTOR || 1.5),    // each RBF bump raises the fee by at least this factor (guarantees the min-increment)
   subasAssetLn: process.env.SUBAS_ASSET_LN || process.env.HOSTED_ASSET_RPC || hostedRpcFallback,
-  // Confirmation requirement for sub-asset swaps. On xsubas (buy), -min-btc-conf controls how
-  // long the buyer waits on its own funded leg before announcing while the maker enforces its own
-  // confirmation policy before paying Lightning; defaults to 2 so nothing silently defaults to 0.
+  // Confirmation requirement for sub-asset swaps. On xsubas (buy), the maker enforces its own
+  // confirmation policy before paying Lightning, and -min-btc-conf only delays the buyer's own
+  // announcement, so xsubas buy defaults to 0 (honoring explicit SUBAS_MIN_BTC_CONF if set).
   // On xsubas-sell (sell), the user's asset is paid over Lightning once the maker's on-chain lock
-  // passes -min-btc-conf, so the user — not the LP — carries the risk of replacement or reorg;
-  // subasSellMinBtcConf enforces a hard floor of at least 2 confirmations even if SUBAS_MIN_BTC_CONF
-  // is set lower in the environment.
+  // passes -min-btc-conf, so the user — not the LP — carries replacement and reorg risk;
+  // subasSellMinBtcConf enforces a hard floor of at least 2 confirmations even if
+  // SUBAS_SELL_MIN_BTC_CONF or SUBAS_MIN_BTC_CONF is unset or set below 2.
   subasMinBtcConf: resolveSubasMinBtcConf(process.env.SUBAS_MIN_BTC_CONF),
-  subasSellMinBtcConf: resolveSubasSellMinConf(process.env.SUBAS_MIN_BTC_CONF),
+  subasSellMinBtcConf: resolveSubasSellMinConf(process.env.SUBAS_SELL_MIN_BTC_CONF ?? process.env.SUBAS_MIN_BTC_CONF),
   // Sub-asset INBOUND provisioning (JIT / pay-to-open). For a PER-USER receive the
   // user's own hosted asset node must have INBOUND liquidity (Move-to-Lightning only
   // gives outbound). SUBAS_LP_RPC is the lightning-rpc of the LP that opens an inbound
@@ -4364,7 +4364,7 @@ const server = http.createServer(async (req, res) => {
   // maker's HTLC output), NOT the tip: a block's anchor is FIXED (it never rises as the chain
   // advances), and the leg's anchor must be >= the BTC-lock height so a Bitcoin reorg that drops
   // the BTC-lock block also drops the anchored Sequentia block (valid transactions return to the
-  // mempool and can be mined again; paired with non-replaceable lock checks, this lowers mismatch
+  // mempool and can be mined again, so anchor alignment lowers rather than eliminates mismatch
   // risk). Serving it here (node-sourced, keyed to the leg's own tx/block) lets
   // the wallet verify the leg's real anchor instead of trusting the maker's self-reported number.
   // A null anchor_height means "not confirmed yet" (the caller WAITS). Public chain data, so it sits

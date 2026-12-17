@@ -17,6 +17,7 @@
 // Browser-safe ES module: no DOM, no wasm at import time, no node: imports.
 
 import { parseElementsTx } from './own-txs.js';
+import { sha256 } from './btc.js';
 
 export const NON_RBF_SEQUENCE = 0xfffffffe;
 export const FINAL_SEQUENCE = 0xffffffff;
@@ -39,11 +40,24 @@ const FINAL_SEQ_BYTES = Uint8Array.of(0xff, 0xff, 0xff, 0xff);
 // Part A — Buyer-side lock finality gate
 // ---------------------------------------------------------------------------
 
+const HEX64 = /^[0-9a-f]{64}$/i;
+
+function computeTxidFromNoWit(noWit) {
+  const hash = sha256(sha256(noWit));
+  let hex = '';
+  for (let i = hash.length - 1; i >= 0; i--) {
+    hex += hash[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
 // Verify a Sequentia/Elements swap lock transaction is non-replaceable and has nLockTime === 0.
 // Accepts raw transaction hex (authoritative wire truth, parsed via parseElementsTx) or an
-// already-parsed transaction object { locktime, inputs: [{ sequence }] }.
+// already-parsed transaction object { locktime, inputs: [{ sequence }], noWit? }.
+// When expectedTxid is supplied, computes the double-SHA256 txid of the witness-stripped wire
+// bytes (noWit) and refuses any mismatch fail-closed.
 // Fails closed on malformed, empty, or unreadable input.
-export function checkLockTxFinality(txHexOrParsed) {
+export function checkLockTxFinality(txHexOrParsed, expectedTxid) {
   let tx;
   if (typeof txHexOrParsed === 'string') {
     const hex = txHexOrParsed.trim();
@@ -64,6 +78,32 @@ export function checkLockTxFinality(txHexOrParsed) {
     tx = txHexOrParsed;
   } else {
     return { ok: false, unsafe: false, unreadable: true, reason: 'lock transaction is missing' };
+  }
+
+  let verifiedTxid;
+  if (expectedTxid !== undefined && expectedTxid !== null) {
+    if (typeof expectedTxid !== 'string' || !HEX64.test(expectedTxid.trim())) {
+      return { ok: false, unsafe: true, reason: 'expected txid is invalid' };
+    }
+    const wantTxid = expectedTxid.trim().toLowerCase();
+    if (!(tx.noWit instanceof Uint8Array)) {
+      return {
+        ok: false,
+        unsafe: true,
+        unreadable: true,
+        reason: 'cannot verify expected txid without wire bytes (noWit)',
+      };
+    }
+    verifiedTxid = computeTxidFromNoWit(tx.noWit);
+    if (verifiedTxid !== wantTxid) {
+      return {
+        ok: false,
+        unsafe: true,
+        txid: verifiedTxid,
+        expectedTxid: wantTxid,
+        reason: `lock transaction txid mismatch (got ${verifiedTxid}, expected ${wantTxid})`,
+      };
+    }
   }
 
   if (!Array.isArray(tx.inputs) || tx.inputs.length === 0) {
@@ -107,7 +147,9 @@ export function checkLockTxFinality(txHexOrParsed) {
     }
   }
 
-  return { ok: true, locktime: 0, inputs: tx.inputs.length };
+  return verifiedTxid
+    ? { ok: true, locktime: 0, inputs: tx.inputs.length, txid: verifiedTxid }
+    : { ok: true, locktime: 0, inputs: tx.inputs.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +236,14 @@ function bytesKeyHex(b) {
   let s = '';
   for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
   return s;
+}
+
+function compareKeyBytes(a, b) {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
 }
 
 function concatBytes(parts) {
@@ -337,7 +387,10 @@ export function makePsetNonReplaceable(psetBase64OrBytes) {
       }
       seqEntry.value = FINAL_SEQ_BYTES.slice();
     } else {
-      map.push({ key: Uint8Array.of(PSBT_IN_SEQUENCE), value: FINAL_SEQ_BYTES.slice() });
+      const newEntry = { key: Uint8Array.of(PSBT_IN_SEQUENCE), value: FINAL_SEQ_BYTES.slice() };
+      const insertAt = map.findIndex((e) => compareKeyBytes(e.key, newEntry.key) > 0);
+      if (insertAt === -1) map.push(newEntry);
+      else map.splice(insertAt, 0, newEntry);
     }
   }
 

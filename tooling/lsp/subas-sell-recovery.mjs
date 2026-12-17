@@ -19,7 +19,7 @@ const HEX32 = /^[0-9a-f]{64}$/i;
 // so the user — not the LP — carries the risk if the maker's on-chain lock is unconfirmed or
 // shallow. Never accept an unconfirmed (0-conf) or 1-conf lock, regardless of env config.
 export const MIN_SUBAS_SELL_BTC_CONF = 2;
-export const DEFAULT_SUBAS_MIN_BTC_CONF = 2;
+export const DEFAULT_SUBAS_MIN_BTC_CONF = 0;
 
 // resolveSubasSellMinConf clamps any env/config value to at least MIN_SUBAS_SELL_BTC_CONF (2).
 // Undefined, empty, NaN, negative, 0, and 1 all clamp up to 2; integers >= 2 pass through.
@@ -33,9 +33,9 @@ export function resolveSubasSellMinConf(val) {
 }
 
 // resolveSubasMinBtcConf parses SUBAS_MIN_BTC_CONF for the buy path (xsubas), where the flag
-// governs how many confirmations the buyer waits on its own funded leg before announcing while
-// the maker enforces its own confirmation policy before paying Lightning. Defaults to 2 when
-// unset, blank, non-finite, or negative so nothing silently defaults to 0.
+// only delays the buyer's own announcement while the maker enforces its own confirmation policy
+// before paying Lightning. Defaults to 0 so instant buy swaps are not slowed down, while still
+// honoring any explicit non-negative integer configured via SUBAS_MIN_BTC_CONF.
 export function resolveSubasMinBtcConf(val) {
   if (val === undefined || val === null) return DEFAULT_SUBAS_MIN_BTC_CONF;
   if (typeof val !== 'number' && typeof val !== 'string') return DEFAULT_SUBAS_MIN_BTC_CONF;

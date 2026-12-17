@@ -28,7 +28,6 @@ import { XcType, openMakerListener } from './xcourier.js';
 import * as seqob from './seqob.js';
 import { sha256, secp256k1 } from './btc.js';
 import { bytesToHex, hexToBytes } from './seqob.js';
-import { checkLockTxFinality } from './swap-lock-finality.js';
 
 // The maker identity key — the SAME per-browser key swap.js uses (localStorage
 // 'seqobMakerKey'), so same-chain and cross offers share one maker pubkey. It
@@ -650,22 +649,6 @@ export function buildReverseCrossOffer({ assetHex, assetAtoms, btcSats, expirySe
   return seqob.signOffer(offer, makerPriv());
 }
 
-// Re-read the counterparty's Sequentia lock transaction raw wire hex live and refuse any
-// lock carrying non-zero nLockTime or signaling BIP-125 RBF (nSequence < 0xfffffffe).
-// Fails closed if readTxHex is unwired or returns unreadable hex.
-async function verifySeqLockFinality(txid){
-  if (!txid) return { ok: false, reason: 'missing taker asset lock txid - not revealing' };
-  if (!(C && C.seqLeg && typeof C.seqLeg.readTxHex === 'function')){
-    return { ok: false, reason: 'no lock transaction hex reader wired (failing closed) - not revealing' };
-  }
-  let hex = null;
-  try { hex = await C.seqLeg.readTxHex(txid); } catch { hex = null; }
-  if (!hex) return { ok: false, reason: 'could not read the taker asset lock transaction hex (failing closed) - not revealing' };
-  const fin = checkLockTxFinality(hex);
-  if (!fin.ok) return { ok: false, unsafe: true, reason: `taker asset lock is unsafe (${fin.reason}) - not revealing` };
-  return { ok: true };
-}
-
 export async function RunMakerReverse(session, lift, offer, onState, signal){
   const emit = (st) => { saveMakerSwap(st); try { onState && onState(st); } catch {} };
   const assetHex   = offer.pair.base_asset || offer.pair.baseAsset;
@@ -742,8 +725,6 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
   if (!out){ return await refundReverseBtc(st, onState, 'could not read the taker asset leg output (blinded/unreadable) - not revealing'); }
   if (out.asset !== assetHex){ await session.fail('bad_asset', 'taker locked the wrong asset'); return await refundReverseBtc(st, onState, 'taker locked the wrong asset'); }
   if (out.value < seqAmount){ await session.fail('bad_amount', 'taker locked less than agreed'); return await refundReverseBtc(st, onState, 'taker locked less than agreed'); }
-  const fin1 = await verifySeqLockFinality(sleg.txid);
-  if (!fin1.ok){ await session.fail('unsafe_lock_tx', fin1.reason); return await refundReverseBtc(st, onState, fin1.reason); }
   st.seq_leg = { txid: sleg.txid, vout: conf.vout, amount: seqAmount.toString(), asset: assetHex, redeem_script: seqRedeem, locktime: seqLocktime, block_hash: conf.block_hash, seq_height: conf.height };
   st.state = 'seq_verified'; emit(st);
 
@@ -756,8 +737,7 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
   //    at a Bitcoin height >= our BTC-leg height, and the node's anchor status ok,
   //    so a Bitcoin reorg that drops our BTC lock's block also drops the anchored
   //    Sequentia block (valid transactions still return to the mempool and can be
-  //    mined again; paired with the lock finality check, this lowers rather than
-  //    eliminates reorg risk).
+  //    mined again, so anchor alignment lowers rather than eliminates reorg risk).
   // Also require QUORUM CERTIFICATION of the asset block (in addition to the
   // anchor ordering), mirroring the daemon's VerifySeqLegSafe. Feature-detected:
   // certNull (field absent on an un-upgraded node) keeps anchor-only. This adds NO
@@ -793,12 +773,6 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
   //    its window (leaving s leaked with the asset already refundable to the taker).
   if ((await seqTip()) + T.seqClaimMargin >= seqLocktime){
     return await refundReverseBtc(st, onState, 'too close to the asset locktime; not revealing');
-  }
-
-  // 9b. Finality re-read immediately before revealing s: refuse replaceable or timelocked locks.
-  const fin2 = await verifySeqLockFinality(st.seq_leg.txid);
-  if (!fin2.ok){
-    return await refundReverseBtc(st, onState, fin2.reason);
   }
 
   // 10. claim the asset leg — REVEALS s on-chain.
