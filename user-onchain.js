@@ -78,14 +78,15 @@ export function makeUserOnchain (ctx) {
   }
 
   // Where a FILL stands: final once it is in a block (a block of this chain is final as soon as it
-  // is certified; only a Bitcoin reorganisation undoes it), pending in the mempool, unknown when the
-  // node has not heard of it.
+  // is certified; only a Bitcoin reorganisation undoes it), pending in the mempool, unknown only
+  // when the explorer answers HTTP 404. Any other HTTP/network/JSON failure throws so an outage
+  // never reads as absent.
   async function status (txid) {
-    let res
-    try { res = await ctx.esploraFetch(`/tx/${txid}`) } catch { return 'unknown' }
-    if (!res || !res.ok) return 'unknown'
-    const tx = await res.json().catch(() => null)
-    if (!tx) return 'unknown'
+    const res = await ctx.esploraFetch(`/tx/${txid}`)
+    if (res && res.status === 404) return 'unknown'
+    if (!res || !res.ok) throw new Error(`explorer /tx/${txid}: HTTP ${res ? res.status : 'no response'}`)
+    const tx = await res.json()
+    if (!tx || typeof tx !== 'object') throw new Error(`explorer /tx/${txid}: malformed response`)
     return tx.status && tx.status.confirmed ? 'final' : 'pending'
   }
 

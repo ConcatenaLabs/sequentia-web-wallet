@@ -137,3 +137,112 @@ test('refreshStakes checks /api/tx/<id> for existence: respects grace window, dr
   assert.equal(res.states.get(confirmedKnown.txid).state, 'bonded')
   assert.ok(res.asked.every((a) => !a.url.endsWith('/status')), 'must query /api/tx/<id>, not /status')
 })
+
+test('refreshStakes preserves a previously confirmed stake on a single 404 and only drops after repeated absence past grace (#888)', async () => {
+  const src = fn1('async function refreshStakes(') + '\nthis.run = refreshStakes;'
+  const GRACE = 10 * 60 * 1000
+  let now = 1_000_000_000
+  const confirmedStake = { txid: 'aa'.repeat(32), time: now - 24 * 60 * 60 * 1000, confirmed: true, atoms: '900' }
+  const store = new Map([['STAKES', JSON.stringify([confirmedStake])]])
+  const states = new Map([[confirmedStake.txid, { state: 'bonded' }]])
+  const runWith = async (known = {}) => {
+    const ex = makeExplorerFetch(known)
+    const sb = {
+      STAKES: 'STAKES', STAKE_CSV: 43200, STAKE_PERIOD_LABEL: 'about 15 days',
+      STAKE_STATES: states,
+      lwk: {},
+      Map, Set, JSON, Number, Date: { now: () => now },
+      localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
+      fetch: ex.fetch,
+      stakeCtx: () => ({}),
+      tipHeight: async () => 500,
+      stakeRecords: {
+        STAKE_CSVS: [43200],
+        findStakes: async () => [],
+        unbondingSupported: () => true,
+        stakeState: async (_ctx, s) => ({ state: 'bonded', txid: s.txid }),
+      },
+      renderStake () {},
+      renderBalance () {},
+    }
+    vm.createContext(sb)
+    vm.runInContext(src, sb)
+    await sb.run()
+    return JSON.parse(store.get('STAKES'))
+  }
+
+  // First 404 on a previously confirmed stake: MUST keep it as confirmed, never erase it.
+  let list = await runWith({})
+  assert.equal(list.length, 1, 'confirmed stake must not be deleted on a single 404')
+  assert.equal(list[0].confirmed, true, 'confirmed stake stays confirmed on a single 404')
+  assert.equal(states.get(confirmedStake.txid)?.state, 'bonded')
+
+  // Second 404 still within GRACE: still preserved.
+  now += GRACE - 1000
+  list = await runWith({})
+  assert.equal(list.length, 1, 'confirmed stake preserved within grace of first 404')
+
+  // Explorer recovers with 200: missing counter resets and stake stays confirmed.
+  now += 5000
+  list = await runWith({ [confirmedStake.txid]: { confirmed: true, block_height: 499 } })
+  assert.equal(list.length, 1)
+  assert.equal(list[0].confirmed, true)
+  assert.equal(list[0].missingSince, undefined)
+
+  // Repeated 404s separated by more than GRACE (genuine orphan): retired cleanly.
+  list = await runWith({})
+  assert.equal(list.length, 1, 'first 404 after recovery keeps stake')
+  now += GRACE + 5000
+  list = await runWith({})
+  assert.equal(list.length, 0, 'repeated 404 past grace retires orphaned stake')
+})
+
+test('refreshOampHistory does not downgrade a confirmed transfer on 200 {confirmed:false} or 404, and queries /api/tx/<id> (#888)', async () => {
+  const src = fn1('async function refreshOampHistory(') + '\nthis.run = refreshOampHistory;'
+  const CONFIRMED_TX = 'aa'.repeat(32)
+  const PENDING_TX = 'bb'.repeat(32)
+  const runCase = async ({ xfers, fetchFn }) => {
+    let saved = xfers
+    const sb = {
+      Promise, Number, Math,
+      location: { origin: 'http://localhost' },
+      T4_API: 'http://btc',
+      fetch: fetchFn,
+      oampLoadTransfers: () => saved.map((x) => ({ ...x })),
+      oampSaveTransfers: (list) => { saved = list },
+      renderOampHistory () {},
+    }
+    vm.createContext(sb)
+    vm.runInContext(src, sb)
+    await sb.run()
+    return saved
+  }
+
+  // Explorer returns 404 on /api/tx/<confirmed>, 200 {confirmed:false} on /api/tx/<confirmed>/status,
+  // and 200 {status:{confirmed:true, block_hash:'bh'}} on /api/tx/<pending>.
+  const asked = []
+  const res = await runCase({
+    xfers: [
+      { txid: CONFIRMED_TX, confirmed: true, blockHash: 'bh0', anchorDepth: 3 },
+      { txid: PENDING_TX, confirmed: false, blockHash: null, anchorDepth: null },
+    ],
+    fetchFn: async (url) => {
+      asked.push(url)
+      if (url.endsWith('/anchor/bh0')) return { ok: true, status: 200, json: async () => ({ anchorheight: 100 }) }
+      if (url.endsWith('/anchor/bh1')) return { ok: true, status: 200, json: async () => ({ anchorheight: 104 }) }
+      if (url === 'http://btc/blocks/tip/height') return { ok: true, status: 200, text: async () => '105' }
+      if (url === `/api/tx/${CONFIRMED_TX}/status`) return { ok: true, status: 200, json: async () => ({ confirmed: false }) }
+      if (url === `/api/tx/${CONFIRMED_TX}`) return { ok: true, status: 200, json: async () => ({ txid: CONFIRMED_TX, status: { confirmed: false } }) }
+      if (url === `/api/tx/${PENDING_TX}`) return { ok: true, status: 200, json: async () => ({ txid: PENDING_TX, status: { confirmed: true, block_hash: 'bh1' } }) }
+      return { ok: false, status: 404, json: async () => null }
+    },
+  })
+  const c = res.find((x) => x.txid === CONFIRMED_TX)
+  const p = res.find((x) => x.txid === PENDING_TX)
+  assert.equal(c.confirmed, true, 'already-confirmed row must not downgrade to pending on 200 {confirmed:false}')
+  assert.equal(c.anchorDepth, 6, 'anchorDepth still refreshes for confirmed row')
+  assert.equal(p.confirmed, true, 'pending row promotes to confirmed')
+  assert.equal(p.blockHash, 'bh1')
+  assert.equal(p.anchorDepth, 2)
+  assert.ok(asked.every((u) => !u.endsWith('/status')), 'must query /api/tx/<id>, not /status: ' + asked.join(', '))
+})

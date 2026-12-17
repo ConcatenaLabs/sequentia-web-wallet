@@ -17,7 +17,7 @@
 //   scriptOf(address) -> the script of an address
 //   feeAtoms(asset, vbytes) -> the fee in that asset at the wallet's rate (throws when the
 //                      network takes no fee in it)
-//   esplora(path)   -> the parsed JSON of the chain explorer's answer, throwing on HTTP errors
+//   esplora(path)   -> the parsed JSON of the chain explorer's answer, null on 404, throwing on other HTTP/network errors
 //   courier(offer, amount) -> a courier session to the offer's maker (xcourier.js's
 //                      openCourierSession): { send, recv, fail, close }
 //   gatedScript(terms) -> the script a gated order's terms build, or null (optional)
@@ -139,9 +139,16 @@ export function makeRestrictedHost (ctx) {
     release (coins) { for (const c of coins || []) held.delete(key(c)) },
     releaseAll () { held.clear(); only = null },
     // A transaction's state on the chain: 'confirmed' once in a block, 'pending' while the
-    // explorer holds it unconfirmed, 'unknown' otherwise.
+    // explorer holds it unconfirmed, 'unknown' only when the explorer answers 404 (null or
+    // status 404). Any other explorer or network error throws rather than reading as 'unknown'.
     async status (txid) {
-      try { const tx = await ctx.esplora(`/tx/${txid}`); if (!tx) return 'unknown'; return tx.status && tx.status.confirmed ? 'confirmed' : 'pending' } catch { return 'unknown' }
+      let tx
+      try { tx = await ctx.esplora(`/tx/${txid}`) } catch (e) {
+        if (e && e.status === 404) return 'unknown'
+        throw e
+      }
+      if (tx == null) return 'unknown'
+      return tx.status && tx.status.confirmed ? 'confirmed' : 'pending'
     },
     readTx,
   }

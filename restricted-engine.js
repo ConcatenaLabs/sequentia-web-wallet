@@ -168,7 +168,8 @@ export async function restrictedConfirm (R, choice, rec, put) {
 // Follows a restricted trade: Settled once a block holds it; Returned when the chain never shows
 // it for `uncertainMs`.
 export async function restrictedAdvance (R, rec, put, { now = Date.now, uncertainMs }) {
-  const st = rec.txid ? await Promise.resolve(R.status(rec.txid)).catch(() => 'unknown') : 'unknown'
+  let st = 'unknown'
+  if (rec.txid) { try { st = await Promise.resolve(R.status(rec.txid)) } catch { return rec } }
   rec.chainState = st
   if (st === 'confirmed') { rec.state = 'settled'; rec.settledAt = now() }
   else if (st === 'unknown') {

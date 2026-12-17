@@ -119,6 +119,34 @@ test('the page\'s on-chain wallet: a FILL\'s fee in the asset paid at the node\'
   assert.equal(oc.balance(X), 7n)
 })
 
+test('user-onchain status distinguishes 404 (unknown) from 5xx/429/network/JSON errors (throws) and outages never mark a fill returned (#888)', async () => {
+  const { makeUserOnchain } = await import('./user-onchain.js')
+  const make = (esploraFetch) => makeUserOnchain({ feeRateFor: () => 1n, feerate: 1, rateScale: 1, balance: () => 0n, esploraFetch })
+  assert.equal(await make(async () => ({ ok: false, status: 404 })).status('ab'), 'unknown')
+  await assert.rejects(() => make(async () => ({ ok: false, status: 500 })).status('ab'), /500/)
+  await assert.rejects(() => make(async () => ({ ok: false, status: 502 })).status('ab'), /502/)
+  await assert.rejects(() => make(async () => ({ ok: false, status: 429 })).status('ab'), /429/)
+  await assert.rejects(() => make(async () => { throw new TypeError('fetch failed') }).status('ab'), /fetch failed/)
+  await assert.rejects(() => make(async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } })).status('ab'), /bad json/)
+  // An explorer outage during advance must NOT start missingSince or mark a broadcast fill 'returned'.
+  const s = standIn()
+  const q = await s.engine.quote({ payAsset: X, receiveAsset: Y, amount: '400050' })
+  await s.engine.confirm(q.choice, q.ticket)
+  const failing = createEngine({
+    leaves: { command (cmd) { if (cmd === 'coins') return []; if (cmd === 'plans') return { plans: [] }; throw new Error('no leaves') } },
+    fetchJson: async () => ({}), makers: () => [], relayBook: async () => [offer], store: s.store, now: () => s.t,
+    admitted: () => ({ pairs: { chains: { g: { pairs: [{ pay: X, receive: Y, sources: ['onchain-fill'] }] } } }, genesis: 'g' }),
+    onchain: { balance: () => 2000000n, fee: () => ({ asset: X, atoms: 50n }), take: async () => ({ txid: 'f1'.repeat(32) }),
+      status: async () => { throw new Error('explorer /tx/f1: HTTP 502') } },
+  })
+  let r = await failing.advance(failing.records()[0])
+  assert.equal(r.state, 'sent')
+  assert.equal(r.missingSince ?? null, null, 'transient explorer error must not start missingSince')
+  s.t += UNCERTAIN_MS * 2
+  r = await failing.advance(failing.records()[0])
+  assert.equal(r.state, 'sent', 'explorer outage must never mark a broadcast fill returned')
+})
+
 test('a FILL the node refuses is a refusal (nothing moved), one it already holds is out, anything else unknown', async () => {
   const { broadcastAnswer } = await import('./user-onchain.js')
   const refused = broadcastAnswer(new Error('broadcast failed: sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}'), 'ab')

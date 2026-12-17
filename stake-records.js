@@ -358,6 +358,13 @@ export async function commitJoin(ctx, p){
   return { authTxid, createTxid };
 }
 
+// Classify a node broadcast refusal that proves the inputs are permanently spent or conflicted.
+// Transient relay/network/5xx errors must never retire stored join recovery hex.
+function isPermanentSpentRefusal(e){
+  const m = String((e && e.message) || e || '');
+  return /bad-txns-inputs-missingorspent|missing-?inputs|inputs-missingorspent|txn-mempool-conflict|already[- ]spent/i.test(m);
+}
+
 // Finish or retire the join this browser has in flight. Returns what it did.
 export async function resumeJoin(ctx){
   const p = readStore(ctx, PENDING_JOIN_KEY, null);
@@ -366,14 +373,19 @@ export async function resumeJoin(ctx){
   if (created && created.status && created.status.confirmed){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'confirmed'; }
   if (created) return 'waiting';                   // in the mempool
   const authed = await json(ctx, `/tx/${p.authTxid}`);
+  let authSent = Boolean(authed);
   try {
-    if (!authed) await ctx.broadcast(p.authHex);
+    if (!authSent){ await ctx.broadcast(p.authHex); authSent = true; }
     await ctx.broadcast(p.createHex);
     return 'rebroadcast';
   } catch (e) {
-    // Past the grace window and still refused: the payment's inputs went
-    // elsewhere, so neither transaction can ever be mined. Nothing was lost.
-    if (!authed && now(ctx) - (p.time || 0) > GRACE_MS){ writeStore(ctx, PENDING_JOIN_KEY, null); return 'abandoned'; }
+    // Past the grace window and the authorization tx itself is permanently
+    // refused because its inputs were spent elsewhere: neither transaction can
+    // ever be mined, so nothing is stranded at the staking key.
+    if (!authSent && now(ctx) - (p.time || 0) > GRACE_MS && isPermanentSpentRefusal(e)){
+      writeStore(ctx, PENDING_JOIN_KEY, null);
+      return 'abandoned';
+    }
     throw e;
   }
 }
@@ -527,4 +539,4 @@ export async function broadcastStep(ctx, entryTxid, step, built){
   return ctx.broadcast(built.rawHex);
 }
 
-export const __test__ = { recordsFromKeyHistory, spendRecipe };
+export const __test__ = { recordsFromKeyHistory, spendRecipe, isPermanentSpentRefusal };

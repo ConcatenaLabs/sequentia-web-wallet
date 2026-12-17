@@ -119,6 +119,32 @@ test('a join in flight: rebroadcast, retired once confirmed, abandoned when it c
   assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null);
 });
 
+test('resumeJoin preserves stored recovery hex after grace on transient errors and retires only on permanent spent-input refusals (#888)', async () => {
+  const entry = JSON.stringify({ authHex: 'auth', authTxid: 'a', createHex: '{}', createTxid: 'c', time: 0 });
+  const nowAfterGrace = () => SR.GRACE_MS + 60_000;
+  for (const msg of ['HTTP 502 Bad Gateway', 'HTTP 503 Service Unavailable', 'HTTP 500 Internal Server Error', 'HTTP 429 Too Many Requests', 'fetch failed', 'network timeout']) {
+    const store = memStore();
+    store.setItem(SR.PENDING_JOIN_KEY, entry);
+    await assert.rejects(() => SR.resumeJoin(ctx({ store, now: nowAfterGrace, broadcast: async () => { throw new Error(msg); } })));
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, `transient error (${msg}) must preserve stored recovery hex`);
+  }
+  // If authHex succeeded and createHex failed with even a permanent-looking message, auth coins are now at the staking key -> MUST preserve!
+  {
+    const store = memStore();
+    store.setItem(SR.PENDING_JOIN_KEY, entry);
+    let calls = 0;
+    await assert.rejects(() => SR.resumeJoin(ctx({ store, now: nowAfterGrace, broadcast: async () => { if (++calls === 1) return 'a'; throw new Error('txn-mempool-conflict'); } })));
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), entry, 'must preserve recovery hex once authHex was broadcast');
+  }
+  // Permanent spent-input refusals on authHex past GRACE_MS retire the pending join.
+  for (const msg of ['broadcast failed: bad-txns-inputs-missingorspent', 'sendrawtransaction: txn-mempool-conflict', 'inputs already spent']) {
+    const store = memStore();
+    store.setItem(SR.PENDING_JOIN_KEY, entry);
+    assert.strictEqual(await SR.resumeJoin(ctx({ store, now: nowAfterGrace, broadcast: async () => { throw new Error(msg); } })), 'abandoned');
+    assert.strictEqual(store.getItem(SR.PENDING_JOIN_KEY), null, `permanent refusal (${msg}) retires stored recovery hex`);
+  }
+});
+
 test('the record created from the staking key coin is found through that key history', async () => {
   const spk = '0014' + 'ab'.repeat(20);
   const sh = await explorerScriptHash(spk);
