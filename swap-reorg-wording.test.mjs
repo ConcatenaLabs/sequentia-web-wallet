@@ -14,7 +14,7 @@ const FILES = [
   'swap.js',
   'subswap.js',
   'README.md',
-  'CLAUDE.md',
+  'docs/ARCHITECTURE.md',
   'tooling/lsp/lsp-server.mjs',
   'tooling/lsp/leg-bridge.mjs',
 ];
