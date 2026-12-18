@@ -569,7 +569,7 @@ test('oampExpectedConvertAtoms preserves explicit 0 as 0n and defaults to 1n onl
 
 const pkgDir = fileURLToPath(new URL('./pkg', import.meta.url))
 test('real lwk_wasm decodeEnclaveSpend + enclaveSighash end-to-end review (#882)', {
-  skip: !existsSync(pkgDir + '/lwk_wasm.js') && 'pkg/ not built (see CLAUDE.md)',
+  skip: !existsSync(pkgDir + '/lwk_wasm.js') && 'pkg/ not built (see README.md)',
 }, async () => {
   const lwk = await import('./pkg/lwk_wasm.js')
   await lwk.default(readFileSync(pkgDir + '/lwk_wasm_bg.wasm'))
