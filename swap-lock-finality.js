@@ -21,6 +21,17 @@
 import { parseElementsTx } from './own-txs.js';
 import { sha256 } from './btc.js';
 
+// null preserves anchor-only behavior when neither verdict is available.
+// A swap has no minimum burial wait, but a reported depth must be usable.
+export function blockFinality(header){
+  if (header?.posfinal == null)
+    return typeof header?.poscertified === 'boolean' ? header.poscertified : null;
+  const status = 'pos_anchor_status' in header ? header.pos_anchor_status : header.anchorstatus;
+  return header.posfinal === true && status === 'standing' &&
+    header.unresolvedconflict === false && header.chain_operational === true &&
+    (header.anchordepth == null || (Number.isSafeInteger(header.anchordepth) && header.anchordepth >= 0));
+}
+
 export const NON_RBF_SEQUENCE = 0xfffffffe;
 export const FINAL_SEQUENCE = 0xffffffff;
 

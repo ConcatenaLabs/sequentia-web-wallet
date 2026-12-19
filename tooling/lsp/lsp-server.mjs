@@ -4373,18 +4373,21 @@ const server = http.createServer(async (req, res) => {
     try {
       const txParam = url.searchParams.get('tx');
       const blockParam = txParam ? null : url.searchParams.get('block');
-      // The node's LIVE anchor health (getanchorstatus). The cross-chain claim gate
-      // needs all THREE of the daemon's conjuncts — the leg block's own anchor, the
-      // node's anchorstatus, and the block's quorum certification — so serve the
-      // latter two alongside the anchor height instead of leaving the wallet to
-      // check only the first. Never fatal: a null anchor_status makes the wallet
-      // WAIT (fail closed), it never makes it proceed.
+      // anchor_status is getanchorstatus's live node health ("ok").
+      // pos_anchor_status is header anchorstatus (standing/replaced/undecided).
       const anchorStatus = async () => {
         try { const s = await seqRpcCall('getanchorstatus'); return (s && s.anchorstatus) ?? null; }
         catch { return null; }
       };
+      const finalityFields = blk => ({
+        poscertified: blk.poscertified ?? null,
+        posfinal: blk.posfinal, posstatus: blk.posstatus, pos_anchor_status: blk.anchorstatus,
+        anchordepth: blk.anchordepth, proofheight: blk.proofheight,
+        unresolvedconflict: blk.unresolvedconflict, chain_operational: blk.chain_operational,
+        healthy_chain: blk.healthy_chain,
+      });
       const anchorOfBlock = async (hash) => {
-        let blk; try { blk = await seqRpcCall('getblock', [hash]); }
+        let blk; try { blk = await seqRpcCall('getblockheader', [hash, true]); }
         catch { return { ok: true, anchor_height: null }; }   // not yet confirmed/known
         // ORPHAN GUARD. getblock answers for blocks that are no longer part of
         // anything: it reads the block index, not the chain, so a header from an
@@ -4397,9 +4400,7 @@ const server = http.createServer(async (req, res) => {
         return { ok: true, block: hash, height: (blk.height ?? null),
           anchor_height: (blk.anchorheight ?? null), anchor_hash: (blk.anchorhash ?? null),
           on_active_chain: onActiveChain,
-          // Quorum certification of THIS block (absent on a node predating the field;
-          // the wallet then stays anchor-only, exactly like VerifySeqLegSafe).
-          poscertified: (blk.poscertified ?? null),
+          ...finalityFields(blk),
           anchor_status: await anchorStatus() };
       };
       if (txParam) {
@@ -4417,11 +4418,11 @@ const server = http.createServer(async (req, res) => {
       if (_anchorTip.body && (now - _anchorTip.at) < ANCHOR_TIP_TTL_MS)
         return send(res, 200, _anchorTip.body);
       const info = await seqRpcCall('getblockchaininfo');
-      const blk = await seqRpcCall('getblock', [info.bestblockhash]);
+      const blk = await seqRpcCall('getblockheader', [info.bestblockhash, true]);
       // The no-param tip reading is what an asset FUNDER waits on before it funds
       // (its anchor must reach the BTC-leg height first), so it carries the health
       // flag too — an unhealthy anchor must never be mistaken for a caught-up one.
-      const body = { ok: true, height: info.blocks,
+      const body = { ok: true, height: info.blocks, ...finalityFields(blk),
         anchor_height: (blk.anchorheight ?? null), anchor_hash: (blk.anchorhash ?? null),
         anchor_status: await anchorStatus() };
       _anchorTip = { at: now, body };

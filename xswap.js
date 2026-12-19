@@ -61,7 +61,7 @@ import * as xc from './xcourier.js';       // cross-chain courier transport (ord
 import { secp256k1 } from './btc.js';      // session key for the swap's reattach credential
 import * as seqob from './seqob.js';        // order-book relay client (fetchBook, base, Crypter)
 import { T4_WAIT } from './btc-wait.js';   // the one wording for a wait on testnet4 blocks
-import { checkLockChainFinality } from './swap-lock-finality.js';
+import { blockFinality, checkLockChainFinality } from './swap-lock-finality.js';
 
 let C = null;            // the injected app context (see index.html initXswapTab)
 let XMARKETS = [];       // [{ btc_asset, seq_asset, name, seq_reserve, btc_reserve, price_seq_per_btc }]
@@ -1349,13 +1349,10 @@ async function fetchLegAnchorEvidence(){
     if (j && j.ok && Number.isFinite(rawAnchor))
       return {
         anchor: rawAnchor,
-        // anchorstatus of the node's own tip. Missing (an endpoint predating the
-        // field) counts as NOT ok: we never assume a healthy anchor we cannot see.
+        // Live anchor_status ("ok") is separate from pos_anchor_status
+        // (the explorer header's anchorstatus, which must be "standing").
         statusOk: j.anchor_status === 'ok',
-        // Quorum certification of the LEG'S block. null = the node predates the
-        // poscertified field, in which case we stay anchor-only, matching the
-        // daemon's VerifySeqLegSafe feature detection.
-        certified: (j.poscertified != null) ? !!j.poscertified : null,
+        certified: blockFinality(j),
       };
   } catch {}
   return { anchor: -1, statusOk: false, certified: null };   // unconfirmed/unreadable -> caller waits
@@ -1407,7 +1404,7 @@ async function fetchSeqTxAnchor(txid){
 // VerifySeqLegSafe — all FOUR conjuncts:
 //   1. the leg block's own anchor >= our BTC-leg height   (verifyAnchor; TERMINAL when it fails)
 //   2. the node's anchorstatus is "ok"                    (transient; wait it out)
-//   3. the leg's block is quorum-certified                (transient; countersignatures accrue)
+//   3. the leg's block passes its PoS finality rule
 //   4. the lock tx and its unanchored ancestor chain are final (nLockTime === 0, nSequence >= 0xfffffffe)
 //      — TERMINAL policy refusal on unsafe: true, transient retry on unreadable: true.
 async function verifyAnchorFull(){
@@ -1419,7 +1416,7 @@ async function verifyAnchorFull(){
       reason: 'your Sequentia node’s Bitcoin-anchor status is not healthy right now, so the leg’s anchoring cannot be trusted yet' };
   if (ev.certified === false)
     return { ok: false, anchor_height: ev.anchor, btc_height: gate.btc_height, unconfirmed: true,
-      reason: 'the block holding the asset leg is not yet quorum-certified by the Sequentia committee' };
+      reason: 'the block holding the asset leg is not yet final on Sequentia' };
   const fin = await checkLockChainFinality(SWAP && SWAP.seq_leg && SWAP.seq_leg.txid, {
     safeAnchorHeight: gate.btc_height,
     fetchTxHex: fetchSeqTxHex,

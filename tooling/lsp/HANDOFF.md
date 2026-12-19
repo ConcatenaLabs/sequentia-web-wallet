@@ -57,7 +57,7 @@ One shape is wired + fund-safe: **taker SELLS the asset and RECEIVES BTC over Li
 3. **Taker funds its OWN asset HTLC** self-custody (`seqob-cli xfund-seq -no-wait`, 0-conf), claim=maker-with-P, refund=taker-after-T_seq.
 4. **Relay**: taker POSTs `/bridge/asset`; LSP relays the funded asset leg to the maker (`relayTakerAssetLeg`) → maker records it.
 5. **LSP fronts** the taker's BTC-LN hold on H (`frontLn`) once: maker BTC HTLC ≥ `minRecoupConf` + asset leg locked + whole-swap `swapLocked`. Recoups by claiming the maker's BTC HTLC with P.
-6. **Maker claims** the asset HTLC with P (reveals P) once `VerifySeqLegSafe` passes (asset block anchor ≥ maker's BTC-leg height, AnchorStatus "ok", block poscertified).
+6. **Maker claims** the asset HTLC with P (reveals P) once `VerifySeqLegSafe` passes (asset block anchor ≥ maker's BTC-leg height, AnchorStatus "ok", block passes the PoS gate: explicit finality with a standing anchor, no unresolved conflict and an operational chain, or legacy certification when reported).
 7. **Taker** reads P off-chain, verifies `sha256(P)==H`, settles its hold → receives BTC-LN. **LSP recoups** the maker's BTC HTLC with P.
 
 Fund-safety core: `leg-bridge.mjs` (pure `nextBridgeStep` — never front unless recoup secured; 63 unit tests). Driver: `bridge-driver.mjs`. Live I/O + job persistence + `/bridge/asset` + resume-on-boot: `lsp-server.mjs`. Maker recovery: `seqob-maker cross`'s `-resume` (seqdex).
