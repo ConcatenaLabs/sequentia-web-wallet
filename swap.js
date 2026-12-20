@@ -10544,6 +10544,17 @@ async function renderMyOrders(){
   try { orders = await seqob.fetchMyOrders(makerPubHex()); } catch { if (credits) host.innerHTML = credits; return; }
   // D2/T13: prune fill-progress for orders no longer resting, so a stale entry can't paint a wrong
   // "~N% filled" if the relay ever re-uses an offer_id.
+  let matchedRestored = false;
+  for (const r of PLACED){
+    const listed = orders.find(o => {
+      const c = o.covenant || o.Covenant;
+      return c && r.covTxid && c.covenant_txid === r.covTxid && Number(c.covenant_vout) === Number(r.covVout);
+    });
+    if (listed && (r.offerId !== (listed.offer_id || listed.offerId) || !r.posted)){
+      r.offerId = listed.offer_id || listed.offerId; r.posted = true; matchedRestored = true;
+    }
+  }
+  if (matchedRestored) savePlaced();
   const relayIds = new Set(orders.map(o => o.offer_id || o.offerId));
   { for (const k of Object.keys(_ordStatus)) if (!relayIds.has(k)) delete _ordStatus[k]; }
   try { checkRestingExpiry(orders); } catch {}   // P5.3 — nag once when a resting order nears its TTL
@@ -10555,17 +10566,17 @@ async function renderMyOrders(){
   const localReclaim = PLACED.filter(r => r.covTxid != null && !relayIds.has(r.offerId) && !r._orphan);
   const tipNow = localReclaim.length ? await covTipNow() : { height: 0, medianTime: 0 };
   const localRows = localReclaim.map(r => {
-    const give = C.assetMeta(r.pay);
+    const give = C.assetMeta(r.pay), want = C.assetMeta(r.receive);
     const rest = BigInt(r.restAtoms || r.sellAtoms);
     // Before its lock opens the covenant has no way back but a fill: say until when, and how long
     // that is, instead of a Reclaim that answers with a toast and does nothing.
     const ls = lockState(r.expiry, tipNow);
     const locked = ls.known && !ls.open;
-    if (!r.posted && locked) return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)} · funded on-chain, not listed yet</span>
-      <button type="button" class="ghost swrepost" data-id="${esc(r.offerId)}">List it</button></div>`;
+    if (!r.posted && !r.delisted && locked) return `<div class="swbook-row myorder">
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)} · want ${esc(C.fmtAtoms(BigInt(r.recvAtoms), want.precision))} ${esc(want.ticker)} · funded on-chain, not listed yet</span>
+      <button type="button" class="ghost swrepost" data-id="${esc(r.offerId)}">List it</button><button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}">Cancel</button></div>`;
     return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''} · delisted · ${locked
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''} · want ${esc(C.fmtAtoms(BigInt(r.recvAtoms), want.precision))} ${esc(want.ticker)} · delisted · ${locked
         ? `locked on-chain until ${esc(ls.until)}, ${esc(lockLeftText(ls))} from now`
         : 'its lock has expired: reclaim it'}</span>
       <button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}"${locked ? ' disabled title="The covenant returns the coins only once its lock has passed."' : ''}>${locked ? 'Reclaim later' : 'Reclaim'}</button></div>`;
@@ -10639,6 +10650,7 @@ async function renderMyOrders(){
         }
       } else if (rec && rec.covTxid != null){
         await seqob.signAndCancel(id, makerPriv()).catch(() => {});
+        rec.delisted = true; savePlaced();
         const meta = C.assetMeta(rec.pay);
         C.toast('Order delisted. The locked ' + esc(meta.ticker) + ' is reclaimable on-chain after ' + lockState(rec.expiry, tipNow).until + '.');
       } else {
@@ -10670,7 +10682,7 @@ async function renderMyOrders(){
 const LOST_CHECKED_KEY = 'seqobCovenantScan.v1';       // spends read with nothing left in a taproot script
 const LOST_DISMISSED_KEY = 'seqobCovenantNotOrders.v1'; // coins the person said were not an order
 const LOST_SCAN_MS = 10 * 60_000;
-let _lostLocks = [], _lostScanAt = 0, _lostScanning = false;
+let _lostLocks = [], _lostScanAt = 0, _lostScanning = false, _lostHadSpends = false;
 function readList(key){ try { return JSON.parse(localStorage.getItem(key) || '[]') || []; } catch { return []; } }
 function writeList(key, list, cap){ try { localStorage.setItem(key, JSON.stringify(list.slice(-cap))); } catch {} }
 function ownSpendTxids(){
@@ -10738,8 +10750,11 @@ async function restoreFromNotes(){
   writeList(NOTE_CHECKED_KEY, [...seen], 5000);
   return restored;
 }
-async function scanLostOrders(force){
-  if (_lostScanning || (!force && Date.now() - _lostScanAt < LOST_SCAN_MS)) return;
+export async function scanLostOrders(force){
+  const hasSpends = ownSpendTxids().length > 0;
+  if (_lostScanning || (!force && !(hasSpends && !_lostHadSpends) && Date.now() - _lostScanAt < LOST_SCAN_MS)) return;
+  // An empty pre-sync attempt must not consume the first history scan.
+  _lostHadSpends = hasSpends;
   _lostScanning = true;
   try {
     // In every mode: an order Reclaim did not in the end take back is the person's to see again.
@@ -10767,7 +10782,11 @@ async function scanLostOrders(force){
     _lostScanAt = Date.now();
     if (restored || _lostAsked) renderMyOrders();
   } catch { /* a read failed: the next open looks again */ }
-  finally { _lostScanning = false; }
+  finally {
+    _lostScanning = false;
+    // History may have arrived while this pass was awaiting explorer reads.
+    if (!_lostHadSpends && ownSpendTxids().length) scanLostOrders().catch(() => {});
+  }
 }
 function lostRowsHtml(){
   return _lostLocks.map(l => {
