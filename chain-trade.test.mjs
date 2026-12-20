@@ -41,7 +41,7 @@ function standIn ({ onchain = 3000000n, rateNum = 4n, rateDen = 3n } = {}) {
       switch (cmd) {
         case 'coins': return s.coins.map((c) => ({ ...c }))
         case 'plans': return { plans: [] }
-        case 'info': return { server_info: { depth_limit: 5 } }
+        case 'info': return { server_info: { depth_limit: 5, batches: { no_sweep: true }, fills: { round_interval_seconds: 60, block_seconds: 60 } } }
         case 'participations': return []
         case 'swaps': return s.swaps.map((x) => ({ ...x }))
         case 'sync': return {}
@@ -260,7 +260,7 @@ test('B2: the move is asked once per trade, and ends once the trade no longer wa
   assert.equal(s.brings, 1, 'one ask, however many follows')
   assert.equal(s.opts[0].stop(), false, 'the trade still waits for it')
   assert.equal(s.opts[0].until, rec.settleSince + 5 * 60_000, 'it is asked for as long as the ticket says, no longer')
-  s.t += 6 * 60_000
+  s.t += 8 * 60_000
   const r = await e2.advance(recOf(e2, rec))
   assert.equal(r.state, 'returned')
   assert.equal(s.opts[0].stop(), true, 'the move stops asking once the trade has left its wait')
@@ -313,7 +313,7 @@ test('money on the chain moved in and coins that settle first, in one trade: one
   const { rec } = await confirmed(s, eng)
   assert.equal(tradeStateWord(recOf(eng, rec), s.t), 'Goes through within about 5 minutes', 'the ticket\'s minutes, before the library has said')
   // The library says the coins it settles first take about 10 minutes (at most 15).
-  s.treeWait = { final_in_seconds: 900, usual_in_seconds: 600, waiting_for: 'round' }
+  s.treeWait = { final_in_seconds: 600, usual_in_seconds: 600, waiting_for: 'round' }
   let r = await eng.advance(recOf(eng, rec))
   assert.equal(r.state, 'settling')
   assert.equal(settlingBy(r), s.t + 600_000, 'the later of the move (5 minutes) and the settle (10)')
@@ -324,8 +324,8 @@ test('money on the chain moved in and coins that settle first, in one trade: one
   r = await eng.advance(recOf(eng, rec))
   assert.equal(r.state, 'settling', 'not returned at the move\'s minutes while the library says its coins take longer')
   assert.equal(tradeStateWord(r, s.t), 'Goes through within about 3 minutes', 'counted down')
-  s.t += 6 * 60_000
-  assert.equal(tradeStateWord(recOf(eng, rec), s.t), USER_WORDS.goesThroughLate, 'past the time said by two minutes: it says it takes longer, and goes by itself')
+  s.t += 4 * 60_000
+  assert.equal(tradeStateWord(recOf(eng, rec), s.t), USER_WORDS.goesThroughLate, 'during the grace period: it says it takes longer, and goes by itself')
   assert.ok(!/try again/i.test(USER_WORDS.goesThroughLate))
   // Through: it goes ahead once, at the ticket's price.
   s.treeWait = null
@@ -333,17 +333,17 @@ test('money on the chain moved in and coins that settle first, in one trade: one
   r = await eng.advance(recOf(eng, rec))
   assert.equal(r.state, 'sent')
   assert.equal(s.accepts.length, 1)
-  // And it is held to twice what the library said, with the margin, from when it said it.
-  assert.equal(r.settleMost, 2 * 900_000 + 120_000)
+  // The visible extension is the bound; no doubled margin.
+  assert.equal(r.settleMost, 600_000)
 })
 
-test('the settle\'s bound is kept: past twice what the library said, returned with nothing traded', async () => {
+test('the visible extension is bounded: returned with nothing traded after it expires', async () => {
   const s = standIn()
   const eng = engineOf(s)
   const { rec } = await confirmed(s, eng)
-  s.treeWait = { final_in_seconds: 900, usual_in_seconds: 600, waiting_for: 'round' }
+  s.treeWait = { final_in_seconds: 600, usual_in_seconds: 600, waiting_for: 'round' }
   await eng.advance(recOf(eng, rec))
-  s.t += 2 * 900_000 + 120_000 + 1000
+  s.t += 900_000 + 1000
   const r = await eng.advance(recOf(eng, rec))
   assert.equal(r.state, 'returned')
   assert.equal(r.whyKind, 'late')
@@ -375,4 +375,115 @@ test('money on the chain its issuer froze for this wallet: said at once with the
   const q3 = await engineOf(p).quote({ payAsset: X, receiveAsset: Y, amount: '300000' })
   assert.ok(q3.ok, q3.why)
   assert.equal(q3.ticket.bringIn, 5)
+})
+
+for (const moveMinutes of [5, 8]) {
+  test('mixed funding names the later wait: move ' + moveMinutes + ', round 6 minutes', async () => {
+    const s = standIn()
+    s.coins.push({ leaf_id: 't1', asset: X, value: '100000', state: 'pending' })
+    s.chainDep = () => ({ atoms: s.chain, movable: s.chain, margin: 2000n, minutes: moveMinutes })
+    const commands = []
+    const command = s.lib.command
+    s.lib.command = (cmd, args) => { commands.push(cmd); return command(cmd, args) }
+    const eng = engineOf(s)
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+    assert.equal(q.ticket.bringIn, Math.max(moveMinutes, 6))
+    assert.equal(q.choice.minutes, Math.max(moveMinutes, 6))
+    assert.equal(commands.includes('settle_first'), false)
+    assert.equal(commands.includes('participate'), false)
+    assert.equal(s.brings, 0)
+    const rec = await eng.confirm(q.choice, q.ticket)
+    s.treeWait = { final_in_seconds: 360, usual_in_seconds: 360, waiting_for: 'round' }
+    s.t += 30_000
+    // A countdown from the quote does not introduce a fresh wait at every poll.
+    s.treeWait.usual_in_seconds = 330
+    s.treeWait.final_in_seconds = 330
+    const r = await eng.advance(recOf(eng, rec))
+    assert.equal(r.settleMost, Math.max(moveMinutes, 6) * 60_000)
+  })
+}
+
+test('named bound stays fixed and a later round extends the row only once', async () => {
+  const s = standIn()
+  const eng = engineOf(s)
+  const { rec } = await confirmed(s, eng)
+  s.treeWait = { final_in_seconds: 300, usual_in_seconds: 300, waiting_for: 'release' }
+  let r = await eng.advance(recOf(eng, rec))
+  assert.equal(r.settleMost, 300_000)
+  s.t += 30_000
+  s.treeWait = { final_in_seconds: 360, usual_in_seconds: 360, waiting_for: 'round' }
+  r = await eng.advance(recOf(eng, rec))
+  assert.equal(r.settleMost, 390_000)
+  assert.equal(tradeStateWord(r, s.t), 'Goes through within about 6 minutes')
+  const by = r.finalBy
+  for (let i = 0; i < 3; i++) {
+    s.t += 1000
+    r = await eng.advance(recOf(eng, rec))
+    assert.equal(r.finalBy, by)
+    assert.equal(r.settleMost, 390_000)
+  }
+})
+
+for (const kind of ['shallow', 'spent', 'exited', 'extra-deep', 'unrelated', 'deep', 'unknown', 'pending', 'arriving', 'coins-error', 'info-error', 'null-info']) {
+  test('mixed quote round estimate: ' + kind, async () => {
+    const s = standIn()
+    const waiting = ['deep', 'unknown', 'pending', 'arriving'].includes(kind)
+    s.coins = [{ leaf_id: 't1', asset: X, value: '100000', state: waiting && ['pending', 'arriving'].includes(kind) ? kind : 'live',
+      hops: kind === 'unknown' ? null : kind === 'deep' ? 4 : 1 }]
+    if (['spent', 'exited', 'extra-deep', 'unrelated'].includes(kind)) {
+      s.coins.push({ leaf_id: 'old', asset: kind === 'unrelated' ? Y : X, value: '1', state: ['unrelated', 'extra-deep'].includes(kind) ? 'live' : kind, hops: 9 })
+    }
+    const command = s.lib.command
+    const reads = []
+    s.lib.command = (cmd, args) => {
+      if (cmd === 'coins') {
+        reads.push(args)
+        if (kind === 'coins-error') throw new Error('read failed')
+      }
+      if (cmd === 'info' && kind === 'info-error') throw new Error('read failed')
+      if (cmd === 'info' && kind === 'null-info') return null
+      return command(cmd, args)
+    }
+    const q = await engineOf(s).quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+    assert.equal(q.ok, true)
+    assert.equal(q.ticket.bringIn, waiting ? 6 : 5)
+    assert.ok(reads.some((args) => args?.held && args?.brief))
+  })
+}
+
+test('same-step slip extends once, tolerates missing bound, and displays grace before cutoff', async () => {
+  const s = standIn()
+  const eng = engineOf(s)
+  const { rec } = await confirmed(s, eng)
+  s.treeWait = { final_in_seconds: 300, usual_in_seconds: 300, waiting_for: 'round' }
+  let r = await eng.advance(recOf(eng, rec))
+  delete r.settleMost
+  s.t += 30_000
+  s.treeWait = { final_in_seconds: 420, usual_in_seconds: 360, waiting_for: 'round' }
+  r = await eng.advance(r)
+  assert.equal(r.waitExtended, true)
+  assert.equal(r.finalBy, s.t + 420_000)
+  assert.equal(r.settleMost, 450_000)
+  const by = r.finalBy
+  s.treeWait.final_in_seconds = 900
+  s.t += 1000
+  r = await eng.advance(r)
+  assert.equal(r.finalBy, by)
+  assert.equal(r.settleMost, 450_000)
+  s.t = by + 1000
+  r = await eng.advance(r)
+  assert.equal(r.state, 'settling')
+  assert.equal(tradeStateWord(r, s.t), USER_WORDS.goesThroughLate)
+  s.t = by + 120_001
+  r = await eng.advance(r)
+  assert.equal(r.state, 'returned')
+  assert.equal(r.whyKind, 'late')
+})
+
+test('no tree contribution needs no round wait even with a deep dust coin', async () => {
+  const s = standIn()
+  s.coins.push({ leaf_id: 'dust', asset: X, value: '1', state: 'live', hops: 9 })
+  const q = await engineOf(s).quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  assert.equal(q.ok, true)
+  assert.equal(q.ticket.bringIn, 5)
 })
