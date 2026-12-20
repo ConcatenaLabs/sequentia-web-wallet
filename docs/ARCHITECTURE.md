@@ -39,7 +39,7 @@ index.html  (app shell: boot, tabs, balances, send/receive, fees, stake + pools,
  │   ├─ submarine.js       mixed-rail (submarine) swap state + persistence
  │   ├─ subswap.js         P2P submarine taker + LSP leg-bridge client
  │   ├─ sbtc.js            SBTC custody-bridge client (address allocation only)
- │   └─ tooling/lsp/{settlement-router,unified-book,bridge-driver}.mjs   shared with the backend
+ │   └─ tooling/lsp/{settlement-router,unified-book,single-step-book,bridge-driver}.mjs  shared with the backend (no Node builtins)
  ├─ coinjoin.js            Mix tab: coin selection, ownership proofs, verify-before-sign
  │   ├─ blindsig.js        vendored from seqcj: Chaum RSA blind signatures
  │   └─ coinjoin-protocol.js  vendored from seqcj: the participant half of the round protocol
@@ -60,6 +60,12 @@ index.html  (app shell: boot, tabs, balances, send/receive, fees, stake + pools,
 carrying the WASM classes, `wollet`/`signer`/`client` accessors, DOM helpers, asset metadata
 and balance functions, reference-currency helpers, fee rates, and two bridges: `xroute`
 (to xswap/xrswap/xmaker) and `ln` (to seqln.js).
+
+Four modules under `tooling/lsp/` (`settlement-router.mjs`, `unified-book.mjs`,
+`single-step-book.mjs`, and `bridge-driver.mjs`) are imported directly by the browser (`swap.js`
+and `user-trade.js`), so they must not use `require`, `node:` imports, or `process.` access.
+`xswap.js`, `xrswap.js`, `xcourier.js`, and `xmaker.js` implement the active cross-chain courier
+swap path.
 
 ## The two chains
 
@@ -135,6 +141,9 @@ deployment; everything else defaults to same-origin paths):
 | `SEQ_LSP_SDK` | `./lightning/seqln-signer-sdk.js` | signer SDK path (dynamic import) |
 | `SEQ_LSP_POLICY` | `enforce` | device-signer policy (`permissive` is the kill-switch that signs without the custody checks) |
 | `SEQ_LN_PAYMENT_LIMITS` | none: the wallet lifts the device signer's own default (`{reference: null}`) | device payment limits: `{default, period, assets: {<asset id>\|'btc': atoms}}`: `default` the same atoms of every asset, `assets` an asset's own limit in its atoms, `null` for none |
+| `SEQ_LN_FALLBACK_USD` | `1500` | fallback USD cap for cross-operator asset Lightning payments when the operator publishes no `max_payment` |
+| `SEQ_ASSET_LN_MAX_USD` | `null` | optional additional USD cap for cross-operator asset Lightning payments (`null` for none) |
+| `SEQ_BTC_ARK` | `{ server, esplora, towers, tower_deposits }` | Bitcoin ark server, testnet4 Esplora URL, and optional watchtowers (`tower_deposits: true` enables deposits); `null` disables the Bitcoin ark |
 | `SEQ_LSP_FRONT_CAP` | `0.0005` BTC | LSP instant-front cap for mixed swaps |
 | `SEQ_ALLOW_MIXED_RAILS` | `false` | offer one side on-chain and the other over Lightning (refused by default: not safe against a Bitcoin reorg) |
 | `SEQ_ONCHAIN_CONF` | `{n:1, t:'10 minutes'}` | Bitcoin on-chain confirmation estimate for the timing banner |
@@ -176,7 +185,7 @@ with one transaction, even while the wallet is closed. Filling from the browser 
 (a taproot script-path input with no signature next to the taker's own key-path inputs);
 cancelling spends the covenant back with `buildCovenantRefundTx`. Asset ids cross a byte-order
 boundary here (display order in the wallet and relay pair, internal order in the leaf and
-`CovenantTerms`); `covenantDerivationIds()` in `swap.js` is the named conversion.
+`CovenantTerms`); see [Covenant byte order and cross-language vectors](#covenant-byte-order-and-cross-language-vectors).
 
 The maker/session identity is a per-browser secp256k1 key in `localStorage['seqobMakerKey']`.
 It signs resting offers and derives courier session keys; it never controls funds.
@@ -257,6 +266,124 @@ the coordinator's transaction pays what was promised. Signing the wallet's own i
 `coinjoinSignInputs`; the coordinator merges the witnesses. Mix history lives under
 `swk.cj.*`.
 
+## Covenant byte order and cross-language vectors
+
+The wallet, UI, Asset Registry, persisted records, and relay pair identifiers (`offer.pair`,
+`offer_asset`, `want_asset`) use **display** hex asset ids (reversed byte order, like txids). The
+covenant leaf, `CovenantTerms.asset_a`/`asset_b`, and on-chain introspection use **internal** byte
+order. On the relay, `pair` is display and `terms` is internal.
+
+- `covenantDerivationIds()` in `covenant-flow.js` (re-exported by `swap.js`) is the named
+  conversion boundary on the place and refund side. Feeding display ids into taptree derivation
+  produces a `scriptPubKey` that the watcher, settler, and consensus cannot match.
+- `covenant-fill-host.js` (`revHexStr`) flips internal asset ids back to display order for coin
+  selection, mirroring the Go settler. Consensus bytes (leaf, control block, witness hexes) are
+  never reversed. `covenant-byteorder.test.mjs` asserts that `revHex` (`covenant-flow.js`) and
+  `revHexStr` (`covenant-fill-host.js`) agree.
+- **Legacy records are not migrated:** persisted covenant order records carry an `idsInternal`
+  marker. A record without it keeps the older display-order derivation so its refund re-derives the
+  original funded taptree; rewriting a legacy record strands its locked coins.
+
+Cross-language golden vectors are copied from `seqdex` and pinned by Node tests so wire bytes,
+witnesses, and boundary refusals stay identical to Go:
+
+- `covenant-byteorder.test.mjs`: asset-id byte order and derivation invariants.
+- `covenant-fill-vectors.json` (`covenant-fills.test.mjs`, from `seqdex`
+  `daemon/pkg/covenant/testdata/fill_vectors.json`): multi-order fill layout (order `k` at input
+  `k`, credit at `2k`, rest or gap at `2k+1`).
+- `covenant-offer-vectors.json` (`covenant-offer-move.test.mjs`, from
+  `daemon/internal/seqob/offer/testdata/covenant_offer_vectors.json`): canonical signed offer bytes
+  excluding the outpoint so the relay can re-point a resting order after a partial fill without
+  re-signing.
+- `seqdex-order-2-vectors.json` / `seqdex-order-2-fills.json` (version 2, annex-refusing, used for
+  all new orders), `seqdex-order-vectors.json` / `seqdex-order-fills.json` (version 1, kept for
+  existing resting orders), and `simplicity-offer-vectors.json` (`covenant-sim.test.mjs`, from
+  `daemon/pkg/covenant/seqdex_order_2/`, `seqdex_order/`, and
+  `daemon/internal/seqob/offer/testdata/simplicity_offer_vectors.json`): Simplicity `seqdex/order`
+  addresses, fill witnesses, and `simplicity_covenant` (field 25) offer signatures, selected by
+  `template_hash`.
+- `resting-offer-vectors.json` (`resting-offer.test.mjs`, from
+  `daemon/internal/seqob/offer/testdata/resting_leaf_offer_vectors.json`): `resting_leaf` (field 26)
+  signed bytes and signatures before and after a partial fill moves the coin.
+- `time-in-force-offer-vectors.json` (`time-in-force-offer.test.mjs`, from
+  `daemon/internal/seqob/offer/testdata/time_in_force_offer_vectors.json`): `time_in_force`
+  (field 24) canonical encoding before the settlement oneof.
+- `covenant-terms-vectors.json` (`covenant-terms.test.mjs`, from
+  `daemon/pkg/covenant/testdata/terms_bound_vectors.json`): signed 64-bit tapscript bounds
+  (`buildFillLeaf` / `checkLeafTerms` refuse `rate_num`, `rate_den`, or `min_lot` of `2^63` or
+  more).
+
+## Worker, rail, and library boundaries
+
+- **Leaf worker (`leaves/worker.js` + `leaves.js`):** nothing about a leaf is computed in
+  JavaScript; the page displays the library's answers and refusals verbatim. The worker processes
+  one command at a time, so background upkeep (open sync, `care`, `boardArrivals`, `watchMailbox`,
+  and `catchUpWait`) waits 20 quiet seconds after page load or user action, `watch_bond` runs at
+  most hourly after two quiet minutes, and Trade-tab polling skips while a price is being quoted.
+  `boardArrivals` never runs in developer mode, never ahead of user input, and never within a
+  minute of an on-chain send (both spend the same keys' coins). `watchChannels` polls every 300 ms
+  while a live channel leaf is in active use (every 5 s otherwise), skipping while another command
+  runs and pausing during send review (`holdReads`). Auto-joined wallets record completion under
+  `RESTORED_KEY` and operate on-chain until restore finishes. Every user- or page-initiated leaf
+  command routes through `paying` in `leaves.js` so a `planned` refusal releases the named leaves,
+  waits for their round, and retries.
+- **Leaf and Ark rail seams (`leaf-rail.js`, `ark-rail.js`):** both stay decoupled from `swap.js`'s
+  on-chain and Lightning execution through `paneRail` (the rail painter skips them, `autoRails`
+  never overrides them, `onReview` does not run on them, and `updateRails` repaints them). Because
+  the leaf library expects relay orders with base64 byte fields, `leaf-rail.js` passes the relay's
+  raw JSON rather than `normRelayOffer`'s hex-rewritten copy.
+- **Bitcoin ark (`btc-ark.js` + `btc-ark/worker.js`):** checks the watchtower plan (`tower_plan`)
+  before scheduling server renewals so tower-watched coins are not also scheduled for renewal
+  (depositing with `SEQ_BTC_ARK.towers` only when `tower_deposits` is true). A board is always
+  cosigned by the ark server before the page signs its funding transaction. Whenever the ark is
+  open, `btcArk.lightning()` serves as the trade engine's `deps.btc` in both modes, with payment
+  locks bounded by the server's `max_route_delay`.
+- **Contracts (`contracts.js`):** delegates all template parsing, address derivation, transaction
+  building, simulation, and signing to `pkg/`'s contract engine (`ContractTemplate`,
+  `ContractInstance`, `ContractSpend`, `ContractApproval`) and signs the digest of the approval
+  rendered to the user. Amounts, scripts, and verdicts are never computed in JavaScript.
+- **Restricted assets (`restricted-trade.js`, `restricted-engine.js`, `restricted-composed.js`):**
+  `checkTrade` mirrors `seqdex`'s `pkg/restricted` layout and verification rules, `checkSigned`
+  refuses if any input not offered was signed, `boundedRecords` never evicts records belonging to
+  an open composed trade, and `claimOnce` uses Web Locks (where available) so multiple tabs of the
+  same wallet never advance a composed trade twice.
+
+## Fund-safety invariants
+
+- **Persist before broadcast:** every path that broadcasts reclaimable funds writes full reclaim
+  material (refund key, redeem script, secret, locktime, amounts) first. When the outpoint is not
+  yet known, the record stores a null txid plus the signed transaction's id so resume locates it by
+  `scriptPubKey`.
+- **Never drop a coin record on one empty read:** a record is archived (never deleted) only after
+  two distinct reads (script index and transaction lookup, or wallet history) agree the coins never
+  left, twice, ten minutes apart (`covenant-recovery.js`).
+- **On-chain restore notes are untrusted until verified:** `order-note.js` rebuilds a resting order
+  only when the decrypted terms re-derive the covenant's exact `scriptPubKey`. Changing the note
+  format or key derivation requires a new flags version while continuing to read older versions.
+- **Unreversed explorer script hashes:** script queries to Esplora go through `explorerScriptHash`
+  (`explorer-script-hash.js`, SHA-256 of the script as computed). Electrum's reversed byte order
+  returns an empty list on this explorer.
+- **Never serve key material from the LSP:** `scrubJobSecrets` in `tooling/lsp/lsp-server.mjs`
+  strips any key matching `priv|secret|seed|mnemonic` and any `_`-prefixed internal field before
+  every HTTP response; error details strip URL credentials and rewrite absolute paths.
+- **Three-state anchor claim gate:** unknown or unconfirmed anchor height must be `-1` (wait),
+  never `0`, because `0` reads as anchored below the Bitcoin lock height (the terminal unsafe
+  verdict); there is no auto-advance past this gate. Sequentia swap locks are sent final
+  (`sequence = 0xffffffff`, `locktime = 0`). Because a Sequentia block follows its Bitcoin anchor,
+  a Bitcoin reorg drops the anchored Sequentia block while valid transactions return to the mempool
+  and can be mined again.
+- **BTC user-trade hash ordering:** in `user-trade-btc.js`, the payment hash always belongs to the
+  BTC receiver, and BTC is paid only once the received asset coin is held (`htlc-2` `lock_ready`, or
+  `htlc-1` `lightning_receive_ready` once its round is final). On a sale over the hosted Bitcoin
+  node (`btc-lightning.js`), the page generates and keeps the preimage and reveals it to the node
+  only to settle a hold covering the full amount.
+- **Fail closed:** missing callbacks throw instead of defaulting; an empty asset filter stays empty
+  rather than matching everything.
+- **Review before broadcast:** sends, issuance, staking, contract spends, and order placement all
+  route through a structured review dialog; never blind-sign.
+- **One record per trade, not per rail:** keying in-flight state by rail allows one stuck trade to
+  wedge every other trade on that rail.
+
 ## localStorage keys
 
 | Key | Contents |
@@ -316,11 +443,13 @@ were spent off-chain, forfeits signed, the operator's record heads). Clearing th
 
 ## Testing
 
-`node --test` (Node 22+) runs all 144 `*.test.mjs` files: 119 hold `node:test` suites, and the
-other 25, including `seqln.test.mjs`, `xcourier.test.mjs` and `xmaker.test.mjs`, are
-standalone scripts with their own `check()` harness, which it runs as one test each and which
-also run on their own with `node <file>`. The swap modules additionally export `__test__`
-hooks (leg operations, state accessors) for headless driving, and the real
+`node --test` (Node 22+) runs every `*.test.mjs` file at the root and under `tooling/`: most hold
+`node:test` suites, and the rest (including `seqln.test.mjs`, `xcourier.test.mjs`, and
+`xmaker.test.mjs`) are standalone scripts with their own `check()` harness that `node --test` runs
+as one test each and that also run directly with `node <file>`. Any Node test importing `swap.js`
+must install a `localStorage` shim beforehand because `swap.js` reads `localStorage` at module
+load. Modules expose `export const __test__ = { ... }` hooks for unit tests and headless driving,
+and the real
 WASM-signer-over-Noise path is proven by `tooling/lsp/device-harness.mjs` against a live
 backend. `tooling/stake-records-regtest.mjs` runs the staking flows against a real node.
 `tooling/interactive-maker-drive.mjs` drives developer mode's Swap tab against a live SeqDEX

@@ -192,7 +192,8 @@ export async function composedAdvance (R, rec, E) {
   // with that try's record; one still in the mempool is waited for.
   if (R.unspent && !(await R.unspent(rec.viaOut))) {
     for (const t of rec.secondTries || []) {
-      const st = await Promise.resolve(R.status(t.txid)).catch(() => 'unknown')
+      let st
+      try { st = await Promise.resolve(R.status(t.txid)) } catch { return wait('a trade sent earlier is on its way', MOVE_POLL_MS) }
       if (st === 'confirmed') {
         const one = step(secondId(rec))
         if (one) E.put({ ...one, txid: t.txid, ...(t.ticket ? { ticket: t.ticket } : {}), state: 'settled', settledAt: E.now(), error: null, chainState: st, missingSince: null })

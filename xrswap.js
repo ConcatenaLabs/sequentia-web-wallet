@@ -888,8 +888,8 @@ export async function driveReverse(q){
     SWAP.state = ST.SEQ_SUBMITTED; setPhase('await_reveal');
     // POST-FUNDING CHECK, and an ASSERTION rather than a log line. The precondition
     // above makes this hold by construction on the honest path, but a Sequentia
-    // reorg can still land our funding on a lower-anchored branch — and that is
-    // exactly the leg that could outlive the maker's BTC leg, i.e. our own money.
+    // reorg can still land our funding on a lower-anchored branch — where a Bitcoin
+    // reorg could drop the maker's BTC lock block without dropping our asset block.
     // If it did, do NOT invite the claim.
     //
     // What withholding buys, and what it does not: it is a COURTESY. The maker

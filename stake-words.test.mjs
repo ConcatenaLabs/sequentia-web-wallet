@@ -210,7 +210,7 @@ test('the pool card shows the row read (R4), never a stored join; pool steps onl
   assert.match(fn('async function reopenPoolStep('), /STAKE_WORDS\.stepGone/)
   assert.doesNotMatch(html, /if\(DELEG\) await review(Move|Leave)\(/)
   // The testnet's height of the statements rule, set in one place.
-  assert.match(html, /const STAKE_AUTH_HEIGHT = null;/)
+  assert.match(html, /const STAKE_AUTH_HEIGHT = 265500;/)
 })
 
 test('with the staking key in the wallet, what the kit signs reads its spendable coins; what the page signs itself stays on the descriptor\'s', () => {

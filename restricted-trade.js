@@ -24,6 +24,7 @@
 
 import { sha256 } from './btc.js'
 import { bytesToHex, hexToBytes } from './seqob.js'
+import { parseElementsTx } from './own-txs.js'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 export const rev = (h) => (String(h || '').toLowerCase().match(/../g) || []).reverse().join('')
@@ -43,71 +44,11 @@ export const STEP_MS = 30_000
 // ---------------------------------------------------------------- the transaction, read
 
 // An Elements transaction from its hex: what checkTrade and the signature checks read.
-// -> { version, locktime, inputs: [{ txid (display), vout, sequence, witness: [hex] }],
-//      outputs: [{ asset (display) | null, value (BigInt) | null, script (hex), nonce }], txid }
+// -> { version, locktime, inputs: [{ txid (display), vout, sequence, issuance, pegin, witness: [hex] }],
+//      outputs: [{ asset (display) | null, value (BigInt) | null, script (hex), nonce }], txid, bodyEnd }
 export function readTx (hex) {
-  const b = hexToBytes(String(hex || ''))
-  let p = 0
-  const need = (n) => { if (p + n > b.length) throw new Error('the transaction is cut short'); const s = b.subarray(p, p + n); p += n; return s }
-  const u32 = () => { const s = need(4); return (s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24)) >>> 0 }
-  const varint = () => {
-    const f = need(1)[0]
-    if (f < 0xfd) return f
-    if (f === 0xfd) { const s = need(2); return s[0] | (s[1] << 8) }
-    if (f === 0xfe) return u32()
-    const lo = u32(); const hi = u32(); return hi * 2 ** 32 + lo
-  }
-  const vbytes = () => need(varint())
-  const conf = (explicitLen, prefixes) => {
-    const t = need(1)[0]
-    if (t === 0) return { kind: 'null', bytes: new Uint8Array(0) }
-    if (t === 1) return { kind: 'explicit', bytes: need(explicitLen) }
-    if (prefixes.includes(t)) return { kind: 'commitment', bytes: need(32) }
-    throw new Error('an unknown confidential prefix ' + t)
-  }
-  const start = p
-  const version = u32()
-  const flags = need(1)[0]
-  const afterFlags = p
-  const nin = varint()
-  const inputs = []
-  for (let i = 0; i < nin; i++) {
-    const h = need(32); let vout = u32()
-    let issuance = false
-    if (vout !== 0xffffffff) { issuance = !!(vout & 0x80000000); vout = vout & 0x3fffffff }
-    vbytes()
-    const sequence = u32()
-    if (issuance) { need(64); conf(8, [8, 9]); conf(8, [8, 9]) }
-    inputs.push({ txid: bytesToHex(Uint8Array.from(h).reverse()), vout, sequence, issuance, witness: [] })
-  }
-  const nout = varint()
-  const outputs = []
-  for (let i = 0; i < nout; i++) {
-    const a = conf(32, [10, 11]); const v = conf(8, [8, 9]); const n = conf(32, [2, 3])
-    const script = bytesToHex(vbytes())
-    let value = null
-    if (v.kind === 'explicit') { value = 0n; for (const x of v.bytes) value = (value << 8n) | BigInt(x) }
-    outputs.push({ asset: a.kind === 'explicit' ? bytesToHex(Uint8Array.from(a.bytes).reverse()) : null, value, script,
-      nonce: n.kind === 'null' ? null : bytesToHex(n.bytes) })
-  }
-  const lockPos = p
-  const locktime = u32()
-  const bodyEnd = p
-  if (flags & 1) {
-    for (const i of inputs) {
-      vbytes(); vbytes()
-      const n = varint(); for (let k = 0; k < n; k++) i.witness.push(bytesToHex(vbytes()))
-      const m = varint(); for (let k = 0; k < m; k++) vbytes()
-    }
-    for (const o of outputs) { o.surjection = vbytes().length; o.rangeproof = vbytes().length }
-  }
-  if (p !== b.length) throw new Error('the transaction has bytes past its end')
+  const { version, locktime, inputs, outputs, bodyEnd, noWit } = parseElementsTx(hex)
   // The txid is over the transaction without its witness: flags 0.
-  const noWit = new Uint8Array(bodyEnd - start)
-  noWit.set(b.subarray(start, afterFlags - 1), 0)
-  noWit[afterFlags - 1 - start] = 0
-  noWit.set(b.subarray(afterFlags, bodyEnd), afterFlags - start)
-  void lockPos
   const txid = bytesToHex(sha256(sha256(noWit)).reverse())
   return { version, locktime, inputs, outputs, txid, bodyEnd }
 }

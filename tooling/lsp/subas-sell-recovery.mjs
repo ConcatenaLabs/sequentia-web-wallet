@@ -14,6 +14,60 @@ import crypto from 'node:crypto';
 
 const HEX32 = /^[0-9a-f]{64}$/i;
 
+// Hard confirmation floor for xsubas-sell (pay asset over Lightning, receive on-chain HTLC).
+// On this path the user's Lightning payment is final once the maker settles the hold invoice,
+// so the user — not the LP — carries the risk if the maker's on-chain lock is unconfirmed or
+// shallow. Never accept an unconfirmed (0-conf) or 1-conf lock, regardless of env config.
+export const MIN_SUBAS_SELL_BTC_CONF = 2;
+export const DEFAULT_SUBAS_MIN_BTC_CONF = 0;
+
+// resolveSubasSellMinConf clamps any env/config value to at least MIN_SUBAS_SELL_BTC_CONF (2).
+// Undefined, empty, NaN, negative, 0, and 1 all clamp up to 2; integers >= 2 pass through.
+export function resolveSubasSellMinConf(val) {
+  if (val === undefined || val === null) return MIN_SUBAS_SELL_BTC_CONF;
+  if (typeof val !== 'number' && typeof val !== 'string') return MIN_SUBAS_SELL_BTC_CONF;
+  if (typeof val === 'string' && val.trim() === '') return MIN_SUBAS_SELL_BTC_CONF;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return MIN_SUBAS_SELL_BTC_CONF;
+  return Math.max(MIN_SUBAS_SELL_BTC_CONF, Math.floor(n));
+}
+
+// resolveSubasMinBtcConf parses SUBAS_MIN_BTC_CONF for the buy path (xsubas), where the flag
+// only delays the buyer's own announcement while the maker enforces its own confirmation policy
+// before paying Lightning. Defaults to 0 so instant buy swaps are not slowed down, while still
+// honoring any explicit non-negative integer configured via SUBAS_MIN_BTC_CONF.
+export function resolveSubasMinBtcConf(val) {
+  if (val === undefined || val === null) return DEFAULT_SUBAS_MIN_BTC_CONF;
+  if (typeof val !== 'number' && typeof val !== 'string') return DEFAULT_SUBAS_MIN_BTC_CONF;
+  if (typeof val === 'string' && val.trim() === '') return DEFAULT_SUBAS_MIN_BTC_CONF;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_SUBAS_MIN_BTC_CONF;
+  return Math.floor(n);
+}
+
+// buildSubasSellArgs assembles the seqob-cli xsubas-sell argv and enforces the >= 2 confirmation
+// floor on both Bitcoin HTLCs and mixed same-chain Sequentia quote-asset HTLCs.
+export function buildSubasSellArgs({
+  assetId, relay, quoteAsset, seqRpc, seqWallet, btcRpc, btcChain,
+  assetLnSocket, btcClaimPub, minBtcConf, stateFile, offerId, makerPubkey, assetAmount,
+}) {
+  const sellMinConf = resolveSubasSellMinConf(minBtcConf);
+  const args = ['xsubas-sell', '-asset', assetId, '-relay', relay,
+    // Mixed same-chain: verify (and let the WALLET claim) a QUOTE-asset HTLC on the
+    // Sequentia chain instead of a BTC one. Both chains enforce sellMinConf >= 2.
+    ...(quoteAsset && String(quoteAsset).toUpperCase() !== 'BTC'
+      ? ['-quote-asset', quoteAsset, '-xseq-rpc', seqRpc,
+         ...(seqWallet ? ['-xseq-wallet', seqWallet] : [])]
+      : ['-btc-rpc', btcRpc, '-btc-chain', btcChain]),
+    '-asset-ln-socket', assetLnSocket, '-btc-claim-pub', btcClaimPub,
+    '-min-btc-conf', String(sellMinConf), '-state-file', stateFile, '-json'];
+  if (offerId) args.push('-offer-id', String(offerId));
+  if (makerPubkey) args.push('-maker-pubkey', String(makerPubkey));
+  const sellTake = Number(assetAmount || 0);
+  if (sellTake > 0) args.push('-amount', String(sellTake));
+  return args;
+}
+
 // hashPreimageOk verifies SHA256(preimage) == H, so a preimage is trusted only when it actually
 // opens the hashlock (defence in depth; the paying node checks this too).
 export function hashPreimageOk(hashHex, preimageHex) {

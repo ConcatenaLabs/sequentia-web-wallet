@@ -272,7 +272,7 @@ test('a site over the channel: a transaction it built, signed behind this page�
   assert.deepEqual(a.result.utxos.map((u) => u.vout), [1])
   a = await req(6, 'getUtxos', { asset: 'zz' })
   assert.match(a.error, /64-hex/)
-  // The dialog: what the wallet sends (the fee apart), what it receives, the fee, the site.
+  // The dialog: what the wallet sends (the fee apart), what it receives, each covered payment, the fee, the site.
   approve = false
   a = await req(7, 'signPset', { pset: PSET })
   assert.equal(a.error, 'the user rejected the request')
@@ -280,7 +280,14 @@ test('a site over the channel: a transaction it built, signed behind this page�
   const d = shown.pop()
   assert.equal(d.title, 'Sign a transaction for Pignus?')
   assert.equal(d.text, 'Pignus built this transaction. This is what your signature commits you to; approve it only if it is what you asked for there.')
-  assert.deepEqual(d.rows, [['You send', '250.01 USDX'], ['You receive', '100 GOLD'], ['Network fee', '0.01 USDX for the whole transaction; what your coins pay of it is in You send'], ['Asked by', key]])
+  assert.deepEqual(d.rows, [
+    ['You send', '250.01 USDX'],
+    ['You receive', '100 GOLD'],
+    ['Payment', '250 USDX to addr:5120aa'],
+    ['Payment', '900 GOLD to addr:5120cd'],
+    ['Network fee', '0.01 USDX for the whole transaction; what your coins pay of it is in You send'],
+    ['Asked by', key],
+  ])
   approve = true
   calls.length = 0
   a = await req(8, 'signPset', { pset: PSET })
@@ -306,11 +313,16 @@ test('a site over the channel: a transaction it built, signed behind this page�
   scopeNow = { ...ALL, digest: 'D3', issuances: [{ index: 0, asset: Z, amount: '5000000000', token: B, tokenAmount: '0', reissuance: true }] }
   a = await req(86, 'signPset', { pset: PSET })
   assert.deepEqual(a.result, { pset: 'SIGNED' })
-  assert.deepEqual(shown.pop().rows.at(-2), ['Note', 'Another coin in this transaction creates 5000000000 of the smallest units of an asset this wallet has no name for (841a695e…); none of yours are used for it.'])
+  assert.deepEqual(shown.pop().rows.at(-2), ['Note', 'Another coin in this transaction creates 5 000 000 000 of the smallest units of an asset this wallet has no name for (841a695e…); none of yours are used for it.'])
   // A name the wallet has, whatever it looks like, is the name.
   scopeNow = { ...ALL, digest: 'D4', balance: { [Q]: '-100000000' }, fees: [{ asset: Q, value: '100000' }] }
   a = await req(87, 'signPset', { pset: PSET })
-  assert.deepEqual(shown.pop().rows.slice(0, 2), [['You send', '1 abcdef12…'], ['Network fee', '0.001 abcdef12… for the whole transaction; what your coins pay of it is in You send']])
+  assert.deepEqual(shown.pop().rows.slice(0, 4), [
+    ['You send', '1 abcdef12…'],
+    ['Payment', '250 USDX to addr:5120aa'],
+    ['Payment', '900 GOLD to addr:5120cd'],
+    ['Network fee', '0.001 abcdef12… for the whole transaction; what your coins pay of it is in You send'],
+  ])
   scopeNow = ALL
   // The kit's refusals reach the site before any dialog, in its words; nothing is signed.
   const before = shown.length

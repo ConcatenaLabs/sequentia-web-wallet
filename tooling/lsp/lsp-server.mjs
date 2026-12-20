@@ -111,7 +111,10 @@ import { buildUnifiedBook } from './unified-book.mjs';
 import { runBridgedSwap, matchFromTake, describeBridge, classifyLegs, takeRailsCrossed, bridgeAssetHandoffAdmissible, bridgeAssetRelayLocktimeVerdict, bridgeFrontConfirmed, isPureLnTake, crossingShapeSupported, describeCrossingSupport, fundedBtcSatsForResume } from './bridge-driver.mjs';
 import { checkBridgeLocktimeOrdering, requiredTakerHold, frontHtlcMintTarget, verifyFrontRouteExpiry, checkPayerFundGate, runPayerFundOnce, runPayerRefundOnce, runPayerRefundBumpOnce, sizeRefundFee, decideAssetFront, checkAssetFrontGate, frontModeFields, decideReplenish, frontedLegHandoff } from './leg-bridge.mjs';
 import { runReverseBridgeTerms, openReverseBridgeSession, newBridgeClaimKeypair, relayTakerAssetLeg, runForwardBridgeTerms, sendForwardBtcLegFunded, openForwardBridgeSession, checkMakerAssetLegObserved, buildHtlcRedeem } from './bridge-maker.mjs';
-import { hashPreimageOk, subasSellStateFileForNonce, subasSellGuardVerdict, assembleSubasSellSettled } from './subas-sell-recovery.mjs';
+import {
+  hashPreimageOk, subasSellStateFileForNonce, subasSellGuardVerdict, assembleSubasSellSettled,
+  resolveSubasMinBtcConf, resolveSubasSellMinConf, buildSubasSellArgs,
+} from './subas-sell-recovery.mjs';
 import { takeAssetMsatArgs, partialFields } from './pureln-partial.mjs';
 import { fundFromNode } from './consolidate.mjs';
 import { adoptableChannel } from './channel-adopt.mjs';
@@ -219,7 +222,15 @@ const CFG = {
   refundFeeFallbackSatPerVb: Number(process.env.REFUND_FEE_FALLBACK_SATVB || 20), // when estimatesmartfee has no data (fresh testnet), assume this sat/vB
   refundBumpFactor: Number(process.env.REFUND_BUMP_FACTOR || 1.5),    // each RBF bump raises the fee by at least this factor (guarantees the min-increment)
   subasAssetLn: process.env.SUBAS_ASSET_LN || process.env.HOSTED_ASSET_RPC || hostedRpcFallback,
-  subasMinBtcConf: Number(process.env.SUBAS_MIN_BTC_CONF || 0), // 0 = LP fronts the reorg risk (instant)
+  // Confirmation requirement for sub-asset swaps. On xsubas (buy), the maker enforces its own
+  // confirmation policy before paying Lightning, and -min-btc-conf only delays the buyer's own
+  // announcement, so xsubas buy defaults to 0 (honoring explicit SUBAS_MIN_BTC_CONF if set).
+  // On xsubas-sell (sell), the user's asset is paid over Lightning once the maker's on-chain lock
+  // passes -min-btc-conf, so the user — not the LP — carries replacement and reorg risk;
+  // subasSellMinBtcConf enforces a hard floor of at least 2 confirmations even if
+  // SUBAS_SELL_MIN_BTC_CONF or SUBAS_MIN_BTC_CONF is unset or set below 2.
+  subasMinBtcConf: resolveSubasMinBtcConf(process.env.SUBAS_MIN_BTC_CONF),
+  subasSellMinBtcConf: resolveSubasSellMinConf(process.env.SUBAS_SELL_MIN_BTC_CONF ?? process.env.SUBAS_MIN_BTC_CONF),
   // Sub-asset INBOUND provisioning (JIT / pay-to-open). For a PER-USER receive the
   // user's own hosted asset node must have INBOUND liquidity (Move-to-Lightning only
   // gives outbound). SUBAS_LP_RPC is the lightning-rpc of the LP that opens an inbound
@@ -2459,23 +2470,25 @@ function runMixed({ side, asset, amount, payRail, recvRail, node_key, asset_bolt
       // "verified"-but-unpaid file here can never drop a recoverable pay (the guard already held on
       // any paid/pending/uncertain state). The file then reflects ONLY this run.
       try { fs.unlinkSync(swapStateFile); } catch { /* no stale file: fine */ }
-      const sellArgs = ['xsubas-sell', '-asset', assetId, '-relay', CFG.subasSellRelay,
-        // Mixed same-chain: verify (and let the WALLET claim) a QUOTE-asset HTLC on the
-        // Sequentia chain instead of a BTC one.
-        ...(quote_asset && String(quote_asset).toUpperCase() !== 'BTC'
-          ? ['-quote-asset', quote_asset, '-xseq-rpc', CFG.seqRpc,
-             ...(CFG.seqWallet ? ['-xseq-wallet', CFG.seqWallet] : [])]
-          : ['-btc-rpc', CFG.subasBtcRpc, '-btc-chain', CFG.subasBtcChain]),
-        '-asset-ln-socket', userRpc, '-btc-claim-pub', btc_claim_pub,
-        '-min-btc-conf', String(CFG.subasMinBtcConf), '-state-file', swapStateFile, '-json'];
-      // Lift a SPECIFIC resting offer (order-book take) when the wallet names one.
-      if (offer_id) sellArgs.push('-offer-id', String(offer_id));
-      if (maker_pubkey) sellArgs.push('-maker-pubkey', String(maker_pubkey));
-      // PARTIAL FILL (review == execution): the wallet's reviewed asset amount IS the trade. Without
-      // this the CLI lifted the WHOLE offer while the review showed a slice — seen live: a 0.0002 GOLD
-      // review paid 0.0005 over LN. asset_amount rides in atoms; 0/absent = whole (old behavior).
-      const sellTake = Number(asset_amount || 0);
-      if (sellTake > 0) sellArgs.push('-amount', String(sellTake));
+      const sellArgs = buildSubasSellArgs({
+        assetId,
+        relay: CFG.subasSellRelay,
+        quoteAsset: quote_asset,
+        seqRpc: CFG.seqRpc,
+        seqWallet: CFG.seqWallet,
+        btcRpc: CFG.subasBtcRpc,
+        btcChain: CFG.subasBtcChain,
+        assetLnSocket: userRpc,
+        btcClaimPub: btc_claim_pub,
+        // Hard floor >= 2 enforced both here and inside buildSubasSellArgs so xsubas-sell
+        // never accepts an unconfirmed or 1-conf maker lock (Bitcoin or quote-asset).
+        minBtcConf: CFG.subasSellMinBtcConf,
+        stateFile: swapStateFile,
+        offerId: offer_id,
+        makerPubkey: maker_pubkey,
+        // PARTIAL FILL (review == execution): the wallet's reviewed asset amount IS the trade.
+        assetAmount: asset_amount,
+      });
       const t0s = Date.now();
       return execFile(CFG.seqobCli, sellArgs, { timeout: CFG.mixedTimeoutMs, maxBuffer: 8 << 20 }, async (err, stdout, stderr) => {
         const out = (stdout || '') + (stderr || '');
@@ -3543,9 +3556,11 @@ function refundBridgeHtlcBtc({ htlc, refundPriv, feeSats }) {
 // the best-priced offer happens to rest on. The bridge already absorbs half of
 // that: the taker's LN is held instantly and the LSP funds the on-chain BTC. But
 // the ASSET still came from the maker, and a cross maker will not lock its asset
-// until its node's anchor is past the BTC leg's height — by anchoring supremacy,
-// that is what makes a Bitcoin reorg erasing the BTC leg also reorg away the block
-// holding its asset lock. That wait is the MAKER's safety and is correct. It just
+// until its node's anchor is past the BTC leg's height — by anchoring, a Bitcoin
+// reorg that drops the BTC leg's block also drops the anchored Sequentia block
+// (valid transactions return to the mempool and can be mined again, so anchor
+// alignment lowers mismatch risk rather than automatically undoing transactions).
+// That wait is the MAKER's safety and is correct. It just
 // has no business being the USER's wait.
 //
 // So the LSP fronts the asset leg too: it locks its OWN inventory to the taker on
@@ -4347,8 +4362,10 @@ const server = http.createServer(async (req, res) => {
   // GET /anchor?tx=<txid>    -> the Bitcoin-anchor height of the block that CONFIRMED that tx.
   // The cross-chain claim gate needs the anchor of the SWAP LEG'S OWN block (the block that holds the
   // maker's HTLC output), NOT the tip: a block's anchor is FIXED (it never rises as the chain
-  // advances), and per the anchoring theorem the leg's anchor must be >= the BTC-lock height or the
-  // leg could outlive the BTC. Serving it here (node-sourced, keyed to the leg's own tx/block) lets
+  // advances), and the leg's anchor must be >= the BTC-lock height so a Bitcoin reorg that drops
+  // the BTC-lock block also drops the anchored Sequentia block (valid transactions return to the
+  // mempool and can be mined again, so anchor alignment lowers rather than eliminates mismatch
+  // risk). Serving it here (node-sourced, keyed to the leg's own tx/block) lets
   // the wallet verify the leg's real anchor instead of trusting the maker's self-reported number.
   // A null anchor_height means "not confirmed yet" (the caller WAITS). Public chain data, so it sits
   // before the token check like /health.
@@ -4356,18 +4373,21 @@ const server = http.createServer(async (req, res) => {
     try {
       const txParam = url.searchParams.get('tx');
       const blockParam = txParam ? null : url.searchParams.get('block');
-      // The node's LIVE anchor health (getanchorstatus). The cross-chain claim gate
-      // needs all THREE of the daemon's conjuncts — the leg block's own anchor, the
-      // node's anchorstatus, and the block's quorum certification — so serve the
-      // latter two alongside the anchor height instead of leaving the wallet to
-      // check only the first. Never fatal: a null anchor_status makes the wallet
-      // WAIT (fail closed), it never makes it proceed.
+      // anchor_status is getanchorstatus's live node health ("ok").
+      // pos_anchor_status is header anchorstatus (standing/replaced/undecided).
       const anchorStatus = async () => {
         try { const s = await seqRpcCall('getanchorstatus'); return (s && s.anchorstatus) ?? null; }
         catch { return null; }
       };
+      const finalityFields = blk => ({
+        poscertified: blk.poscertified ?? null,
+        posfinal: blk.posfinal, posstatus: blk.posstatus, pos_anchor_status: blk.anchorstatus,
+        anchordepth: blk.anchordepth, proofheight: blk.proofheight,
+        unresolvedconflict: blk.unresolvedconflict, chain_operational: blk.chain_operational,
+        healthy_chain: blk.healthy_chain,
+      });
       const anchorOfBlock = async (hash) => {
-        let blk; try { blk = await seqRpcCall('getblock', [hash]); }
+        let blk; try { blk = await seqRpcCall('getblockheader', [hash, true]); }
         catch { return { ok: true, anchor_height: null }; }   // not yet confirmed/known
         // ORPHAN GUARD. getblock answers for blocks that are no longer part of
         // anything: it reads the block index, not the chain, so a header from an
@@ -4380,9 +4400,7 @@ const server = http.createServer(async (req, res) => {
         return { ok: true, block: hash, height: (blk.height ?? null),
           anchor_height: (blk.anchorheight ?? null), anchor_hash: (blk.anchorhash ?? null),
           on_active_chain: onActiveChain,
-          // Quorum certification of THIS block (absent on a node predating the field;
-          // the wallet then stays anchor-only, exactly like VerifySeqLegSafe).
-          poscertified: (blk.poscertified ?? null),
+          ...finalityFields(blk),
           anchor_status: await anchorStatus() };
       };
       if (txParam) {
@@ -4400,11 +4418,11 @@ const server = http.createServer(async (req, res) => {
       if (_anchorTip.body && (now - _anchorTip.at) < ANCHOR_TIP_TTL_MS)
         return send(res, 200, _anchorTip.body);
       const info = await seqRpcCall('getblockchaininfo');
-      const blk = await seqRpcCall('getblock', [info.bestblockhash]);
+      const blk = await seqRpcCall('getblockheader', [info.bestblockhash, true]);
       // The no-param tip reading is what an asset FUNDER waits on before it funds
       // (its anchor must reach the BTC-leg height first), so it carries the health
       // flag too — an unhealthy anchor must never be mistaken for a caught-up one.
-      const body = { ok: true, height: info.blocks,
+      const body = { ok: true, height: info.blocks, ...finalityFields(blk),
         anchor_height: (blk.anchorheight ?? null), anchor_hash: (blk.anchorhash ?? null),
         anchor_status: await anchorStatus() };
       _anchorTip = { at: now, body };

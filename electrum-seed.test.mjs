@@ -2,7 +2,7 @@
 // (HDKey from Signer.electrumSeedHex at m/0') must give Electrum's own addresses,
 // and both chains must share the m/0' account.
 //
-// Needs the kit's pkg/ (see CLAUDE.md); skipped without it.
+// Needs the kit's pkg/ (see README.md); skipped without it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';

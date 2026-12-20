@@ -17,11 +17,11 @@ JavaScript ES modules, no framework, no bundler) around SWK's `lwk_wasm` WebAsse
 ## Where this fits in Sequentia
 
 Sequentia is a Bitcoin sidechain for asset tokenization and disintermediated exchanges, built as a
-fork of Blockstream Elements 23.3.3. The pieces this wallet talks to:
+fork of Blockstream Elements. The pieces this wallet talks to:
 
 | Repo | One-liner |
 |---|---|
-| [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node, Sequentia Core (`sequentiad`, a fork of Elements 23.3.3): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
+| [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node, Sequentia Core (`sequentiad`, a fork of Elements): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
 | [`SWK`](https://github.com/ConcatenaLabs/SWK) | Sequentia Wallet Kit: a fork of Blockstream LWK: Rust wallet library, CLI, and WASM bindings for building Sequentia (and Bitcoin testnet4) wallets. |
 | [`seqdex`](https://github.com/ConcatenaLabs/seqdex) | SeqDEX: non-custodial atomic-swap DEX: P2P order book (seqob), same-chain swaps, and cross-chain BTC↔asset swaps made safe by Bitcoin anchoring. |
 | [`seqln`](https://github.com/ConcatenaLabs/seqln) | SeqLN: a Core Lightning fork that runs on Sequentia and Bitcoin from the same binary: asset channels, any-asset payments, pure-Lightning swaps. |
@@ -56,8 +56,8 @@ Protocol-level documentation (anchoring, proof of stake, the open fee market) li
   script it holds no order for, and takes the order back when it can rebuild its terms, from the
   market's prices when it was placed or from what you say you asked for in return
 - Cross-chain BTC↔asset HTLC swaps, taker and in-browser maker, with resume-after-reload safety
-- BTC on a Bitcoin ark in default mode: native bitcoin held in Bark's wallet of the same phrase
-  on the ark the page names (the testnet's own Bark server on testnet4), paid in seconds between
+- BTC on a Bitcoin ark in default mode: native bitcoin held, under the same phrase, in the wallet of
+  [Bark](https://gitlab.com/ark-bitcoin/bark), the Ark implementation by Second, on the ark the page names (the testnet's own Bark server on testnet4), paid in seconds between
   wallets, over Lightning to any invoice and out to any Bitcoin address, and the BTC side of
   trades. Every limit of the ark is its server's own, read from its `info` at each open and each
   sync, never written into the page: a board carries at most the server's largest coin
@@ -90,7 +90,7 @@ Protocol-level documentation (anchoring, proof of stake, the open fee market) li
   signatures (a challenge or a document hash)
 - Classic signed messages over a wallet address key, in the format `verifymessage` accepts,
   and, from the same Sign tab, a message signed with the staking key, which is how a site
-  that reads your stake -- Levo -- signs you in: paste its message, sign, paste the signature back
+  that reads your stake (Levo) signs you in: paste its message, sign, paste the signature back
 - QR scanning for addresses (live camera on https, photo upload elsewhere)
 - A mode setting, kept for each wallet: user mode (one figure per asset, and the wallet
   chooses how value moves) by default, in which the wallet holds its Sequentia assets in the
@@ -103,8 +103,8 @@ Protocol-level documentation (anchoring, proof of stake, the open fee market) li
 Experimental, and said so in the app:
 
 - The **Instant (Lightning)** trade rails. The client code is complete and enabled on the live
-  page, but it depends on a hosted SeqLN LSP demo backend with an interim shared bearer token.
-  See [Lightning](#lightning-experimental) below for an honest description.
+  page, but it depends on a hosted SeqLN LSP demo backend with a shared bearer token;
+  the [Lightning](#lightning-experimental) section below explains what that means.
 - Resting **BTC limit orders** that must outlive the tab. Bitcoin has no covenants, so a
   resting on-chain-BTC order either stays a native-BTC HTLC served by your own browser while
   the tab is open, or (the default, "keep resting while offline") is pegged into SBTC through
@@ -176,8 +176,8 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   Sequentia is transparent by default and confidentiality is opt-in (**Show blinded address** in
   developer mode, the **Confidential** switch under the receive code in default mode).
   **Show xpub** (developer mode) reveals the
-  account key for a watch-only import — one key for both chains, since they share the
-  `m/84'/1'/0'` account — as the extended public key
+  account key for a watch-only import (one key for both chains, since they share the
+  `m/84'/1'/0'` account) as the extended public key
   (`[fingerprint/84h/1h/0h]tpub...`) or as an importable descriptor pair, receive and change,
   in either the `wpkh(...)` form that matches this wallet's addresses or the legacy `pkh(...)`
   form that `verifymessage` uses. A separate panel appears for OpenAMP restricted-asset
@@ -257,7 +257,7 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   never stand in for a spend authorization; and a classic message signed with the key behind
   one of the wallet's own addresses, which proves that address is yours to anyone with a node.
   The classic one is the "Bitcoin Signed Message" format, so `verifymessage` checks it on
-  Sequentia and on Bitcoin alike — against the legacy form of the address, the only form that
+  Sequentia and on Bitcoin alike, against the legacy form of the address, the only form that
   RPC accepts.
 - **Settings**: the mode, backend endpoints, network, the policy asset id, reveal-phrase,
   and remove-wallet.
@@ -725,9 +725,12 @@ The route is inferred from the pair:
 - **Cross-chain** (BTC ↔ asset): a hash-time-locked-contract (HTLC) atomic swap between
   Bitcoin testnet4 and Sequentia. Before revealing any secret the wallet verifies the
   counterparty leg on-chain AND checks that the Sequentia block anchors at or above the
-  Bitcoin leg's height. Bitcoin anchoring is what makes this safe: if Bitcoin reorganizes,
-  Sequentia reorganizes with it, so an anchored Sequentia leg cannot outlive the Bitcoin leg
-  it depends on.
+  Bitcoin leg's height, and sends its own Sequentia swap locks non-replaceable
+  (`sequence = 0xffffffff`) with zero locktime. Because a Sequentia block follows its
+  Bitcoin anchor, a Bitcoin reorganization drops the anchored Sequentia block; valid
+  transactions still return to the mempool and can be mined again, so anchor alignment
+  lowers the risk of losing one side without the other rather than eliminating reorg risk
+  automatically.
 - **Instant (Lightning)** and **mixed** rails for BTC ↔ asset appear when the Lightning
   backend is reachable (see below).
 
@@ -750,10 +753,11 @@ Two price modes, always switchable:
   custody bridge (see Status above).
 
 The tab states settlement times plainly: a Sequentia block comes about once a minute, a Bitcoin
-block about every ten minutes, and Lightning settles at once. A confirmed Sequentia transaction
-reverts only if Bitcoin reorgs the block it anchors to, and the tab says so. One side on-chain
+block about every ten minutes, and Lightning settles at once. A Sequentia block follows its
+Bitcoin anchor: a Bitcoin reorg drops the anchored Sequentia block while valid transactions
+return to the mempool and can be mined again, and the tab says so. One side on-chain
 and the other over Lightning is not offered, on any pair and in either direction: a reorg could
-undo the on-chain side and leave the Lightning payment standing, and making that safe takes a
+drop the on-chain block while the Lightning payment stands, and making that safe takes a
 wait of several Bitcoin blocks. The tab refuses those combinations and links the FAQ entry that
 explains them; `window.SEQ_ALLOW_MIXED_RAILS = true` offers them again.
 
@@ -862,6 +866,8 @@ server does not answer eligibility, the Trade tab trades as it does without rest
 | `order-note.js` | A resting order's note: its terms, encrypted to the phrase's own key (`m/1017'/9'/0'`, HKDF label `sequentia/resting-order-note/v1`, AES-256-CTR, a random nonce stored in the note), written in the order's funding transaction and read back by `covenant-recovery.js` `ordersFromNotes`. The file's header is the format another wallet reproduces; `order-note.test.mjs` holds a vector. No DOM. |
 | `covenant.js` / `covenant-order.js` / `covenant-flow.js` / `covenant-fill-host.js` | The SeqOB passive-CLOB covenant: the byte-exact leaf and witness builders (pinned to the Go and Python originals), the place/watch-for-fill order flow (and `postExisting`, which lists an order whose coin something else put on the chain, such as an offboard from leaves, once the chain shows it there), the pure composer glue, and the seam that hands raw FILL assembly to wasm. |
 | `covenant-sim.js` | SeqDEX's Simplicity order (the template `seqdex/order`): its address from the terms and the pinned commitment root, and a fill's witness from the template's pinned programs, with no compiler; `seqob.js` signs and verifies its offers (`simplicity_covenant`). Pinned to the template's vectors as seqdex vendors them. |
+| `covenant-recovery.js` | Recovery of resting covenant orders from encrypted on-chain notes and transaction scans, and archiving of order records after confirmed absence. |
+| `explorer-script-hash.js` | Computes the unreversed SHA-256 script hash (`explorerScriptHash`) expected by the Esplora API. |
 | `seqob.js` | SeqDEX order-book (seqob relay) protocol client: wire codec, offer signing/verification, end-to-end crypter, REST + WebSocket lift driver. |
 | `sbtc.js` | Thin client for the SBTC custody bridge (address allocation only; it moves no funds). |
 | `ln-rail.js` / `submarine.js` / `subswap.js` | Lightning-rail gating per asset, the mixed-rail (submarine) swap state machine, and the P2P submarine taker + LSP leg-bridge client. |
@@ -892,6 +898,9 @@ server does not answer eligibility, the Trade tab trades as it does without rest
 | `leaf-request.js` | Reads a receive request to show it before a payment, and shapes the library's balance for the page API. Copied into the browser extension's `src/`. |
 | `contracts.js` | Developer mode: the Contracts tab, which builds, shows and signs a contract spend through the kit's contract engine, under the five-point rule. Copied into the browser extension's `vendor/`. |
 | `btc-ark.js` | BTC on the Bitcoin ark: the route of a BTC payment (an invoice, an Ark address, a Bitcoin address), the board of confirmed BTC from the page's own key, the composer's `deps.btc` on the ark, and the exit without the ark's server (Bark's unilateral exit, fees paid from the page's own Bitcoin coins, claimed to its address) with what default mode says about it. No DOM. |
+| `btc-ark-history.js` | History rows for Bitcoin ark payments, read from Bark's own movement record (`history`) and cached per wallet (`swk.btcArk.hist.<walletTag>`) so History shows them before the ark opens. |
+| `instant-history.js` | History rows for instant payments (`leafArrived`, `payCode`, `offboard`) merged with the user-mode trade records. |
+| `lightning-to-ark.js` | Default mode's background move of balances from the wallet's hosted Lightning channels into the Bitcoin ark and leaf wallet, never in developer mode or while the wallet is in use. No DOM; copied into the browser extension's `vendor/`. |
 | `problem-report.js` | Report a problem: the recent-error log, the scrubbing, the phrase guard, the report as sent to Emissio's intake, and its words (`REPORT_WORDS`). |
 | `asset-lightning.js` | Default mode's rule for an asset sent to a receive code of another operator: over Lightning (the code's invoice in the asset, within the limit in USD, the operator able to carry it, its lock within the operator's window), or the code's address and why; and, on the receiving side, how the page follows a receive of its invoice in an asset until the payment arrives (`receivePlan`, `statusMovesOn`). No DOM. |
 | `faucet-wallet.js` | The wallet's id for the testnet faucet (sha256 of a tag and the scriptPubKey of its first receive address, the same in Ambra browser and Ambra mobile), the read of the assets it has already received, and the words of the faucet card. |
@@ -1033,10 +1042,15 @@ their outpoint (`covenant-offer-vectors.json`). `covenant-sim.test.mjs` holds th
 to each version's vectors and programs (version 2, which every new order uses and which refuses
 an annex: `seqdex-order-2-vectors.json`, `seqdex-order-2-fills.json`; version 1, for orders
 resting from before it: `seqdex-order-vectors.json`, `seqdex-order-fills.json`)
-and its offers to Go's signed bytes (`simplicity-offer-vectors.json`); `covenant-terms.test.mjs` holds
+and its offers to Go's signed bytes (`simplicity-offer-vectors.json`); `resting-offer.test.mjs`
+verifies Go-signed resting-leaf offers before and after a partial fill moves them
+(`resting-offer-vectors.json`); `covenant-terms.test.mjs` holds
 the tapscript leaf's refusal of a term of 2^63 or more to Go's (`covenant-terms-vectors.json`), and
 `time-in-force-offer.test.mjs` verifies Go-signed offers carrying each `time_in_force`
-(`time-in-force-offer-vectors.json`).
+(`time-in-force-offer-vectors.json`). `leaf-pkg-built-from.test.mjs` verifies `leaves/pkg/` against
+its committed `SHA256SUMS` and `BUILT_FROM`. Any Node test importing `swap.js` must install a
+`localStorage` shim beforehand because `swap.js` reads `localStorage` at module load (see
+`covenant-byteorder.test.mjs`).
 
 `node tooling/sign-tab-probe.mjs` opens the wallet in a headless Chromium, creates a wallet,
 signs a message with the staking key from the Sign tab, and recovers a key from the signature
@@ -1173,9 +1187,24 @@ The real WASM + WebSocket + Noise signer path is exercised separately by
 ### Contributing
 
 Development happens on `main`; open PRs against it. Keep the app dependency-free at runtime:
-vendored libraries are checked in as single files, there is no `package.json`, and new code
-should follow the existing module pattern (an `init*(ctx)` entry that receives the shared
-context from `index.html`).
+vendored libraries (`btc.js`, `jsqr.js`, `noble-ciphers.js`, `blindsig.js`, `coinjoin-protocol.js`)
+are checked in as single files and should not be edited directly (`blindsig.js` and
+`coinjoin-protocol.js` stay byte-identical to `seqcj` apart from the header and import path), there
+is no `package.json`, and new code should follow the existing module pattern (an `init*(ctx)` entry
+that receives the shared context from `index.html`, with `export const __test__ = { ... }` hooks
+for tests rather than exporting internals).
+
+- **Public repository:** never commit seeds, private keys, wallet files, RPC credentials, `.env`
+  files, or new tokens.
+- **Tracked WASM builds:** committed `leaves/pkg/` files are always the `ConcatenaLabs/arca` CI
+  `leaf-wallet-pkg` artifact fetched with `tooling/fetch-leaf-wallet.sh <arca commit>` (never a
+  local build from `tooling/build-leaf-wallet.sh`).
+- **Shared wallet modules and wording:** `lightning-to-ark.js`, `leaf-request.js`, `site-orders.js`,
+  `contracts.js`, and `bolt11.js` are copied into the browser extension, `asset-lightning.js`
+  routing is mirrored in the extension and Ambra mobile, and user-mode wording follows
+  [docs/DEFAULT_MODE.md](docs/DEFAULT_MODE.md) across all three wallets. Update shared code here
+  first and keep rules and wording aligned across wallets.
+- **History note:** earlier git history predating the split from SWK is upstream LWK history.
 
 ## Security notes
 
@@ -1183,13 +1212,13 @@ context from `index.html`).
   browser. Transactions are signed locally; servers see only signed transactions, sealed swap
   messages, or (for Lightning) individual signature requests approved by the on-device signer.
 - **The phrase is stored in plaintext `localStorage`** so the wallet reopens without re-typing
-  it. There is no passphrase encryption yet. Anyone with access to your browser profile can
+  it. There is no passphrase encryption. Anyone with access to your browser profile can
   read it. Do not use this wallet pattern for real value; this is testnet proof-of-concept
   software.
 - The swap handshakes are end-to-end encrypted (ECDH + AES-256-GCM) so the relay cannot read
   or tamper with them, and offer signatures are verified client-side against the maker key in
   the signed offer, not against anything the relay claims.
-- The Lightning demo backend uses an interim shared bearer token; treat the Lightning rails as
+- The Lightning demo backend uses a shared bearer token; treat the Lightning rails as
   a demo. Custody still does not depend on that token (the hosted nodes are keyless).
 - No warranty. Testnet only.
 

@@ -480,3 +480,46 @@ test('a sale whose fee must first be made ready carries that move\'s fee and the
   assert.equal(q.ticket.minutes, 16)
   assert.equal(m.RESTRICTED_WORDS.takes(16), 'Takes about 16 minutes, as what you pay is first moved to where this trade is made. Keep this page open.')
 })
+
+test('readTx parses real node-decoded transactions identically to the node and own-txs.js: ordinary, issuance, reissuance, confidential, multi-asset, fee-asset, and peg-in-flagged inputs (#889)', async () => {
+  const { readTxBytes, txInputs } = await import('./own-txs.js')
+  const realTxs = JSON.parse(fs.readFileSync(new URL('./test-fixtures/replay-txs.json', import.meta.url), 'utf8'))
+  for (const fx of realTxs) {
+    const tx = m.readTx(fx.hex)
+    assert.equal(tx.txid, fx.txid, fx.name + ': txid')
+    assert.deepEqual(tx.inputs.map((i) => `${i.txid}:${i.vout}`), fx.vin, fx.name + ': vin')
+    assert.equal(tx.inputs.some((i) => i.issuance), /issuance/.test(fx.name), fx.name + ': issuance flag')
+    const outs = tx.outputs.map((o) => ({ asset: o.asset, value: o.value == null ? null : String(o.value), script: o.script }))
+    assert.deepEqual(outs, fx.vout, fx.name + ': vout')
+    // Agrees with own-txs.js reader.
+    const own = readTxBytes(fx.hex)
+    assert.deepEqual(txInputs(fx.hex), fx.vin, fx.name + ': own-txs vin')
+    assert.deepEqual(own.outs.map((o) => ({ asset: o.asset, value: o.value == null ? null : String(o.value), script: o.script })), fx.vout, fx.name + ': own-txs vout')
+  }
+
+  // A peg-in-flagged input (OUTPOINT_PEGIN_FLAG = 0x40000000) followed by an ordinary input,
+  // both without witnesses and with a non-empty pegin_witness stack.
+  const le32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b.toString('hex') }
+  const be64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b.toString('hex') }
+  const h1 = '12'.repeat(31) + 'ab'
+  const h2 = '34'.repeat(31) + 'cd'
+  const revHex = (h) => h.match(/../g).reverse().join('')
+  const inPegin = revHex(h1) + le32((3 | 0x40000000) >>> 0) + '00' + 'ffffffff'
+  const inNorm = revHex(h2) + le32(1) + '00' + 'ffffffff'
+  const out0 = '01' + revHex(A) + '01' + be64(2500n) + '00' + '16' + CH
+  const outFee = '01' + revHex(F) + '01' + be64(500n) + '00' + '00'
+  const body = '02' + inPegin + inNorm + '02' + out0 + outFee + le32(0)
+  const noWitHex = le32(2) + '00' + body
+  // Witness: input 0 has empty issuance proofs, empty scriptWitness, 2-item pegin_witness; input 1 has 1-item scriptWitness; outputs have empty proofs.
+  const wit = '0000' + '00' + '02' + '01aa' + '02bbcc' + '0000' + '01' + '01dd' + '00' + '0000' + '0000'
+  const withWitHex = le32(2) + '01' + body + wit
+
+  const p0 = m.readTx(noWitHex)
+  const p1 = m.readTx(withWitHex)
+  assert.equal(p1.txid, p0.txid, 'pegin witness does not change txid')
+  assert.deepEqual(p1.inputs.map((i) => [i.txid, i.vout, i.issuance, i.pegin]), [[h1, 3, false, true], [h2, 1, false, false]])
+  assert.deepEqual(p1.inputs[1].witness, ['dd'])
+  assert.deepEqual(p1.outputs.map((o) => [o.asset, o.value, o.script]), [[A, 2500n, CH], [F, 500n, '']])
+  assert.deepEqual(txInputs(withWitHex), [`${h1}:3`, `${h2}:1`])
+  assert.deepEqual(readTxBytes(withWitHex).outs, [{ asset: A, value: 2500n, script: CH }, { asset: F, value: 500n, script: '' }])
+})
