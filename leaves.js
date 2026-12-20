@@ -340,16 +340,24 @@ export function refreshLeaves (needed) {
 }
 
 // Reserve a spendable coin across both background refresh operations.
-export function upkeepSelection (needed, coins) {
+export function upkeepSelection (needed, coins, { places, channels = [], plans = [] } = {}) {
   let leaves = refreshLeaves(needed)
   let shape = shapeCoins(needed)
   const live = (coins || []).filter(c => c.state === 'live')
-  if (leaves === null) leaves = live.filter(c => ['transfer', 'fill', 'received'].includes(c.kind)).map(c => c.leaf_id)
+  if (leaves === null && live.length) leaves = live.filter(c => ['transfer', 'fill', 'received'].includes(c.kind)).map(c => c.leaf_id)
   const urgent = new Set((needed?.reasons || []).filter(r => ['arriving', 'expiry', 'depth'].includes(r.rule)).flatMap(r => r.coins || []))
-  const selected = new Set([...leaves, ...shape])
-  for (const asset of new Set(live.map(c => c.asset))) {
-    const group = live.filter(c => c.asset === asset)
-    if (group.length < 2 || !group.every(c => selected.has(c.leaf_id))) continue
+  const selected = new Set([...(leaves || []), ...shape])
+  const placed = new Map((places?.coins || []).map(c => [c.leaf_id, c]))
+  const held = new Set([...(channels || []).map(c => c.leaf_id), ...plannedCoins(plans).keys()])
+  const spendable = live.filter(c => {
+    const p = placed.get(c.leaf_id) || c
+    return !held.has(c.leaf_id) && !c.channel && !p.channel && !c.order && !p.order &&
+      !c.locked && !p.locked && c.spent_elsewhere_until == null && p.spent_elsewhere_until == null &&
+      (!p.state || p.state === 'live') && (!p.place || ['counted', 'settled'].includes(p.place))
+  })
+  for (const asset of new Set(spendable.map(c => c.asset))) {
+    const group = spendable.filter(c => c.asset === asset)
+    if (!group.every(c => selected.has(c.leaf_id))) continue
     const keep = group.find(c => !urgent.has(c.leaf_id))
     if (keep) { leaves = leaves.filter(id => id !== keep.leaf_id); shape = shape.filter(id => id !== keep.leaf_id) }
   }
@@ -1143,8 +1151,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (ctx.onChange) try { ctx.onChange() } catch {}
     if (gaveWay()) return
     const [c, p, s, r] = [await read('coins'), await read('participations'), await read('schedule'), await read('refusals')]
-    const seen = new Set((S.coins || []).map(c => c.leaf_id))
-    const arrived = (c || []).some(c => liveReceived(c) && !seen.has(c.leaf_id))
+    const seen = new Set((c || []).filter(liveReceived).map(c => c.leaf_id))
+    const arrived = S.seenLiveReceived != null && [...seen].some(id => !S.seenLiveReceived.has(id))
+    S.seenLiveReceived = seen
     S.coins = c || []; S.participations = p || []; S.refusals = r || []
     scheduleIdleRefresh()
     if (arrived) upkeepSoon(0)
@@ -1354,6 +1363,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       }
       S.joinError = null
       S.openedAt = now()
+      scheduleIdleRefresh()
       await applyLimit()
       // The other operators' watchtowers, beside the operator's own: the wallet deposits each
       // coin with them too, sealed, at its next sync.
@@ -1706,7 +1716,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
         v = { needed: true, reasons: [{ rule: 'pace' }] }
       }
       if (!v || !v.needed) return
-      ;({ leaves: only, shape } = upkeepSelection(v, S.coins))
+      ;({ leaves: only, shape } = upkeepSelection(v, S.coins, { places: S.places, channels: S.channels, plans: S.plans }))
       const rules = (v.reasons || []).map((r) => r.rule)
       const now_ = rules.filter((r) => r !== 'idle' && r !== 'pace')
       if (!now_.length && paced) return
@@ -1715,8 +1725,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
     try { if (ctx.onchainQuiet && ctx.onchainQuiet()) return } catch {}
     if (S.stopped || S.asked || reviewing()) return
     S.settleNow = false
-    S.refreshedAt = now()
     try {
+      if (only === null || only.length) S.refreshedAt = now()
       const v = only && !only.length ? { refreshed: [] } : await run('refresh_received', only ? { leaves: only } : {})
       S.lastRefresh = { at: now(), value: v }
       const n = ((v && v.refreshed) || []).length
@@ -3507,7 +3517,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     holdReads: (ms) => { S.holdUntil = ms > 0 ? now() + ms : 0 },
     // The assets the operator serves in the tree.
     servedAssets: () => (((S.info && S.info.server_info && S.info.server_info.assets) || []).map((a) => a && a.asset).filter(Boolean)),
-    stop: () => { S.stopped = true; clearTimeout(S.idleRefreshTimer); clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer) },
+    stop: () => { S.stopped = true; S.seenLiveReceived = null; S.idleRefreshDeadline = null; clearTimeout(S.idleRefreshTimer); clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer) },
   }
   render()
   return api
