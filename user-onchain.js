@@ -9,7 +9,7 @@
 //        balance(asset) -> atoms the page can spend on the chain now,
 //        feeRateFor(asset) -> the asset's fee rate (throws when the node takes no fee in it),
 //        feerate -> the reference fee rate in sat/kvB, rateScale -> the rates' scale }
-import { tradeChainStatus } from './trade-finality.js'
+import { tradeChainStatus, cancelledByOutspend } from './trade-finality.js'
 import { makeCovenantHooks } from './covenant-fill-host.js'
 import { settleFill } from './covenant-order.js'
 
@@ -61,7 +61,7 @@ export function makeUserOnchain (ctx) {
     let txid = null
     hooks.buildCovenantFillTx = async (recipe) => {
       const built = await build(recipe)
-      if (built && built.txid) { txid = String(built.txid); if (onTxid) { try { onTxid(txid) } catch {} } }
+      if (built && built.txid) { txid = String(built.txid); if (onTxid) { try { onTxid(txid, built.ownInputs) } catch {} } }
       return built
     }
     // A FILL the node refuses moved nothing: the trade is a refusal, not a step that did not
@@ -92,5 +92,5 @@ export function makeUserOnchain (ctx) {
     return tradeChainStatus(tx.status, ctx.finality, txid)
   }
 
-  return { balance: (asset) => ctx.balance(asset), fee, take, status }
+  return { cancelled: (txid, rec) => cancelledByOutspend(async (path) => { const r = await ctx.esploraFetch(path); if (!r.ok) throw Error('outspend unavailable'); return r.json() }, ctx.finality, txid, rec), balance: (asset) => ctx.balance(asset), fee, take, status }
 }

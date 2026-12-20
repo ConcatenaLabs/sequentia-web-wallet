@@ -94,6 +94,7 @@ for (const source of ['onchain-fill', 'restricted']) {
     assert.equal(s.record().state, initial)
     assert.notEqual(tradeStateWord(s.record()), USER_WORDS.returned)
     cancelled = true
+    s.t = s.record().chainNextCheck
     await s.engine.resume()
     assert.equal(s.record().state, 'returned')
   })
@@ -138,6 +139,90 @@ test('composer and resume keep exposed history followed and retire released proc
   assert.equal(tradeNeedsFollow({ state: 'settled', swap: 's', swapWatchDone: true }), false)
   assert.equal(tradeNeedsFollow({ state: 'undone', swap: 's', undoneBack: false }), true)
   assert.equal(tradeNeedsFollow({ state: 'undone', swap: 's', undoneBack: true }), false)
-  assert.equal(tradeNeedsFollow({ state: 'settled', source: 'onchain-fill' }), true)
+  assert.equal(tradeNeedsFollow({ state: 'settled', source: 'onchain-fill', settledAt: Date.now() }), true)
   assert.equal(tradeNeedsFollow({ state: 'settled', source: 'onchain-fill', chainFinal: true }), false)
+})
+
+test('unknown burial depth fails closed and explicit non-final skips anchor lookup', async () => {
+  const e = { ok: true, anchor_height: 1, anchor_status: 'ok', poscertified: true, anchordepth: 0 }
+  assert.equal(tradeAnchorFinal(e), false)
+  assert.equal(tradeAnchorFinal(e, null), false)
+  let calls = 0
+  assert.equal(await tradeChainStatus({ confirmed: true, final: false }, () => { calls++; return true }), 'pending')
+  assert.equal(calls, 0)
+})
+
+for (const source of ['onchain-fill', 'restricted']) {
+  const dep = source === 'restricted' ? 'restricted' : 'onchain'
+  test(source + ': legacy age gate, pruned history and transient backoff', async () => {
+    let calls = 0
+    const host = { status: async () => { calls++; return 'unknown' } }
+    const s = fixture({ id: 't', source, state: 'settled', settledAt: 1, txid: 'tx' }, { [dep]: host })
+    s.t = 2 * 86400_000
+    await s.engine.resume()
+    assert.equal(calls, 0)
+    s.t = 1000
+    await s.engine.resume()
+    assert.equal(s.record().state, 'settled')
+    assert.equal(s.record().chainFinal, true)
+    const err = fixture({ id: 't', source, state: 'sent', txid: 'tx' }, { [dep]: { status: async () => { calls++; throw Error('anchor offline') } } })
+    calls = 0
+    await err.engine.resume()
+    err.reload()
+    await err.engine.resume()
+    assert.equal(calls, 1)
+    assert.equal(err.record().chainNextCheck, 30_000)
+    err.t = 30_000
+    await err.engine.resume()
+    assert.equal(err.record().chainNextCheck, 150_000)
+  })
+  test(source + ': production outspend proof resolves only conflicting confirmed spends', async () => {
+    let spend = { spent: false }
+    const paths = []
+    const read = async path => { paths.push(path); return path.includes('/outspend/') ? spend : null }
+    const ctx = { esplora: read, esploraFetch: async path => {
+      const value = await read(path)
+      return { ok: !!value, status: value ? 200 : 404, json: async () => value }
+    } }
+    const host = source === 'restricted' ? makeRestrictedHost(ctx) : makeUserOnchain(ctx)
+    const s = fixture({ id: 't', source, state: 'sent', txid: 'fill', ownInputs: [{ txid: 'own', vout: 2 }] }, { [dep]: host })
+    await s.engine.resume()
+    assert.equal(s.record().state, 'sent')
+    assert.equal(s.record().chainNextCheck, 30_000)
+    assert.ok(paths.includes('/tx/own/outspend/2'))
+    const count = paths.length
+    await s.engine.resume()
+    assert.equal(paths.length, count)
+    spend = { spent: true, txid: 'other', status: { confirmed: true } }
+    s.t = 30_000
+    await s.engine.resume()
+    assert.equal(s.record().state, 'returned')
+  })
+}
+
+test('swap identity survives storage and unrelated equal-value refresh cannot retire it', async () => {
+  const s = fixture({ id: 't', state: 'settled', swap: 's', settledAt: 1, before: ['old'],
+    settleTargets: [{ leaf_id: 'mine', asset: 'a', value: '5' }] })
+  s.coins = [{ leaf_id: 'other', state: 'given', asset: 'a', value: '5', refresh_waiting: 'ab'.repeat(32) }]
+  s.parts = [{ participation: 'ab'.repeat(32), state: 'released' }]
+  await s.engine.resume()
+  assert.notEqual(s.record().swapWatchDone, true)
+  assert.equal(s.record().settleTargets[0].leaf_id, 'mine')
+  s.reload()
+  assert.equal(s.record().settleTargets[0].leaf_id, 'mine')
+  s.coins[0].leaf_id = 'mine'
+  await s.engine.resume()
+  assert.equal(s.record().swapWatchDone, true)
+})
+
+test('untrackable and expired swap history retires after one check', async () => {
+  for (const targets of [[], [{ leaf_id: 'mine' }]]) {
+    const s = fixture({ id: 't', state: 'settled', swap: 's', settledAt: 1, settleTargets: targets })
+    s.t = 8 * 86400_000
+    await s.engine.resume()
+    assert.equal(s.record().swapWatchDone, true)
+    s.calls = []
+    await s.engine.resume()
+    assert.deepEqual(s.calls, [])
+  }
 })

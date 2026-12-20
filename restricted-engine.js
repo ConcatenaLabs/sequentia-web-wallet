@@ -1,3 +1,4 @@
+import { chainBackoff } from './trade-finality.js'
 // The default composer's engine (user-trade.js) for a pair with a restricted asset: priced from
 // the book's restricted entries (restricted-trade.js), confirmed by the taker's side of the trade,
 // followed on the chain. The engine asks this module first; with no restricted asset in the pair,
@@ -161,7 +162,7 @@ export async function restrictedConfirm (R, choice, rec, put) {
   // `only`: the coins of the asset paid that the trade pays from, and no other (a composed
   // purchase's second step pays from what its move put on the chain).
   const r = await R.take(choice.entry, { receive: choice.receive, feeAsset: choice.feeAsset, ...(choice.only ? { only: choice.only } : {}),
-    onTxid: (txid) => { rec.txid = txid; put(rec) } })
+    onTxid: (txid, ownInputs) => { rec.txid = txid; if (ownInputs) rec.ownInputs = ownInputs; put(rec) } })
   rec.txid = r.txid; rec.state = 'sent'; rec.sentAt = Date.now()
   return put(rec)
 }
@@ -169,15 +170,19 @@ export async function restrictedConfirm (R, choice, rec, put) {
 // Missing signed trades remain live: absence cannot revoke their signatures.
 // cancelled(txid, rec), if provided, must prove our input was confirmed spent elsewhere.
 export async function restrictedAdvance (R, rec, put, { now = Date.now }) {
+  if (rec.chainNextCheck > now()) return rec
   let st = 'unknown'
-  if (rec.txid) { try { st = await Promise.resolve(R.status(rec.txid)) } catch { return rec } }
+  if (rec.txid) { try { st = await Promise.resolve(R.status(rec.txid)) } catch { chainBackoff(rec, now()); return put(rec) } }
+  if (rec.state === 'settled' && st === 'unknown') { rec.chainFinal = true; return put(rec) }
+  if (st === 'unknown') chainBackoff(rec, now())
+  else { delete rec.chainNextCheck; delete rec.chainRetries }
   rec.chainState = st
   const final = st === 'final' || st === 'confirmed' // confirmation-only legacy hosts
   if (rec.state === 'settled' && !final) { rec.state = 'sent'; delete rec.settledAt }
   if (final) { rec.state = 'settled'; rec.settledAt = now(); rec.chainFinal = true }
   else if (st === 'unknown') {
     if (rec.missingSince == null) rec.missingSince = now()
-    if (R.cancelled && await R.cancelled(rec.txid, rec) === true) { rec.state = 'returned'; rec.returnedAt = now() }
+    if (R.cancelled && await Promise.resolve(R.cancelled(rec.txid, rec)).catch(() => false) === true) { rec.state = 'returned'; rec.returnedAt = now() }
   } else rec.missingSince = null
   return put(rec)
 }

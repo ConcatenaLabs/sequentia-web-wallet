@@ -1,3 +1,4 @@
+import { chainBackoff } from './trade-finality.js'
 // The user-mode composer's engine: one market trade, in one native step.
 //
 // The person names what they pay, what they get and how much they pay. The engine reads the
@@ -586,10 +587,10 @@ const TRADES_KEY = 'swk.usertrade'
 export const KEEP_ENDED = 200
 export const KEEP_BYTES = 1_000_000
 const ENDED_STATES = ['settled', 'returned', 'failed', 'undone']
-const needsChainCheck = (r) => r?.state === 'settled' && !r.chainFinal && ['onchain-fill', 'restricted'].includes(r.source)
+const needsChainCheck = (r, time = Date.now()) => time - (r?.settledAt || r?.at || 0) < 24 * 3600_000 && r?.state === 'settled' && !r.chainFinal && ['onchain-fill', 'restricted'].includes(r.source)
 // Shared with the composer's timer: an ended row may still need a finality check.
-export function tradeNeedsFollow (r) {
-  return !!r && (!ENDED_STATES.includes(r.state) || needsChainCheck(r) ||
+export function tradeNeedsFollow (r, time = Date.now()) {
+  return !!r && (!ENDED_STATES.includes(r.state) || needsChainCheck(r, time) ||
     !!(r.swap && !r.swapWatchDone && (r.state === 'settled' || (r.state === 'undone' && !r.undoneBack))))
 }
 
@@ -635,7 +636,12 @@ export function boundedRecords (list0, keep, bytes) {
   }
   return drop.size ? list.filter((_, i) => !drop.has(i)) : list
 }
-function lean (r) { const { before, beforeParts, ...rest } = r; return rest }
+function lean (r) {
+  const { before, beforeParts, ...rest } = r
+  // settleTargets retains the exact received leaf ids while the watch is active.
+  if (rest.state === 'settled' && rest.source === 'leaf-maker' && !rest.swap) rest.swapWatchDone = true
+  return rest
+}
 // How long a quote waits before it asks once more for firm terms that none gave.
 const FIRM_RETRY_MS = 3000
 // How long the sources are given to answer for firm terms, from the moment they are asked: every
@@ -1966,7 +1972,7 @@ export function createEngine (deps) {
         rec.order = choice.entry.id
         rec.fee = { asset: choice.fee.asset, atoms: String(choice.fee.atoms) }
         put(rec)
-        const r = await deps.onchain.take(choice.matched, { fee: choice.fee, onTxid: (txid) => { rec.txid = txid; put(rec) } })
+        const r = await deps.onchain.take(choice.matched, { fee: choice.fee, onTxid: (txid, ownInputs) => { rec.txid = txid; if (ownInputs) rec.ownInputs = ownInputs; put(rec) } })
         rec.txid = r.txid; rec.state = 'sent'; rec.sentAt = now()
         return put(rec)
       }
@@ -2301,7 +2307,7 @@ export function createEngine (deps) {
 
   async function advanceOnce (rec) {
     // Revalidate records saved by versions that treated a first block as final.
-    if (needsChainCheck(rec)) return rec.source === 'onchain-fill' ? advanceOnchain(rec)
+    if (needsChainCheck(rec, now())) return rec.source === 'onchain-fill' ? advanceOnchain(rec)
       : restrictedAdvance(deps.restricted, rec, put, { now, uncertainMs: UNCERTAIN_MS })
     if (rec?.swap && (rec.state === 'settled' || (rec.state === 'undone' && !rec.undoneBack))) return watchSwap(rec)
     if (!rec || ['settled', 'returned', 'failed', 'undone'].includes(rec.state)) return rec
@@ -2379,14 +2385,18 @@ export function createEngine (deps) {
   // A missing signed FILL can still be mined. Only a confirmed spend of our own
   // input elsewhere (the optional cancelled hook) proves that it cannot trade.
   async function advanceOnchain (rec) {
+    if (rec.chainNextCheck > now()) return rec
     let st
-    try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { return rec }
+    try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { chainBackoff(rec, now()); return put(rec) }
+    if (rec.state === 'settled' && st === 'unknown') { rec.chainFinal = true; return put(rec) }
+    if (st === 'unknown') chainBackoff(rec, now())
+    else { delete rec.chainNextCheck; delete rec.chainRetries }
     rec.chainState = st
     if (rec.state === 'settled' && st !== 'final') { rec.state = 'sent'; delete rec.settledAt }
     if (st === 'final') { rec.state = 'settled'; rec.settledAt = now(); rec.chainFinal = true }
     else if (st === 'unknown') {
       if (rec.missingSince == null) rec.missingSince = now()
-      if (deps.onchain.cancelled && await deps.onchain.cancelled(rec.txid, rec) === true) { rec.state = 'returned'; rec.returnedAt = now() }
+      if (deps.onchain.cancelled && await Promise.resolve(deps.onchain.cancelled(rec.txid, rec)).catch(() => false) === true) { rec.state = 'returned'; rec.returnedAt = now() }
     } else rec.missingSince = null
     return put(rec)
   }
@@ -2481,7 +2491,7 @@ export function createEngine (deps) {
         // A target that names its coin is that coin; otherwise the coin of its asset and value.
         const c = t.leaf_id ? all.find((x) => x.leaf_id === t.leaf_id)
           : all.find((x) => !used.has(x) && x.asset === t.asset && String(x.value) === String(t.value) && (x.state === 'live' || roundOf(x)))
-        if (c) used.add(c)
+        if (c) { used.add(c); if (rec.swap) t.leaf_id = c.leaf_id }
         const pid = roundOf(c)
         if (pid) { taken.push({ coin: c.leaf_id, participation: pid }); continue }
         if (c && c.state === 'live') { coins.push(c); targetOf.set(c.leaf_id, t); continue }
@@ -2623,8 +2633,7 @@ export function createEngine (deps) {
     const coins = (await run('coins')) || []
     const used = new Set()
     for (const t of targets) {
-      const c = coins.find((c) => !used.has(c) && (t.leaf_id ? c.leaf_id === t.leaf_id
-        : !(rec.before || []).includes(c.leaf_id) && c.asset === t.asset && String(c.value) === String(t.value)))
+      const c = t.leaf_id && coins.find((c) => !used.has(c) && c.leaf_id === t.leaf_id)
       if (!c) return false
       used.add(c)
       const pid = roundOf(c)
@@ -2635,12 +2644,14 @@ export function createEngine (deps) {
 
   async function watchSwap (rec) {
     if (rec.swapWatchDone) return rec
+    if (rec.state === 'settled' && now() - (rec.settledAt || rec.at || 0) > 7 * 86400_000) { rec.swapWatchDone = true; return put(rec) }
     try {
       // Check the swap before retiring its watch, so a return in the same sync wins.
       const s = ((await run('swaps')) || []).find((s) => s.swap === rec.swap)
+      if (!s && rec.state === 'settled') { rec.swapWatchDone = true; return put(rec) }
       const undone = s && undoneOf(rec, s.state, s.return)
       if (undone) return put(undone)
-      if (rec.state === 'settled' && s?.state === 'done' && await swapRefreshed(rec)) {
+      if (rec.state === 'settled' && (!(rec.settleTargets || []).some(t => t.leaf_id) || (s?.state === 'done' && await swapRefreshed(rec)))) {
         rec.swapWatchDone = true
         return put(rec)
       }
@@ -2653,7 +2664,7 @@ export function createEngine (deps) {
     const out = []
     const all = records()
     for (const r of all) {
-      if (!tradeNeedsFollow(r)) continue
+      if (!tradeNeedsFollow(r, now())) continue
       try { out.push(await advance(r)) } catch (e) { log('[user trade] resume', r.id, e.message) }
     }
     return out

@@ -3357,7 +3357,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       return !!a && big(atoms) >= bigOf(a.min_leaf)
     },
     // The Bitcoin blocks that bury a block's anchor before the wallet calls it final (the operator's).
-    anchorDepth: () => (S.info && Number.isFinite(Number(S.info.anchor_depth)) ? Number(S.info.anchor_depth) : null),
+    anchorDepth: () => (S.info && S.info.anchor_depth != null && Number.isFinite(Number(S.info.anchor_depth)) ? Number(S.info.anchor_depth) : null),
     // The assets the figure holds some of (and, as before places are read, those expected).
     leafAssets: () => [...new Set([...[...leafBalances(shown()).entries()].filter(([, v]) => v.leaves > 0n).map(([a]) => a), ...S.expected.map((x) => x.hex)])].filter((h) => liveLeaves(h) + (placesOn() ? 0n : expecting(h)) > 0n),
     // A payment made to this wallet that the library has not taken in yet: `hex`, `atoms`.

@@ -26,7 +26,7 @@
 //   now()           -> seconds
 // }
 
-import { tradeChainStatus } from './trade-finality.js'
+import { tradeChainStatus, cancelledByOutspend } from './trade-finality.js'
 import { buildTx, psetOf, readTx } from './restricted-trade.js'
 import { explorerScriptHash } from './explorer-script-hash.js'
 
@@ -74,6 +74,7 @@ export function makeRestrictedHost (ctx) {
   }
 
   const host = {
+    cancelled: (txid, rec) => cancelledByOutspend(ctx.esplora, ctx.finality, txid, rec),
     policy,
     aid: () => ctx.aid(),
     // At the policy server `url` (null: the page's own).

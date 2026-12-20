@@ -187,7 +187,8 @@ export function makeCovenantHooks(ctx){
         mnemonic: ctx.mnemonic,
       };
       // wasm returns { rawHex, txid }.
-      return ctx.wasm.buildCovenantFillTx(full, ctx.network);
+      const built = await ctx.wasm.buildCovenantFillTx(full, ctx.network);
+      return { ...built, ownInputs: takerFundingUtxos.map(({ txid, vout }) => ({ txid, vout })) };
     },
 
     // THE refund seam. `recipe` is the verified output of planRefund; we add the

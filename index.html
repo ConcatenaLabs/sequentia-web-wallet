@@ -5097,7 +5097,7 @@ async function userTradeFinality(txid){
   const r = await fetch('/lsp/anchor?tx=' + encodeURIComponent(txid), { cache:'no-store', signal: AbortSignal.timeout(USER_READ_TIMEOUT_MS) });
   if(!r.ok) throw new Error('trade finality: HTTP ' + r.status);
   const depth = leavesApi && leavesApi.anchorDepth ? leavesApi.anchorDepth() : null;
-  return tradeAnchorFinal(await r.json(), depth ?? 0);
+  return tradeAnchorFinal(await r.json(), depth);
 }
 let _restrictedHost = null;
 function restrictedHost(){
@@ -5205,6 +5205,7 @@ function restrictedDeps(){
       } finally { host.releaseAll(); }
     },
     status: (txid)=> restrictedHost().status(txid),
+    cancelled: (txid, rec)=> restrictedHost().cancelled(txid, rec),
     name,
   };
 }
