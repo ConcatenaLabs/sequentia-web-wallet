@@ -1700,6 +1700,11 @@ export function mountLeaves (ctx, root, settingsRoot) {
     try { return JSON.parse(ctx.store.getItem(tagged(BOARDS_KEY, tag())) || '{}') || {} } catch { return {} }
   }
   function keepBoard (asset, rec) {
+    // Keep Activity identities after the short-lived balance adjustment expires.
+    if (rec && rec.txid) {
+      const key = tagged(BOARDS_KEY + '.history', tag())
+      try { const ids = new Set(JSON.parse(ctx.store.getItem(key) || '[]')); ids.add(rec.txid); ctx.store.setItem(key, JSON.stringify([...ids])) } catch {}
+    }
     const all = boardsKept()
     if (rec) all[asset] = rec; else delete all[asset]
     try { ctx.store.setItem(tagged(BOARDS_KEY, tag()), JSON.stringify(all)) } catch {}
@@ -1881,8 +1886,10 @@ export function mountLeaves (ctx, root, settingsRoot) {
               const after = big(((S.balance && S.balance.arca && S.balance.arca[asset]) || {}).pending)
               if (covered() || after > pending || !c2 || c2.onchain !== was) {
                 log('[leaves] the coins moved meanwhile (another tab or device): read again')
-                if (covered() || after > pending) return { already: true }
-              } else return v
+                if (covered() || (!(big(need) > 0n) && after > pending)) return { already: true }
+              }
+              // Catch-up found too little to pay: end this attempt instead of restarting the countdown.
+              return v
             } else if (v) return v
           } finally { locks.delete(asset); done() }
         } else if (!c0 && !quiet && pending > 0n && !(big(want) > 0n)) {
@@ -3417,7 +3424,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
       return settleMinutes(f.round_interval_seconds, f.block_seconds, anchorDepth(S.info), !!(si.batches && si.batches.no_sweep), f.round_pass_seconds)
     },
     refreshSoon: () => refreshSoon(),
-    joinError: () => S.joinError || null,
+    boardTxids: () => {
+      let ids = []
+      try { ids = JSON.parse(ctx.store.getItem(tagged(BOARDS_KEY + '.history', tag())) || '[]') } catch {}
+      return [...new Set([...ids, ...Object.values(boardsKept()).map(b => b.txid).filter(Boolean)])]
+    },
+    joinError: () => S.joinError || (S.error && S.error.what === 'open' ? S.error.e : null),
     // `atoms` of an asset as the page's own reading of the chain shows them, less what a board just
     // made spent that the reading does not show spent yet (default-arca.js onchainLessBoards).
     onchainLessBoards: (hex, atoms) => {

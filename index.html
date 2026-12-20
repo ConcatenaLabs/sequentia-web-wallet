@@ -11491,7 +11491,19 @@ async function requestFaucet(asset){
   // seconds: the coin is in the wallet's mailbox once the faucet answers, and one mailbox read takes
   // it in (never a whole sync). The code shown before is used at once; should the faucet refuse it
   // (paid or lapsed meanwhile), a new one is asked for once. A faucet that is busy says so and is
-  // not asked for the address instead; any other refusal is, in the same click, as before.
+  // not asked for the address instead; an explicit code refusal may use the address.
+  if(!devMode()){
+    const until=Date.now()+60_000;
+    while(!(leavesApi && leavesApi.isOpen())){
+      if(leavesApi && leavesApi.joinError && leavesApi.joinError()) break;
+      if(Date.now()>=until){
+        $('faucetStatus').className='status err';
+        $('faucetStatus').textContent='Wallet is still opening. Please request from the faucet again shortly.';
+        markFaucet(); return;
+      }
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+  }
   if(!devMode() && leavesApi && leavesApi.isOpen()){
     try{
       const asked=Date.now();
@@ -11519,7 +11531,13 @@ async function requestFaucet(asset){
       renderBalance(); renderReceive();
       markFaucet();
       return;
-    }catch(e){ console.warn('[faucet] to the receive code:', e?.message??e, '; to the address instead'); }
+    }catch(e){
+      if(!(e.status===400 || (leavesApi.joinError && leavesApi.joinError()))){
+        $('faucetStatus').className='status err'; $('faucetStatus').textContent='Faucet error: '+(e?.message??e);
+        markFaucet(); return;
+      }
+      console.warn('[faucet] to the receive code:', e?.message??e, '; to the address instead');
+    }
   }
   try{
     // Fund the NON-confidential (tb1) form so the wallet receives EXPLICIT funds (later
@@ -11910,7 +11928,8 @@ function historyRows(){
   const seen=seenConfirmed();
   const heightOf=(t)=> t.height() || (seen[t.txid().toString()]||[])[0] || null;
   txs.sort((a,b)=>(heightOf(b)??9e9)-(heightOf(a)??9e9));
-  return txs.slice(0,60).map(t=>{
+  const boards=new Set(leavesApi?.boardTxids?.() || []);
+  return txs.filter(t=>!boards.has(t.txid().toString())).slice(0,60).map(t=>{
     const txid=t.txid().toString();
     const delta=t.balance().toJSON();
     // The fee this transaction paid and in which asset (Sequentia's fee can be any priced asset):
@@ -12066,6 +12085,8 @@ function renderHistory(){
   else if(_snap && Array.isArray(_snap.hist)) rows=_snap.hist;
   else if(instant.length) rows=[];
   else { list.innerHTML=''; list.appendChild(el('div','muted','Syncing your history…')); _histCounts.seq=null; arrangeHistory(); return; }
+  const ownBoards=new Set(leavesApi?.boardTxids?.() || []);
+  rows=rows.filter(r=>!ownBoards.has(r.txid));
   list.innerHTML='';
   // Default mode: what is not in the balance yet shows here alone, as arriving (or coming back),
   // with when in words, true for its cause; a received row, or the deposit's own row on the chain,

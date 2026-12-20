@@ -61,7 +61,7 @@ function library () {
       case 'settle_first': if (L.pending > 0n) { L.live += L.pending; L.pending = 0n } return { settling: [], waiting: [], done: [], left: [], ready: true }
       case 'send_quote': return { fee: String(L.sendFee) }
       case 'send': L.live -= BigInt(a.amount) + L.sendFee; return { transfer: 't1' }
-      case 'sync': return {}
+      case 'sync': if (L.onSync) L.onSync(); return {}
       default: return []
     }
   }
@@ -344,4 +344,27 @@ test('coins of the asset a resting order holds in the tree are not money moved i
   const v = await api.bringIn(X, { final: true, want: 1_016_000n, need: 1_016_000n, since, until: since + 300_000 })
   assert.ok(v && v.boarded, 'moved in, not answered as moved: ' + JSON.stringify(v))
   assert.equal(lib.calls.filter((c) => c === 'board').length, 1)
+})
+
+for (const enough of [false, true]) test(`conflicting board catches up immediately, enough=${enough}`, async (t) => {
+  const { api, lib, C } = await mount(t)
+  lib.chain = 3_000_000n
+  lib.refuse = 'inputs already spent by another device'
+  lib.onSync = () => { lib.chain = 0n; lib.live = enough ? 2_000_000n : 0n }
+  const before = C.t
+  const result = await api.bringIn(X, { want: 1_000_000n, need: 1_000_000n, until: C.t + 300_000 })
+  assert.ok(lib.calls.includes('sync'))
+  assert.ok(C.t - before < 10_000)
+  if (enough) assert.deepEqual(result, { already: true })
+  else assert.ok(result.refused)
+})
+
+test('own board transaction IDs remain available for Activity filtering', async (t) => {
+  const { api, lib, C } = await mount(t)
+  lib.chain = 3_000_000n
+  await api.bringIn(X, { want: 1_000_000n, until: C.t + 300_000 })
+  assert.deepEqual(api.boardTxids(), ['ab'.repeat(32)])
+  const rows = new Function('wollet', 'seenConfirmed', 'leavesApi', fn('historyRows') + '; return historyRows()')(
+    { transactions: () => [{ txid: () => 'ab'.repeat(32) }] }, () => ({}), api)
+  assert.deepEqual(rows, [])
 })
