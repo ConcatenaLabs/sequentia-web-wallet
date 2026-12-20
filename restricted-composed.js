@@ -194,7 +194,7 @@ export async function composedAdvance (R, rec, E) {
     for (const t of rec.secondTries || []) {
       let st
       try { st = await Promise.resolve(R.status(t.txid)) } catch { return wait('a trade sent earlier is on its way', MOVE_POLL_MS) }
-      if (st === 'confirmed') {
+      if (st === 'final' || st === 'confirmed') {
         const one = step(secondId(rec))
         if (one) E.put({ ...one, txid: t.txid, ...(t.ticket ? { ticket: t.ticket } : {}), state: 'settled', settledAt: E.now(), error: null, chainState: st, missingSince: null })
         rec.second = secondId(rec); rec.state = 'settled'; rec.settledAt = E.now(); rec.viaHeld = false; rec.card = null; rec.why = null

@@ -450,7 +450,7 @@ export async function takeDvP (host, entry, { feeAsset, onTxid }) {
       const bad = checkSigned(tx, readTx(signed), offeredIdx)
       if (bad) { await c.fail('bad_terms', bad); throw refusal(bad) }
       sent = true
-      txid = await broadcast(policy, { ...body, tx: signed, broadcast: true, user_sigs: sm.user_sigs, expires_at: Number(sm.expires_at), expiry_sig: sm.expiry_sig }, tx.txid, onTxid)
+      txid = await broadcast(policy, { ...body, tx: signed, broadcast: true, user_sigs: sm.user_sigs, expires_at: Number(sm.expires_at), expiry_sig: sm.expiry_sig }, tx.txid, onTxid, side.offered)
     } else {
       const theirsSigned = readTx(sm.dvp_tx)
       if (theirsSigned.txid !== tx.txid) throw refusal('the maker signed another transaction')
@@ -466,7 +466,7 @@ export async function takeDvP (host, entry, { feeAsset, onTxid }) {
       const sigs = await host.signEnclave(signed, unsigned.inputs, sellerIns, mine)
       const es = await host.signDigest(expiryDigest(tx.txid, exp))
       sent = true
-      txid = await broadcast(policy, { ...body, tx: signed, broadcast: true, user_sigs: sigs, expires_at: exp, expiry_sig: es }, tx.txid, onTxid)
+      txid = await broadcast(policy, { ...body, tx: signed, broadcast: true, user_sigs: sigs, expires_at: exp, expiry_sig: es }, tx.txid, onTxid, side.offered)
     }
     await c.send({ type: 'dvp_done', settle_txid: txid }).catch(() => {})
     return { txid }
@@ -538,15 +538,15 @@ export async function takeGated (host, entry, { receive, feeAsset, onTxid }) {
   const signed = await host.signWallet(hex, inputs)
   const bad = checkSigned(tx, readTx(signed), inputs.map((_, i) => i).filter((i) => i > 0))
   if (bad) throw refusal(bad)
-  return { txid: await broadcast(policy, { ...body, tx: signed, broadcast: true }, tx.txid, onTxid) }
+  return { txid: await broadcast(policy, { ...body, tx: signed, broadcast: true }, tx.txid, onTxid, side.offered) }
 }
 
 // The trade sent through its policy server, which co-signs and broadcasts it. The trade's own txid
 // is told first (`onTxid`), so an answer that never arrives leaves the trade followed by it, never
 // called "nothing moved" while it is mined; an answer naming another transaction is not taken for
 // this trade's. -> the trade's txid.
-async function broadcast (policy, body, txid, onTxid) {
-  if (onTxid) { try { onTxid(txid) } catch {} }
+async function broadcast (policy, body, txid, onTxid, ownInputs) {
+  if (onTxid) { try { onTxid(txid, ownInputs?.map(({ txid, vout }) => ({ txid, vout }))) } catch {} }
   const r = await policy.cosign(body)
   const named = r && r.txid ? String(r.txid).toLowerCase() : ''
   if (!named) throw new Error(`the policy server named no transaction; the trade ${txid} is followed`)

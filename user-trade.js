@@ -1,3 +1,4 @@
+import { chainBackoff } from './trade-finality.js'
 // The user-mode composer's engine: one market trade, in one native step.
 //
 // The person names what they pay, what they get and how much they pay. The engine reads the
@@ -32,7 +33,8 @@
 //                                 fee, take(matched, { fee, onTxid }) -> { txid } (builds, signs and
 //                                 broadcasts the FILL at the fee shown; onTxid(txid) before the
 //                                 broadcast),
-//                                 status(txid) -> 'final' | 'confirmed' | 'pending' | 'unknown' }
+//                                 status(txid) -> 'final' | 'confirmed' | 'pending' | 'unknown',
+//                                 cancelled(txid, rec) -> optional proof our input is confirmed spent elsewhere }
 //   anchorDepth()              -> the Bitcoin blocks the operator waits for after a block is certified
 //                                 before a coin in it can be traded (the library's `info`
 //                                 `anchor_depth`), or null; optional: at 0 a coin not ready yet is
@@ -585,6 +587,13 @@ const TRADES_KEY = 'swk.usertrade'
 export const KEEP_ENDED = 200
 export const KEEP_BYTES = 1_000_000
 const ENDED_STATES = ['settled', 'returned', 'failed', 'undone']
+const needsChainCheck = (r, time = Date.now()) => time - (r?.settledAt || r?.at || 0) < 24 * 3600_000 && r?.state === 'settled' && !r.chainFinal && ['onchain-fill', 'restricted'].includes(r.source)
+// Shared with the composer's timer: an ended row may still need a finality check.
+export function tradeNeedsFollow (r, time = Date.now()) {
+  return !!r && (!ENDED_STATES.includes(r.state) || needsChainCheck(r, time) ||
+    !!(r.swap && !r.swapWatchDone && (r.state === 'settled' || (r.state === 'undone' && !r.undoneBack))))
+}
+
 // A composed purchase whose bitcoin step cannot be paid now says why, as any bitcoin purchase does.
 const FIRST_STEP_SAYS = ['no-funds', 'btc-moving', 'wallet-busy', 'too-small', 'part-ready', 'not-ready']
 // The library's states of a swap that settled and is dead: its coin coming home (`returning`), and
@@ -627,7 +636,12 @@ export function boundedRecords (list0, keep, bytes) {
   }
   return drop.size ? list.filter((_, i) => !drop.has(i)) : list
 }
-function lean (r) { const { before, beforeParts, ...rest } = r; return rest }
+function lean (r) {
+  const { before, beforeParts, ...rest } = r
+  // settleTargets retains the exact received leaf ids while the watch is active.
+  if (rest.state === 'settled' && rest.source === 'leaf-maker' && !rest.swap) rest.swapWatchDone = true
+  return rest
+}
 // How long a quote waits before it asks once more for firm terms that none gave.
 const FIRM_RETRY_MS = 3000
 // How long the sources are given to answer for firm terms, from the moment they are asked: every
@@ -1958,7 +1972,7 @@ export function createEngine (deps) {
         rec.order = choice.entry.id
         rec.fee = { asset: choice.fee.asset, atoms: String(choice.fee.atoms) }
         put(rec)
-        const r = await deps.onchain.take(choice.matched, { fee: choice.fee, onTxid: (txid) => { rec.txid = txid; put(rec) } })
+        const r = await deps.onchain.take(choice.matched, { fee: choice.fee, onTxid: (txid, ownInputs) => { rec.txid = txid; if (ownInputs) rec.ownInputs = ownInputs; put(rec) } })
         rec.txid = r.txid; rec.state = 'sent'; rec.sentAt = now()
         return put(rec)
       }
@@ -2292,6 +2306,10 @@ export function createEngine (deps) {
   }
 
   async function advanceOnce (rec) {
+    // Revalidate records saved by versions that treated a first block as final.
+    if (needsChainCheck(rec, now())) return rec.source === 'onchain-fill' ? advanceOnchain(rec)
+      : restrictedAdvance(deps.restricted, rec, put, { now, uncertainMs: UNCERTAIN_MS })
+    if (rec?.swap && (rec.state === 'settled' || (rec.state === 'undone' && !rec.undoneBack))) return watchSwap(rec)
     if (!rec || ['settled', 'returned', 'failed', 'undone'].includes(rec.state)) return rec
     // A trade waiting to be priced again moves on under a claim no other page of this wallet holds
     // at the same time (as a composed trade does), from its record as stored then: two tabs never
@@ -2336,20 +2354,17 @@ export function createEngine (deps) {
         const got = ((await run('coins')) || []).find((c) => !(rec.before || []).includes(c.leaf_id) && c.asset === rec.receiveAsset && c.state === 'live')
         if (got) { rec.state = 'sent'; rec.sentAt = now() } else notFound('not filled')
       } else if (rec.source === 'restricted') {
+        if (rec.txid) return restrictedAdvance(deps.restricted, rec, put, { now, uncertainMs: UNCERTAIN_MS })
         // A trade whose broadcast did not answer: it was made once the chain knows it. One whose page
         // closed while what it pays from was moving to the chain is followed while that move runs
         // (#697), up to RESTRICTED_MOVE_MOST_MS: it is never ended as not made meanwhile.
-        let st = 'unknown'
-        if (rec.txid) { try { st = await Promise.resolve(deps.restricted.status(rec.txid)) } catch { return rec } }
         const moving = !rec.txid && rec.movingSince && now() - rec.movingSince < RESTRICTED_MOVE_MOST_MS && deps.restricted.moving &&
           await Promise.resolve(deps.restricted.moving()).catch(() => true)
-        if (st !== 'unknown') { rec.state = 'sent'; rec.sentAt = now() } else if (moving) return rec
+        if (moving) return rec
         else { delete rec.movingSince; notFound('not made') }
       } else if (rec.source === 'onchain-fill') {
-        // A FILL whose broadcast did not answer: it is the wallet's once the node knows it.
-        let st = 'unknown'
-        if (rec.txid) { try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { return rec } }
-        if (st !== 'unknown') { rec.state = 'sent'; rec.sentAt = now() } else notFound('not broadcast')
+        if (rec.txid) return advanceOnchain(rec)
+        notFound('not broadcast')
       } else if (rec.source === 'btc-gateway' && rec.hash) {
         // Selling: a payment under the hash is the wallet's lock. Buying: a receive under it.
         const mine = rec.dir === 'sell' ? ((await run('lightning_payments')) || {})[rec.hash] : ((await run('lightning_receives')) || {})[rec.hash]
@@ -2367,17 +2382,21 @@ export function createEngine (deps) {
     return rec
   }
 
-  // A covenant order taken on the chain: Settled once its FILL is final. A FILL the chain never
-  // takes (another taker spent the order first, and the node dropped it) moved nothing: Returned
-  // once it has not been seen for UNCERTAIN_MS.
+  // A missing signed FILL can still be mined. Only a confirmed spend of our own
+  // input elsewhere (the optional cancelled hook) proves that it cannot trade.
   async function advanceOnchain (rec) {
+    if (rec.chainNextCheck > now()) return rec
     let st
-    try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { return rec }
+    try { st = await Promise.resolve(deps.onchain.status(rec.txid)) } catch { chainBackoff(rec, now()); return put(rec) }
+    if (rec.state === 'settled' && st === 'unknown') { rec.chainFinal = true; return put(rec) }
+    if (st === 'unknown') chainBackoff(rec, now())
+    else { delete rec.chainNextCheck; delete rec.chainRetries }
     rec.chainState = st
-    if (st === 'final') { rec.state = 'settled'; rec.settledAt = now() }
+    if (rec.state === 'settled' && st !== 'final') { rec.state = 'sent'; delete rec.settledAt }
+    if (st === 'final') { rec.state = 'settled'; rec.settledAt = now(); rec.chainFinal = true }
     else if (st === 'unknown') {
       if (rec.missingSince == null) rec.missingSince = now()
-      if (now() - rec.missingSince >= UNCERTAIN_MS) { rec.state = 'returned'; rec.error = 'the fill never reached the chain' }
+      if (deps.onchain.cancelled && await Promise.resolve(deps.onchain.cancelled(rec.txid, rec)).catch(() => false) === true) { rec.state = 'returned'; rec.returnedAt = now() }
     } else rec.missingSince = null
     return put(rec)
   }
@@ -2472,7 +2491,7 @@ export function createEngine (deps) {
         // A target that names its coin is that coin; otherwise the coin of its asset and value.
         const c = t.leaf_id ? all.find((x) => x.leaf_id === t.leaf_id)
           : all.find((x) => !used.has(x) && x.asset === t.asset && String(x.value) === String(t.value) && (x.state === 'live' || roundOf(x)))
-        if (c) used.add(c)
+        if (c) { used.add(c); if (rec.swap) t.leaf_id = c.leaf_id }
         const pid = roundOf(c)
         if (pid) { taken.push({ coin: c.leaf_id, participation: pid }); continue }
         if (c && c.state === 'live') { coins.push(c); targetOf.set(c.leaf_id, t); continue }
@@ -2548,6 +2567,8 @@ export function createEngine (deps) {
     await syncShared()
     const s = ((await run('swaps')) || []).find((x) => x.swap === rec.swap)
     rec.swapState = s && s.state
+    const undone = s && undoneOf(rec, s.state, s.return)
+    if (undone) return put(undone)
     if (s && s.state === 'cancelled') { rec.state = 'returned'; rec.returnedAt = now(); return put(rec) }
     if (s && s.state === 'accepted') {
       // The maker has not completed it: hand the acceptance over again (it may have missed it),
@@ -2570,6 +2591,8 @@ export function createEngine (deps) {
         try { await run('mailbox') } catch (e) { log('[user trade] mailbox:', e && e.message) }
         const s2 = ((await run('swaps')) || []).find((x) => x.swap === rec.swap)
         rec.swapState = s2 && s2.state
+        const undone = s2 && undoneOf(rec, s2.state, s2.return)
+        if (undone) return put(undone)
         if (!s2 || s2.state !== 'done') return put(rec)
         if ((await settleStep(rec)) === 'settled') { rec.state = 'settled'; rec.settledAt = now() }
         return put(rec)
@@ -2600,21 +2623,48 @@ export function createEngine (deps) {
     return put(rec)
   }
 
-  // Every open trade, moved on; every settled swap, and every undone one not home yet, looked at in
-  // the library's swaps: a swap dead after it settled is undone the moment the library says so
-  // (undoneOf), however long after, and says so again once what was paid is home.
+  // A released refresh removes the proceeds' exposure to the swap checkpoint.
+  // Missing coins or unavailable library data are not proof that a refresh completed.
+  async function swapRefreshed (rec) {
+    if (rec.swapWatchDone) return true
+    const received = rec.receiveAsset || rec.ticket?.receiveAsset
+    const targets = (rec.settleTargets || []).filter((t) => !received || t.asset === received)
+    if (!targets.length) return false
+    const coins = (await run('coins')) || []
+    const used = new Set()
+    for (const t of targets) {
+      const c = t.leaf_id && coins.find((c) => !used.has(c) && c.leaf_id === t.leaf_id)
+      if (!c) return false
+      used.add(c)
+      const pid = roundOf(c)
+      if (!pid || (await participation(pid))?.state !== 'released') return false
+    }
+    return true
+  }
+
+  async function watchSwap (rec) {
+    if (rec.swapWatchDone) return rec
+    if (rec.state === 'settled' && now() - (rec.settledAt || rec.at || 0) > 7 * 86400_000) { rec.swapWatchDone = true; return put(rec) }
+    try {
+      // Check the swap before retiring its watch, so a return in the same sync wins.
+      const s = ((await run('swaps')) || []).find((s) => s.swap === rec.swap)
+      if (!s && rec.state === 'settled') { rec.swapWatchDone = true; return put(rec) }
+      const undone = s && undoneOf(rec, s.state, s.return)
+      if (undone) return put(undone)
+      if (rec.state === 'settled' && (!(rec.settleTargets || []).some(t => t.leaf_id) || (s?.state === 'done' && await swapRefreshed(rec)))) {
+        rec.swapWatchDone = true
+        return put(rec)
+      }
+    } catch (e) { log('[user trade] swap watch:', e.message) }
+    return rec
+  }
+
+  // Follow open trades and exposed settled swaps, including after a reload.
   async function resume () {
     const out = []
     const all = records()
-    const watch = all.filter((r) => r.swap && (r.state === 'settled' || (r.state === 'undone' && !r.undoneBack)))
-    if (watch.length) {
-      let swaps = []
-      try { swaps = (await run('swaps')) || [] } catch (e) { log('[user trade] swaps:', e.message) }
-      const by = new Map(swaps.map((x) => [x.swap, x]))
-      for (const r of watch) { const x = by.get(r.swap); const u = x && undoneOf(r, x.state, x.return); if (u) out.push(put(u)) }
-    }
     for (const r of all) {
-      if (ENDED_STATES.includes(r.state)) continue
+      if (!tradeNeedsFollow(r, now())) continue
       try { out.push(await advance(r)) } catch (e) { log('[user trade] resume', r.id, e.message) }
     }
     return out

@@ -480,7 +480,11 @@ test('a trade on the chain called returned that then lands settles the purchase 
   assert.equal(h.takes.length, 1)
   const t1 = second(eng)[0].txid
   await eng.resume(); s.t += UNCERTAIN_MS + 1000; await eng.resume(); await eng.resume()
-  assert.equal(second(eng)[0].state, 'returned', 'the explorer never showed it: called returned')
+  assert.equal(second(eng)[0].state, 'sent', 'absence does not cancel a signed trade')
+  // Preserve coverage of records written by older versions, which falsely returned this try.
+  const old = eng.records().map((r) => r.id === second(eng)[0].id ? { ...r, state: 'returned' } : r)
+  s.store.setItem('swk.usertrade.default', JSON.stringify(old))
+  await eng.resume(); await eng.resume()
   // In the mempool at last: the trade waits for it, and takes nothing again.
   h.status[t1] = 'mempool'
   s.t += COMPOSED_RETRY_MS; await eng.resume(); await eng.resume()
@@ -507,7 +511,11 @@ test('a coin spent by something other than the trade\'s own tries still ends hol
   await moveAndTake(eng, s, h)
   const t1 = second(eng)[0].txid
   await eng.resume(); s.t += UNCERTAIN_MS + 1000; await eng.resume(); await eng.resume()
-  assert.equal(second(eng)[0].state, 'returned')
+  assert.equal(second(eng)[0].state, 'sent')
+  // An old persisted return still follows the legacy recovery path.
+  const old = eng.records().map((r) => r.id === second(eng)[0].id ? { ...r, state: 'returned' } : r)
+  s.store.setItem('swk.usertrade.default', JSON.stringify(old))
+  await eng.resume(); await eng.resume()
   // That try never lands (the explorer still does not know it); the coin is spent by something else.
   h.spent.add(s.offboards[0].txid); delete h.status[t1]
   s.t += COMPOSED_RETRY_MS; await eng.resume(); await eng.resume()
