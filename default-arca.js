@@ -1116,3 +1116,16 @@ export function causeWhen (cause, boardMin = 5, roundMin = 1) {
   if (cause === 'board') return DEFAULT_WORDS.boardWhen(boardMin)
   return roundMin <= 1 ? DEFAULT_WORDS.arrivingSoon : DEFAULT_WORDS.boardWhen(roundMin)
 }
+
+export function minimumPaymentWords(min, precision = 0, ticker = '') {
+  const n = BigInt(min), p = Math.max(0, Math.min(18, Number(precision) || 0));
+  const s = n.toString().padStart(p + 1, '0');
+  const amount = p ? s.slice(0, -p) + '.' + s.slice(-p) : s;
+  return "That's less than the least that can be sent in seconds (" + amount + (ticker ? ' ' + ticker : '') + "). Nothing was sent.";
+}
+
+export function minimumPaymentRefusal(info, asset, atoms, meta = {}) {
+  const a = info?.server_info?.assets?.find(a => a.asset === asset);
+  const min = (/^\d+$/.test(String(a?.min_leaf)) ? BigInt(a.min_leaf) : 0n);
+  return BigInt(atoms) < min ? minimumPaymentWords(min, meta.precision, meta.ticker) : null;
+}

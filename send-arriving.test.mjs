@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY, LeafError } from './leaves.js'
 import { settleWords } from './default-arca.js'
 import { putPending, stageWriter, dropPending, samePending } from './pending-sends.js'
-import { DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, addressRoute } from './default-arca.js'
+import { minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, addressRoute } from './default-arca.js'
 
 const X = '75'.repeat(32)
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
@@ -101,7 +101,7 @@ async function mount (t) {
 function page (leavesApi) {
   const modals = []
   const deps = { _livePendingIds: new Map(),
-    leavesApi, DEFAULT_WORDS, settleWords, putPending, stageWriter, dropPending, samePending, sendableNow, offboardOutcome, arrivalMinutes,
+    leavesApi, minimumPaymentRefusal, DEFAULT_WORDS, settleWords, putPending, stageWriter, dropPending, samePending, sendableNow, offboardOutcome, arrivalMinutes,
     devMode: () => false,
     assetMeta: () => ({ ticker: 'XT', precision: 8 }),
     parseAtoms: (s, p) => BigInt(Math.round(Number(s) * 10 ** p)),

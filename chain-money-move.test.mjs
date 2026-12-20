@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY } from './leaves.js'
-import { DEFAULT_WORDS, sendableNow, codeRoute, codeMost, boardMinutes, settleWords } from './default-arca.js'
+import { minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, boardMinutes, settleWords } from './default-arca.js'
 import { loadPending, putPending, dropPending, stageWriter, samePending, pendingSends, takePending } from './pending-sends.js'
 
 const X = '75'.repeat(32)
@@ -185,7 +185,7 @@ function page (leavesApi, at) {
   const modals = []
   const store = at.store || memStore()
   const deps = { _livePendingIds: new Map(),
-    leavesApi, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, settleWords,
+    leavesApi, minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, settleWords,
     putPending, dropPending, stageWriter, samePending, renderHistory: () => {},
     settleLine: () => DEFAULT_WORDS.settling, settleAhead: () => DEFAULT_WORDS.settling,
     devMode: () => false, isOampAsset: () => false,
