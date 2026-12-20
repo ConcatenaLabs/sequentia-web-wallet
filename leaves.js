@@ -1699,11 +1699,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
   function boardsKept () {
     try { return JSON.parse(ctx.store.getItem(tagged(BOARDS_KEY, tag())) || '{}') || {} } catch { return {} }
   }
+  const MAX_BOARD_TXIDS = 500
   function keepBoard (asset, rec) {
     // Keep Activity identities after the short-lived balance adjustment expires.
     if (rec && rec.txid) {
       const key = tagged(BOARDS_KEY + '.history', tag())
-      try { const ids = new Set(JSON.parse(ctx.store.getItem(key) || '[]')); ids.add(rec.txid); ctx.store.setItem(key, JSON.stringify([...ids])) } catch {}
+      try { const ids = new Set(JSON.parse(ctx.store.getItem(key) || '[]')); ids.delete(rec.txid); ids.add(rec.txid); ctx.store.setItem(key, JSON.stringify([...ids].slice(-MAX_BOARD_TXIDS))) } catch {}
     }
     const all = boardsKept()
     if (rec) all[asset] = rec; else delete all[asset]
@@ -1889,7 +1890,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
                 if (covered() || (!(big(need) > 0n) && after > pending)) return { already: true }
               }
               // Catch-up found too little to pay: end this attempt instead of restarting the countdown.
-              return v
+              if (!c2 || c2.onchain < rest() || c2.onchain === was) return v
             } else if (v) return v
           } finally { locks.delete(asset); done() }
         } else if (!c0 && !quiet && pending > 0n && !(big(want) > 0n)) {
@@ -3241,6 +3242,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     mode: () => walletMode(ctx.store, tag()),
     setMode: (m) => changeMode(m),
     isOpen: () => S.open && !S.starting && !S.restoring,
+    opening: () => !!(!S.stopped && !S.joinError && (S.starting || S.restoring || (!S.open && (joinedOperator(ctx.store, tag()) || (!dev() && pinned()))))),
     command,
     // A person's span of work (a trade's quote, its confirmation): the wallet's own upkeep waits
     // until it is over, not only while one of its commands runs.
@@ -3429,7 +3431,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       try { ids = JSON.parse(ctx.store.getItem(tagged(BOARDS_KEY + '.history', tag())) || '[]') } catch {}
       return [...new Set([...ids, ...Object.values(boardsKept()).map(b => b.txid).filter(Boolean)])]
     },
-    joinError: () => S.joinError || (S.error && S.error.what === 'open' ? S.error.e : null),
+    joinError: () => S.open ? null : S.joinError || (S.error && S.error.what === 'open' ? S.error.e : null),
     // `atoms` of an asset as the page's own reading of the chain shows them, less what a board just
     // made spent that the reading does not show spent yet (default-arca.js onchainLessBoards).
     onchainLessBoards: (hex, atoms) => {

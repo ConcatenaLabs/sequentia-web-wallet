@@ -368,3 +368,57 @@ test('own board transaction IDs remain available for Activity filtering', async 
     { transactions: () => [{ txid: () => 'ab'.repeat(32) }] }, () => ({}), api)
   assert.deepEqual(rows, [])
 })
+
+test('changed chain funds still sufficient retry after ten seconds', async (t) => {
+  const { api, lib, C } = await mount(t)
+  lib.chain = 3_000_000n
+  lib.refuse = 'inputs changed'
+  lib.onSync = () => { lib.chain = 2_000_000n; lib.refuse = null }
+  const before = C.t
+  const result = await api.bringIn(X, { want: 1_000_000n, need: 1_000_000n, until: C.t + 300_000 })
+  assert.ok(result.boarded)
+  assert.equal(lib.calls.filter(c => c === 'board_quote').length, 3)
+  assert.ok(C.t - before >= 10_000)
+})
+
+test('persisted boards retain the newest 500 and Activity filters snapshot rows', () => {
+  const src = readFileSync(new URL('./leaves.js', import.meta.url), 'utf8')
+  const part = src.slice(src.indexOf('  function boardsKept'), src.indexOf('  async function boardArrivals'))
+  const store = memStore()
+  const keep = new Function('ctx', 'tagged', 'tag', 'BOARDS_KEY', part + '; return keepBoard')(
+    { store }, (k,t)=>k+'.'+t, ()=> 't', 'boards')
+  for(let i=0;i<510;i++) keep(X,{txid:'tx'+i})
+  const ids=JSON.parse(store.getItem('boards.history.t'))
+  assert.equal(ids.length,500)
+  assert.equal(ids[0],'tx10')
+  assert.equal(ids.at(-1),'tx509')
+  const prefix=fn('renderHistory').split("  list.innerHTML='';\n  // Default mode:")[0]
+  const deps={renderBtcHistory:async()=>{},renderLnHistory:async()=>{},renderOampHistory(){},refreshOampHistory:async()=>{},refreshBtcArkHistory:async()=>{},
+    $:()=>({}),wollet:{},_scannedOnce:false,_snap:{hist:[{txid:'tx509'},{txid:'payment'}]},
+    instantHistoryRows:()=>[],leavesApi:{boardTxids:()=>ids}}
+  const rows=new Function(...Object.keys(deps),prefix+'; return rows; } return renderHistory()')(...Object.values(deps))
+  assert.deepEqual(rows,[{txid:'payment'}])
+})
+
+test('opening and join errors reflect readiness and stopped state', async (t) => {
+  const { api } = await mount(t)
+  api.state.error={what:'open',e:new Error('old failure')}
+  assert.equal(api.joinError(),null)
+  assert.equal(api.opening(),false)
+  api.state.starting=true
+  assert.equal(api.opening(),true)
+  api.state.starting=false
+  api.state.restoring=true
+  assert.equal(api.opening(),true)
+  api.state.restoring=false
+  api.state.open=false
+  assert.equal(api.opening(),true)
+  api.state.joinError=new Error('failed')
+  assert.equal(api.opening(),false)
+  api.state.joinError=null
+  api.stop()
+  assert.equal(api.opening(),false)
+  const unjoined=mountLeaves({store:memStore(),walletTag:()=> 'fresh',el:()=>({})},null,null)
+  assert.equal(unjoined.opening(),false)
+  unjoined.stop()
+})

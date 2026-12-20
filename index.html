@@ -11483,6 +11483,9 @@ function faucetArrived(data){
   const fs=$('faucetStatus'); if(fs){ fs.className='status ok'; fs.textContent=DEFAULT_WORDS.faucetReceived(w.what); }
 }
 async function requestFaucet(asset){
+  const startTag=walletTag(), startWallet=wollet;
+  const stale=()=>walletTag()!==startTag || !wollet || wollet!==startWallet;
+  if(stale()) return;
   const btns=[...document.querySelectorAll('#faucetBtns button')];
   btns.forEach(b=>b.disabled=true);
   $('faucetStatus').className='status'; $('faucetStatus').innerHTML='<span class="spin"></span>Requesting from the faucet…';
@@ -11494,7 +11497,8 @@ async function requestFaucet(asset){
   // not asked for the address instead; an explicit code refusal may use the address.
   if(!devMode()){
     const until=Date.now()+60_000;
-    while(!(leavesApi && leavesApi.isOpen())){
+    while(leavesApi && !leavesApi.isOpen() && leavesApi.opening()){
+      if(stale()) return;
       if(leavesApi && leavesApi.joinError && leavesApi.joinError()) break;
       if(Date.now()>=until){
         $('faucetStatus').className='status err';
@@ -11504,13 +11508,15 @@ async function requestFaucet(asset){
       await new Promise(resolve=>setTimeout(resolve,100));
     }
   }
+  if(stale()) return;
+  let codePaid=false;
   if(!devMode() && leavesApi && leavesApi.isOpen()){
     try{
       const asked=Date.now();
       let code, j, quick=true;
       for(;;){
         code=await leavesApi.receiveCode({quick});
-        try{ j=await askFaucetFor(asset?{request:code.text,asset}:{request:code.text}); break; }
+        try{ j=await askFaucetFor(asset?{request:code.text,asset}:{request:code.text}); codePaid=true; break; }
         catch(e){
           if(e.alreadyPaid || e.reason==='busy'){ $('faucetStatus').className='status err'; $('faucetStatus').textContent=e.message; markFaucet(); return; }
           if(quick && e.status===400){ leavesApi.forgetCode(code.owner); quick=false; continue; }
@@ -11532,7 +11538,8 @@ async function requestFaucet(asset){
       markFaucet();
       return;
     }catch(e){
-      if(!(e.status===400 || (leavesApi.joinError && leavesApi.joinError()))){
+      if(stale()) return;
+      if(codePaid || !(e.status===400 || (leavesApi.joinError && leavesApi.joinError()))){
         $('faucetStatus').className='status err'; $('faucetStatus').textContent='Faucet error: '+(e?.message??e);
         markFaucet(); return;
       }
