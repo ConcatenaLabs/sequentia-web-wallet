@@ -197,3 +197,15 @@ test('after a firm offer or an acceptance the coins are read again ahead of the 
   assert.equal(nextJob([{ id: 1, name: 'coins', first: true }], t + 1000, hold), 0)
   assert.equal(nextJob([{ id: 1, name: 'coins' }], t + 1000, hold), -1)
 })
+
+test('#652: a taken-back or completed cut cannot permanently block another reserve', () => {
+  const size = 100_000n
+  const live = [coin('g1', 1_000_000), coin('g2', 2_000_000)]
+  const at = 1_000_000
+  const gave = new Map([['g1', at]])
+  assert.equal(shapeFor([{ ...live[0], state: 'given' }, live[1]], 'G', size, gave, at), null)
+  assert.equal(shapeFor(live, 'G', size, gave, at + GIVE_UP_AGAIN_MS - 1), null)
+  assert.equal(shapeFor(live, 'G', size, gave, at + GIVE_UP_AGAIN_MS).leaf, 'g1')
+  assert.equal(shapeFor([live[1]], 'G', size, gave, at).leaf, 'g2')
+  assert.equal(shapeFor(live, 'G', size).leaf, 'g1', 'a live reserve without retry history is immediately eligible')
+})

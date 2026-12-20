@@ -245,3 +245,25 @@ test('a coin at the operator\'s depth limit quotes nothing, is not kept to keep 
   // Without the operator's limit or the hops, nothing changes.
   assert.equal(payableView(coins, hopsOf, null), coins)
 })
+
+test('#653/#659: consecutive offers and acceptance update quotes before any coin reread', async () => {
+  const { quotesFrom } = await import('./leaf-maker.mjs')
+  const coins = [coin('g1', G, 1000), coin('g2', G, 800), coin('g3', G, 600)]
+  const pairs = [{ give: G, want: U, rate_num: '1', rate_den: '1', min_give: '1' }]
+  const changes = []
+  const quote = () => {
+    const view = knownCoins(coins, changes, 10)
+    const room = roomNow(2000n, view, rates)
+    return quotesFrom(pairs, budgetedSpendable(spendableFrom(view, { plans: [] }), view, room, rates), new Map(), 0)
+  }
+  assert.equal(quote()[0].max_give, '1000')
+  changes.push({ at: 20, kind: 'offered', leaves: ['g1'], id: 's1' })
+  assert.equal(quote()[0].max_give, '800', 'the next firm can still use g2 during the priority reread')
+  changes.push({ at: 21, kind: 'offered', leaves: ['g2'], id: 's2' })
+  assert.deepEqual(quote(), [], 'two open offers reserve their full worth')
+  changes.push({ at: 22, kind: 'done', leaves: ['g1'], id: 's1', made: [{ asset: U, value: '900' }, { asset: G, value: '100' }] })
+  assert.deepEqual(quote(), [], 'acceptance does not restore spent room before the next pass')
+  const view = knownCoins(coins, changes, 10)
+  assert.equal(roomNow(2000n, view, rates), 200n)
+  assert.equal(coins[0].state, 'live', 'the periodic reading has not changed')
+})
