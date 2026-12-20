@@ -61,7 +61,7 @@ function library () {
       case 'settle_first': if (L.pending > 0n) { L.live += L.pending; L.pending = 0n } return { settling: [], waiting: [], done: [], left: [], ready: true }
       case 'send_quote': return { fee: String(L.sendFee) }
       case 'send': L.live -= BigInt(a.amount) + L.sendFee; return { transfer: 't1' }
-      case 'sync': return {}
+      case 'sync': if (L.onSync) L.onSync(); return {}
       default: return []
     }
   }
@@ -344,4 +344,81 @@ test('coins of the asset a resting order holds in the tree are not money moved i
   const v = await api.bringIn(X, { final: true, want: 1_016_000n, need: 1_016_000n, since, until: since + 300_000 })
   assert.ok(v && v.boarded, 'moved in, not answered as moved: ' + JSON.stringify(v))
   assert.equal(lib.calls.filter((c) => c === 'board').length, 1)
+})
+
+for (const enough of [false, true]) test(`conflicting board catches up immediately, enough=${enough}`, async (t) => {
+  const { api, lib, C } = await mount(t)
+  lib.chain = 3_000_000n
+  lib.refuse = 'inputs already spent by another device'
+  lib.onSync = () => { lib.chain = 0n; lib.live = enough ? 2_000_000n : 0n }
+  const before = C.t
+  const result = await api.bringIn(X, { want: 1_000_000n, need: 1_000_000n, until: C.t + 300_000 })
+  assert.ok(lib.calls.includes('sync'))
+  assert.ok(C.t - before < 10_000)
+  if (enough) assert.deepEqual(result, { already: true })
+  else assert.ok(result.refused)
+})
+
+test('own board transaction IDs remain available for Activity filtering', async (t) => {
+  const { api, lib, C } = await mount(t)
+  lib.chain = 3_000_000n
+  await api.bringIn(X, { want: 1_000_000n, until: C.t + 300_000 })
+  assert.deepEqual(api.boardTxids(), ['ab'.repeat(32)])
+  const rows = new Function('wollet', 'seenConfirmed', 'leavesApi', fn('historyRows') + '; return historyRows()')(
+    { transactions: () => [{ txid: () => 'ab'.repeat(32) }] }, () => ({}), api)
+  assert.deepEqual(rows, [])
+})
+
+test('changed chain funds still sufficient retry after ten seconds', async (t) => {
+  const { api, lib, C } = await mount(t)
+  lib.chain = 3_000_000n
+  lib.refuse = 'inputs changed'
+  lib.onSync = () => { lib.chain = 2_000_000n; lib.refuse = null }
+  const before = C.t
+  const result = await api.bringIn(X, { want: 1_000_000n, need: 1_000_000n, until: C.t + 300_000 })
+  assert.ok(result.boarded)
+  assert.equal(lib.calls.filter(c => c === 'board_quote').length, 3)
+  assert.ok(C.t - before >= 10_000)
+})
+
+test('persisted boards retain the newest 500 and Activity filters snapshot rows', () => {
+  const src = readFileSync(new URL('./leaves.js', import.meta.url), 'utf8')
+  const part = src.slice(src.indexOf('  function boardsKept'), src.indexOf('  async function boardArrivals'))
+  const store = memStore()
+  const keep = new Function('ctx', 'tagged', 'tag', 'BOARDS_KEY', part + '; return keepBoard')(
+    { store }, (k,t)=>k+'.'+t, ()=> 't', 'boards')
+  for(let i=0;i<510;i++) keep(X,{txid:'tx'+i})
+  const ids=JSON.parse(store.getItem('boards.history.t'))
+  assert.equal(ids.length,500)
+  assert.equal(ids[0],'tx10')
+  assert.equal(ids.at(-1),'tx509')
+  const prefix=fn('renderHistory').split("  list.innerHTML='';\n  // Default mode:")[0]
+  const deps={renderBtcHistory:async()=>{},renderLnHistory:async()=>{},renderOampHistory(){},refreshOampHistory:async()=>{},refreshBtcArkHistory:async()=>{},
+    $:()=>({}),wollet:{},_scannedOnce:false,_snap:{hist:[{txid:'tx509'},{txid:'payment'}]},
+    instantHistoryRows:()=>[],leavesApi:{boardTxids:()=>ids}}
+  const rows=new Function(...Object.keys(deps),prefix+'; return rows; } return renderHistory()')(...Object.values(deps))
+  assert.deepEqual(rows,[{txid:'payment'}])
+})
+
+test('opening and join errors reflect readiness and stopped state', async (t) => {
+  const { api } = await mount(t)
+  api.state.error={what:'open',e:new Error('old failure')}
+  assert.equal(api.joinError(),null)
+  assert.equal(api.opening(),false)
+  api.state.starting=true
+  assert.equal(api.opening(),true)
+  api.state.starting=false
+  api.state.restoring=true
+  assert.equal(api.opening(),true)
+  api.state.restoring=false
+  api.state.open=false
+  assert.equal(api.opening(),true)
+  api.state.joinError=new Error('failed')
+  assert.equal(api.opening(),false)
+  api.state.joinError=null
+  api.stop()
+  assert.equal(api.opening(),false)
+  const unjoined=mountLeaves({store:memStore(),walletTag:()=> 'fresh',el:()=>({})},null,null)
+  assert.equal(unjoined.opening(),false)
+  unjoined.stop()
 })
