@@ -359,3 +359,17 @@ test('an order placed while its page closed is matched on its asset, amount and 
   r = await run([{ ...lib[1], order: 'oPrice', terms: { ...lib[1].terms, rate_num: '3' } }])
   assert.deepEqual(Object.keys(r.db.orders), [])
 })
+
+test('site review calls the page fmtAmount at runtime', async () => {
+  const { readFileSync } = await import('node:fs')
+  const vm = await import('node:vm')
+  const html = readFileSync('index.html', 'utf8')
+  const ctx = vm.createContext({})
+  vm.runInContext(html.slice(html.indexOf('function fmtAtoms('), html.indexOf('// ---------- local asset labels')), ctx)
+  let calls = 0
+  const S = makeSiteOrders({ engine: fakeEngine(), leaves: fakeLeaves(), assetMeta: meta,
+    fmtAtoms: (a, d) => { calls++; return ctx.fmtAmount(a, d) }, store: mem(), tag: () => 't' })
+  const q = await S.quote({ type: 'market', base: B, quote: Q, side: 'buy', amount: '100000000' }, 'https://s/dex/')
+  assert.ok(calls > 0)
+  assert.ok(JSON.stringify(q.display).includes(ctx.fmtAmount(400000000000n, 8) + ' USDX'))
+})

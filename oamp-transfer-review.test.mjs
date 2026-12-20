@@ -100,6 +100,7 @@ function runReview ({
     POLICY_HEX: POLICY,
     oampAssets: { [ASSET]: { id: ASSET, ticker: 'BONDX', precision: 2, rules: { fee_convert_atoms: feeConvertAtoms } } },
     assetMeta: (k) => (k === 'oamp:' + ASSET || k === ASSET ? { ticker: 'BONDX', precision: 2 } : { ticker: 'tSEQ', precision: 8 }),
+    fmtInput: (a, p) => (Number(a) / 10 ** (p || 0)).toFixed(p || 0),
     fmtAtoms: (a, p) => (Number(a) / 10 ** (p || 0)).toFixed(p || 0),
     $: (id) => (id === 'sendErr' ? errEl : { textContent: '' }),
     oampFetch: async (path, opts) => {
@@ -334,6 +335,7 @@ test('Max send with fee_mode:convert deducts conversion fee in fillMax and passe
       leavesApi: null,
       sendFee: null,
       payCodeDestination: (s) => s,
+      fmtInput: (a, p) => (Number(a) / 10 ** (p || 0)).toFixed(p || 0),
       fmtAtoms: (a, p) => (Number(a) / 10 ** (p || 0)).toFixed(p || 0),
       plainErr: (e) => String((e && e.message) || e),
     }

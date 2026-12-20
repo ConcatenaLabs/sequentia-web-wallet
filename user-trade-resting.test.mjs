@@ -359,3 +359,62 @@ test('a fill refused while the other device\'s round is not final waits for the 
   assert.equal(r.state, 'sent', JSON.stringify(r))
   assert.equal(r.transfer, 'tr3')
 })
+
+for (const refusals of [1, 10]) {
+  test('spent order reprices in the same record, refusals=' + refusals, async () => {
+    const s = standIn()
+    const command = s.lib.command.bind(s.lib)
+    let attempts = 0
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'order_fill_resting' && ++attempts <= refusals) {
+        throw new Error("refused: order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded")
+      }
+      return command(cmd, a)
+    }
+    const eng = engineOf(s)
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    let r = await eng.confirm(q.choice, q.ticket)
+    const id = r.id
+    assert.equal(r.state, 'repricing')
+    assert.equal(s.coins[0].state, 'live')
+    for (let i = 0; i < 5 && r.state === 'repricing'; i++) r = await eng.advance(eng.records()[0])
+    assert.equal(r.id, id)
+    assert.equal(eng.records().length, 1)
+    assert.equal(attempts, refusals === 1 ? 2 : 3)
+    assert.equal(r.state, refusals === 1 ? 'sent' : 'returned')
+    if (refusals > 1) assert.equal(s.coins[0].state, 'live')
+  })
+}
+
+
+for (const message of ["unrelated filled or refunded", "order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded"]) {
+  test('unverified order error stays uncertain: ' + message, async () => {
+    const s = standIn(), command = s.lib.command.bind(s.lib)
+    let attempts = 0
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'order_fill_resting') { attempts++; throw new Error(message) }
+      return command(cmd, a)
+    }
+    const eng = engineOf(s)
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    const r = await eng.confirm(q.choice, q.ticket)
+    assert.equal(r.uncertain, true)
+    assert.equal(r.state, 'confirming')
+    await eng.confirm(q.choice, q.ticket, r)
+    assert.equal(attempts, 1)
+    assert.equal(eng.records().length, 1)
+  })
+}
+
+test('a non-order source cannot reprice on the order-spent refusal', async () => {
+  const s = standIn(), command = s.lib.command.bind(s.lib)
+  s.lib.command = (cmd, a) => {
+    if (cmd === 'coins') throw new Error("refused: order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded")
+    return command(cmd, a)
+  }
+  const eng = engineOf(s)
+  const choice = { source: 'leaf-maker', entry: { maker: 'https://m' }, offer: { swap: 's' },
+    terms: { gets: { value: '1', asset: Y } } }
+  await assert.rejects(eng.confirm(choice, { payAsset: X, receiveAsset: Y, amountIn: '1', amountOut: '1' }), /refused/)
+  assert.equal(eng.records()[0].state, 'failed')
+})

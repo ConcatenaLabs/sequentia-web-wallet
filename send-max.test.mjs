@@ -71,6 +71,7 @@ function run (k, w, extra = {}) {
     POLICY_HEX: T, POLICY: { h: T }, sendPrecision: () => 8, isOampAsset: () => false,
     parseAtoms: (s) => BigInt(Math.round(Number(s) * 1e8)),
     applyFee: (b) => b, applyFeeUnits: (b) => b, $: () => null, REF: 'USD', devMode: () => false,
+    fmtInput: (n) => (Number(n) / 1e8).toFixed(8),
     fmtAtoms: (n) => (Number(n) / 1e8).toFixed(8),
     assetAmountOf: (input) => input.value, ...extra,
   }

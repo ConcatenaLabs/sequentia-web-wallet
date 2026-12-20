@@ -1828,6 +1828,7 @@ export function createEngine (deps) {
   // fields the record carries from the start (a composed trade's step: `partOf`, and `id` for the
   // one record its trade on the chain keeps whatever its tries).
   async function confirm (choice, ticket, prior = null, extra = {}) {
+    if (prior && (prior.uncertain || prior.state === 'confirming')) return prior
     // What the wallet can pay changes with this trade: the next quote reads it afresh.
     holdings = null
     const id = prior ? prior.id : extra.id || `${now()}-${Math.random().toString(16).slice(2, 10)}`
@@ -2015,7 +2016,9 @@ export function createEngine (deps) {
       // what replaced it, so the trade is priced again into the same record under what was
       // accepted, as a maker's gone offer is (advanceGone, #710). A person does not know which kind
       // of offer was the best price, so all behave the same.
-      if (rec.state === 'confirming' && refused && spentElsewhere(e, rec.before) && ['leaf-resting', 'covenant-round', 'leaf-maker'].includes(choice.source)) {
+      const orderTaken = refused && ['leaf-resting', 'covenant-round'].includes(choice.source) &&
+        /^(?:refused: )?order \S+ is spent, in a block or in the node's mempool: it was filled or refunded$/.test(String(e.message || ''))
+      if (rec.state === 'confirming' && !rec.uncertain && (refused && spentElsewhere(e, rec.before) || orderTaken) && ['leaf-resting', 'covenant-round', 'leaf-maker'].includes(choice.source)) {
         drop(choice)
         rec.gave = [...(rec.gave || []), { ...(rec.order ? { order: rec.order } : { swap: rec.swap }), why: String(e.message || '').slice(0, 300), whose: 'taker' }]
         log('[user trade] a coin it paid from was spent elsewhere; pricing again:', rec.id)
