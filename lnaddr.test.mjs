@@ -84,7 +84,11 @@ test('reading a Lightning address', () => {
   assert.equal(metadataHash('caf\u00e9'), createHash('sha256').update('caf\u00e9', 'utf8').digest('hex'), 'UTF-8, not UTF-16 or Latin-1');
   assert.notEqual(metadataHash(JSON.stringify(JSON.parse(meta), null, 1)), metadataHash(meta));
   assert.equal(invoiceFitsMetadata({ descriptionHash: metadataHash(meta) }, meta), true);
-  assert.equal(invoiceFitsMetadata({ descriptionHash: null }, meta), true, 'a memo instead: taken');
+  assert.equal(invoiceFitsMetadata({ descriptionHash: null }, meta), true);
+  assert.equal(invoiceFitsMetadata({ descriptionHash: null }), true);
+  assert.equal(invoiceFitsMetadata({ descriptionHash: null }, undefined, { requireHash: true }), false);
+  assert.equal(invoiceFitsMetadata({ descriptionHash: metadataHash(meta) }), false);
+  assert.equal(invoiceFitsMetadata({ descriptionHash: null }, meta, { requireHash: true }), false);
   assert.equal(invoiceFitsMetadata({ descriptionHash: metadataHash('[]') }, meta), false);
 });
 
@@ -118,7 +122,7 @@ test('a name of ours resolves to its receive code, for any asset', async () => {
 });
 
 test('another service\'s address is paid in BTC over LNURL-pay, for exactly the amount', async () => {
-  const pr = fakeInvoice(21_000n);
+  const pr = fakeInvoice(21_000n, { dh: metadataHash('[]') });
   const seen = [];
   const fetch = table({
     'https://wallet.example/.well-known/lnurlp/bob': [200, { tag: 'payRequest', callback: 'https://wallet.example/cb/bob?x=1', minSendable: 1000, maxSendable: 100_000_000, metadata: '[]' }],
@@ -141,7 +145,7 @@ test('another service\'s address is paid in BTC over LNURL-pay, for exactly the 
   await assert.rejects(resolveLnAddress({ ...OURS, text: 'bob@wallet.example', asset: 'BTC', msat: 21_000n, fetch: wrong({ pr: 'garbage' }) }), /does not read/);
   await assert.rejects(resolveLnAddress({ ...OURS, text: 'bob@wallet.example', asset: 'BTC', msat: 21_000n, fetch: wrong({ status: 'ERROR', reason: 'Not today.' }) }), /^Error: Not today\.$/);
   // An invoice that commits to a description hash must commit to the metadata served, byte for
-  // byte; one with a memo instead is paid.
+  // byte; a memo-only invoice is also accepted by the payer.
   const META = '[["text/plain","Payment to bob@wallet.example"],["text/identifier","bob@wallet.example"]]';
   const served = (body) => table({
     'https://wallet.example/.well-known/lnurlp/bob': [200, { tag: 'payRequest', callback: 'https://wallet.example/cb/bob', minSendable: 1000, maxSendable: 100_000_000, metadata: META }],
@@ -150,7 +154,7 @@ test('another service\'s address is paid in BTC over LNURL-pay, for exactly the 
   const good = fakeInvoice(21_000n, { dh: metadataHash(META) });
   assert.equal(decodeBolt11(good).descriptionHash, metadataHash(META));
   assert.deepEqual(await resolveLnAddress({ ...OURS, text: 'bob@wallet.example', asset: 'BTC', msat: 21_000n, fetch: served({ pr: good }) }), { invoice: good });
-  assert.deepEqual(await resolveLnAddress({ ...OURS, text: 'bob@wallet.example', asset: 'BTC', msat: 21_000n, fetch: served({ pr: pr }) }), { invoice: pr }, 'a memo, no hash: paid');
+  assert.deepEqual(await resolveLnAddress({ ...OURS, text: 'bob@wallet.example', asset: 'BTC', msat: 21_000n, fetch: served({ pr: fakeInvoice(21_000n) }) }), { invoice: fakeInvoice(21_000n) });
   const respaced = JSON.stringify(JSON.parse(META), null, 1);
   for (const other of [metadataHash(respaced), metadataHash('[]'), '00'.repeat(32)]) {
     await assert.rejects(resolveLnAddress({ ...OURS, text: 'bob@wallet.example', asset: 'BTC', msat: 21_000n, fetch: served({ pr: fakeInvoice(21_000n, { dh: other }) }) }),

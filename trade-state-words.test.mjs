@@ -156,3 +156,12 @@ test('a round the library no longer lists still counts as settling, with or with
     assert.equal(tradeStateWord(r, T0 + 6 * min + SETTLE_LATE_MS + 1), USER_WORDS.receivedSlow, 'late, ' + JSON.stringify(st))
   }
 })
+
+test('a round joined at 9:50 keeps settling wording while its state is unread', () => {
+  const r = { source: 'leaf-maker', swapState: 'done', state: 'sent', at: T0, sentAt: T0,
+    settleMin: 6, settleSince: T0 + 590_000 }
+  assert.equal(tradeStateWord(r, T0 + 590_000), USER_WORDS.receivedWithin(6))
+  assert.equal(tradeStateWord(r, T0 + 605_000), USER_WORDS.receivedWithin(6))
+  r.settleState = ['pending']
+  assert.equal(tradeStateWord(r, T0 + 620_000), USER_WORDS.receivedWithin(6))
+})

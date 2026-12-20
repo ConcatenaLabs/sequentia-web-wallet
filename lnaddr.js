@@ -172,12 +172,10 @@ export function metadataHash (metadata) {
   return Array.from(sha256(new TextEncoder().encode(String(metadata))), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// Whether an invoice (decodeBolt11's reading) may be paid for this metadata: one that commits to a
-// description hash must commit to this metadata's; one carrying a memo instead is taken: LUD-06 no
-// longer asks payers to check the hash, many services' invoices carry none, and so do the invoices of
-// wallets made before names committed to theirs.
-export function invoiceFitsMetadata (d, metadata) {
-  return !d || d.descriptionHash == null || d.descriptionHash === metadataHash(metadata);
+// Payers accept memo-only invoices; any supplied hash must match the exact metadata.
+// Our service requires the hash commitment on invoices it serves.
+export function invoiceFitsMetadata (d, metadata, { requireHash = false } = {}) {
+  return !!d && (d.descriptionHash == null ? !requireHash : typeof metadata === 'string' && d.descriptionHash === metadataHash(metadata));
 }
 
 const OFFLINE_WORDS = "The recipient's wallet is offline. Try again when it is open.";
@@ -246,7 +244,7 @@ export async function resolveLnAddress ({ text, asset, msat = null, domain, base
   if (!d || !d.ok) throw new Error('The address answered with an invoice that does not read.');
   if (d.chain !== 'btc') throw new Error('The address answered with an invoice that is not for BTC.');
   if (d.amountMsat == null || BigInt(d.amountMsat) !== want) throw new Error('The address answered with an invoice for another amount.');
-  if (d.descriptionHash != null && (typeof p.metadata !== 'string' || !invoiceFitsMetadata(d, p.metadata))) throw new Error('The address answered with an invoice for something other than this payment.');
+  if (!invoiceFitsMetadata(d, p.metadata, { requireHash: false })) throw new Error('The address answered with an invoice for something other than this payment.');
   return { invoice: pr };
 }
 

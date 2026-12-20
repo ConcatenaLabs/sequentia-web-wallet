@@ -39,12 +39,16 @@
 // the same as one that finds a name, on both the Sequentia and the LNURL-pay routes, so walking
 // the names is as slow as the network limit. New names are limited per network too (ten at
 // once, then one every ten minutes), since every wallet registers one by itself. Every signature
-// the service checks (the signed `/mine` and every POST route; about 1 ms each) is paid for before
-// it is checked, from a per-network budget (240 at once, then 20 a second) that payers' lookups,
-// which check none, never touch: so a flood of signatures, good or forged, costs only the network
-// it comes from. A wallet's signed `/mine` counts besides against its key on its network (six at
-// once, then one every ten seconds), so its URL replayed from elsewhere never spends the wallet's
-// own budget, and against a per-network budget of its own, never against the payers' lookups. The
+// the service checks is paid for before verification. Unverified key/network pairs spend a
+// network budget (20 at once, then one a second) and a global budget (1000 / 200 a second).
+// Unknown networks group IPv6 at /32; verified pairs use /64. Verified pairs allow 20
+// requests at once, then two a second, under a separate global ceiling of 2000 / 400 a second.
+// Both paths also spend a network cap (240 / 20 a second, IPv6 /48). Stock code checks
+// spend that network cap and the known global ceiling after the request signature verifies.
+// All signature limits are configurable. Payers' lookups touch none of them.
+// Signed `/mine` for keys without names skips verification and uses only lookup budgets.
+// A wallet's signed `/mine` counts against its key on its network (six at once, then one every
+// ten seconds) and a separate network lookup budget. The
 // client's address is the one the proxy in front adds last to X-Forwarded-For when the request
 // comes from the loopback, else the socket's.
 //
@@ -78,17 +82,26 @@ export const NEW_BUSY = NAME_WORDS.newBusy;
 // while allowed (and then `cost` is taken).
 export function bucket ({ burst, everyMs, now = () => Date.now(), max = 50_000 }) {
   const m = new Map();
-  return function take (k, cost = 1) {
+  function take (k, cost = 1, commit = true) {
     const t = now();
     let b = m.get(k);
     if (!b) { if (m.size >= max) m.delete(m.keys().next().value); b = { n: burst, at: t }; m.set(k, b); }
     b.n = Math.min(burst, b.n + (t - b.at) / everyMs); b.at = t;
     if (b.n < cost) return false;
-    b.n -= cost; return true;
-  };
+    if (commit) b.n -= cost;
+    return true;
+  }
+  take.check = (k, cost = 1) => take(k, cost, false);
+  return take;
 }
-// The network a request comes from: an IPv4 /24 or an IPv6 /48.
-export function clientNet (req) {
+// Synchronous preflight makes multi-bucket deductions atomic.
+function takeAll (entries, cost = 1) {
+  if (!entries.every(([take, key]) => take.check(key, cost))) return false;
+  for (const [take, key] of entries) take(key, cost);
+  return true;
+}
+// IPv4 /24; IPv6 /48 for lookups, /32 for unknown budgets, /64 for pairs.
+export function clientNet (req, v6Bits = 48) {
   let ip = String((req.socket && req.socket.remoteAddress) || '');
   const loop = /^(127\.|::1$|::ffff:127\.)/.test(ip);
   const xff = req.headers && req.headers['x-forwarded-for'];
@@ -97,8 +110,10 @@ export function clientNet (req) {
   const v4 = /^(\d+)\.(\d+)\.(\d+)\.\d+$/.exec(ip);
   if (v4) return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
   if (ip.includes(':')) {
-    const [head] = ip.split('::'); const g = head.split(':').filter(Boolean);
-    return `${[...g, '0', '0', '0'].slice(0, 3).join(':')}::/48`;
+    const halves = ip.split('::'), head = halves[0].split(':').filter(Boolean);
+    const tail = (halves[1] || '').split(':').filter(Boolean);
+    const g = halves.length === 2 ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head;
+    return `${[...g, '0', '0', '0'].slice(0, v6Bits / 16).map((x) => parseInt(x, 16).toString(16)).join(':')}::/${v6Bits}`;
   }
   return ip || 'unknown';
 }
@@ -108,7 +123,9 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
   stockMax = 20, serveMarginS = 2 * 3600, nameBurst = 5, nameEveryMs = 30_000, netBurst = 20, netEveryMs = 6_000,
   newBurst = 10, newEveryMs = 10 * 60_000, idleStockS = 90 * 86400, seenEveryS = 86400, pruneEveryMs = 6 * 3600_000,
   pruneBatch = 100, pruneGapMs = 50, mineBurst = 6, mineEveryMs = 10_000, mineNetBurst = 120, mineNetEveryMs = 500,
-  sigBurst = 240, sigEveryMs = 50 } = {}) {
+  sigBurst = 240, sigEveryMs = 50, sigGlobalBurst = 1000, sigGlobalEveryMs = 5, sigKeyBurst = 20, sigKeyEveryMs = 500,
+  sigKnownBurst = 2000, sigKnownEveryMs = 2.5,
+  sigUnknownNetBurst = 20, sigUnknownNetEveryMs = 1000, verifiedPairMax = 50_000, verifiedPairMs = 10 * 60_000 } = {}) {
   if (!domain || !base) throw new Error('lnaddr needs a domain and a base URL');
   // name -> { pubkey, at, seen, stock?: [{ id, code, sig, until }], last?, served?: [id] }; `seen`: when
   // the wallet itself last spoke (to the day, so an open wallet's link does not write every wait).
@@ -134,11 +151,49 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
   // the budget of the network it comes from, never the wallet's own.
   const mineTake = bucket({ burst: mineBurst, everyMs: mineEveryMs, now });
   const mineNetTake = bucket({ burst: mineNetBurst, everyMs: mineNetEveryMs, now });
-  // Every signature checked (about 1 ms each) is paid for first, per network, whether it verifies
+  // Every signature checked (about 1 ms each) is paid for first, whether it verifies
   // or not: nobody makes the service verify without limit. Payers' lookups check none and never
-  // touch it. -> false when the network's budget is spent (the request is answered 429).
+  // touch it. Exhausted budgets answer 429 before verification.
   const sigNetTake = bucket({ burst: sigBurst, everyMs: sigEveryMs, now });
-  const sigTake = (req, n = 1) => sigNetTake(clientNet(req), n);
+  const sigGlobalTake = bucket({ burst: sigGlobalBurst, everyMs: sigGlobalEveryMs, now });
+  const sigKnownGlobalTake = bucket({ burst: sigKnownBurst, everyMs: sigKnownEveryMs, now });
+  const sigUnknownNetTake = bucket({ burst: sigUnknownNetBurst, everyMs: sigUnknownNetEveryMs, now });
+  // Only successful verification for a registered key admits a key/network pair. The bounded map also holds its
+  // bucket, so expiry or eviction drops both trust and budget state together.
+  const verifiedPairs = new Map();
+  const pairId = (req, pk) => `${pk} ${clientNet(req, 64)}`;
+  function knownPair (req, pk) {
+    const id = pairId(req, pk), p = verifiedPairs.get(id);
+    if (p && p.until > now() && store.nameOf(pk)) return p;
+    verifiedPairs.delete(id);
+    return null;
+  }
+  function rememberPair (req, pk) {
+    if (!store.nameOf(pk)) return;
+    const id = pairId(req, pk), p = knownPair(req, pk) || { n: sigKeyBurst, at: now() };
+    p.until = now() + verifiedPairMs;
+    verifiedPairs.delete(id);
+    if (verifiedPairs.size >= verifiedPairMax) verifiedPairs.delete(verifiedPairs.keys().next().value);
+    verifiedPairs.set(id, p);
+  }
+  function verifiedSig (req, pk, digest, sig) {
+    if (!verifySig(pk, digest, sig)) return false;
+    rememberPair(req, pk);
+    return true;
+  }
+  const sigTake = (req, pk, n = 1) => {
+    const p = knownPair(req, pk);
+    if (p) {
+      const t = now();
+      p.n = Math.min(sigKeyBurst, p.n + (t - p.at) / sigKeyEveryMs); p.at = t;
+      if (p.n < n) return false;
+      if (!takeAll([[sigNetTake, clientNet(req)], [sigKnownGlobalTake, 'known']], n)) return false;
+      p.n -= n;
+      return true;
+    }
+    const net = clientNet(req, 32);
+    return takeAll([[sigUnknownNetTake, net], [sigNetTake, clientNet(req)], [sigGlobalTake, 'unknown']], n);
+  };
   const sigBusy = (res) => fail(res, 429, BUSY, { code: 'busy' });
   const nowS = () => Math.floor(now() / 1000);
   // A name in use: held and not released. A released name stays its key's (a tombstone), so a payer
@@ -297,11 +352,12 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       const add = Array.isArray(b.add) ? b.add : null, drop = Array.isArray(b.drop) ? b.drop.map(String) : null;
       if (!add || !drop || add.length > stockMax || drop.length > 200) return fail(res, 400, 'add and drop are lists');
       for (const c of add) if (!c || typeof c.id !== 'string' || typeof c.code !== 'string' || typeof c.sig !== 'string') return fail(res, 400, 'each code is { id, code, sig }');
-      if (!sigTake(req)) return sigBusy(res);
-      if (!verifySig(rec.pubkey, signedDigest('stock', domain, n, b.ts, add.map((c) => c.id).join(','), drop.join(',')), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
+      if (!sigTake(req, rec.pubkey)) return sigBusy(res);
+      if (!verifiedSig(req, rec.pubkey, signedDigest('stock', domain, n, b.ts, add.map((c) => c.id).join(','), drop.join(',')), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
       // Each code: the name key's signature over it, its own id, a code the payer can read, and not one
-      // handed out before (a replayed message must not put a code back).
-      if (add.length && !sigTake(req, add.length)) return sigBusy(res);
+      // handed out before (a replayed message must not put a code back). The request already
+      // spent its per-pair token; batch verification additionally spends the global ceiling.
+      if (add.length && !takeAll([[sigNetTake, clientNet(req)], [sigKnownGlobalTake, 'known']], add.length)) return sigBusy(res);
       for (const c of add) {
         if (c.id !== codeId(c.code)) return fail(res, 400, 'a code\'s id is not its hash');
         if (!verifyCode(rec.pubkey, domain, n, c)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
@@ -332,8 +388,11 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       const ts = url.searchParams.get('ts'), sig = url.searchParams.get('sig');
       if (sig != null) {
         if (!freshTs(ts)) return fail(res, 400, "The wallet's clock is off; set it right and try again.", { code: 'clock' });
-        if (!sigTake(req)) return sigBusy(res);
-        if (!verifySig(pk, signedDigest('mine', domain, '-', pk, ts), sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
+        // A key with no name cannot have an active wait link; this public answer needs no signature CPU.
+        if (store.nameOf(pk)) {
+          if (!sigTake(req, pk)) return sigBusy(res);
+          if (!verifiedSig(req, pk, signedDigest('mine', domain, '-', pk, ts), sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
+        }
         const net = clientNet(req);
         if (!mineNetTake(net) || !mineTake(`${pk} ${net}`)) return fail(res, 429, BUSY, { code: 'busy' });
       } else if (!netTake(clientNet(req))) return fail(res, 429, BUSY, { code: 'busy' });
@@ -344,7 +403,7 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       const p = nameProblem(n); if (p) return fail(res, 400, p, { code: 'invalid' });
       if (!/^[0-9a-f]{64}$/.test(pk)) return fail(res, 400, 'pubkey is 32 bytes of hex');
       if (!freshTs(b.ts)) return fail(res, 400, "The wallet's clock is off; set it right and try again.", { code: 'clock' });
-      if (!sigTake(req)) return sigBusy(res);
+      if (!sigTake(req, pk)) return sigBusy(res);
       if (!verifySig(pk, signedDigest('register', domain, n, pk, b.ts), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
       // A name released by another key is still taken: it is never anyone else's.
       const had = store.get(n);
@@ -359,14 +418,15 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       else if (touch(had)) store.put(n, had);
       // A name taken by the key's own wallet: the person wants one again.
       store.undecline(pk);
+      rememberPair(req, pk);
       return send(res, 200, { ok: true, name: n, address: `${n}@${domain}` });
     },
     async release (req, res, b) {
       const n = b && b.name, rec = live(n);
       if (!rec) return fail(res, 404, 'No wallet goes by that name.');
       if (!freshTs(b.ts)) return fail(res, 400, "The wallet's clock is off; set it right and try again.", { code: 'clock' });
-      if (!sigTake(req)) return sigBusy(res);
-      if (!verifySig(rec.pubkey, signedDigest('release', domain, n, b.ts), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
+      if (!sigTake(req, rec.pubkey)) return sigBusy(res);
+      if (!verifiedSig(req, rec.pubkey, signedDigest('release', domain, n, b.ts), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
       tombstone(n, rec);
       // Removed by its person: no wallet of this key makes one again by itself, on any device.
       store.decline(rec.pubkey, nowS());
@@ -377,8 +437,8 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       const pk = String((b && b.pubkey) || '').toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(pk)) return fail(res, 400, 'pubkey is 32 bytes of hex');
       if (!freshTs(b.ts)) return fail(res, 400, "The wallet's clock is off; set it right and try again.", { code: 'clock' });
-      if (!sigTake(req)) return sigBusy(res);
-      if (!verifySig(pk, signedDigest('decline', domain, '-', pk, b.ts), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
+      if (!sigTake(req, pk)) return sigBusy(res);
+      if (!verifiedSig(req, pk, signedDigest('decline', domain, '-', pk, b.ts), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
       if (!store.declined(pk)) {
         // Each mark is a row: limited per network as new names are.
         if (!newTake(clientNet(req))) return fail(res, 429, NEW_BUSY, { code: 'busy' });
@@ -393,8 +453,8 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       if (!rec) return fail(res, 404, 'No wallet goes by that name.');
       if (!freshTs(b.ts)) return fail(res, 400, "The wallet's clock is off; set it right and try again.", { code: 'clock' });
       if (!/^[0-9]{1,16}$/.test(String(b.min_sat)) || !/^[0-9]{1,16}$/.test(String(b.max_sat))) return fail(res, 400, 'min_sat and max_sat are whole numbers');
-      if (!sigTake(req)) return sigBusy(res);
-      if (!verifySig(rec.pubkey, signedDigest('wait', domain, n, b.ts, b.min_sat, b.max_sat), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
+      if (!sigTake(req, rec.pubkey)) return sigBusy(res);
+      if (!verifiedSig(req, rec.pubkey, signedDigest('wait', domain, n, b.ts, b.min_sat, b.max_sat), b.sig)) return fail(res, 403, 'The signature does not verify.', { code: 'signature' });
       online.set(n, { seen: now(), min_sat: String(b.min_sat), max_sat: String(b.max_sat) });
       if (touch(rec)) store.put(n, rec);
       // Read when answered: payers may have taken codes meanwhile.
@@ -421,24 +481,24 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       if (!rec) return fail(res, 404, 'No wallet goes by that name.');
       const q = pending.get(n), entry = q && q.get(String(b.id || ''));
       if (!entry) return fail(res, 410, 'That request has ended.');
-      if (!sigTake(req)) return sigBusy(res);
+      if (!sigTake(req, rec.pubkey)) return sigBusy(res);
       let out;
       if (b.refused) {
-        if (!verifySig(rec.pubkey, signedDigest('refuse', domain, n, entry.id), b.sig)) return fail(res, 403, 'The signature does not verify.');
+        if (!verifiedSig(req, rec.pubkey, signedDigest('refuse', domain, n, entry.id), b.sig)) return fail(res, 403, 'The signature does not verify.');
         out = { refused: true };
       } else if (entry.kind === 'invoice') {
         const pr = String(b.pr || '');
-        if (!verifySig(rec.pubkey, signedDigest('invoice', domain, n, entry.id, pr), b.sig)) return fail(res, 403, 'The signature does not verify.');
+        if (!verifiedSig(req, rec.pubkey, signedDigest('invoice', domain, n, entry.id, pr), b.sig)) return fail(res, 403, 'The signature does not verify.');
         // The wallet's own answer, but not one a payer can pay as asked: the payer is told at once.
         const d = decodeBolt11(pr);
         const why = !d.ok || d.chain !== 'btc' ? 'not a Bitcoin invoice'
           : d.amountMsat == null || BigInt(d.amountMsat) !== entry.msat ? 'the invoice is not for the amount asked'
-          : !invoiceFitsMetadata(d, entry.metadata) ? 'the invoice commits to another description than the metadata served' : null;
+          : !invoiceFitsMetadata(d, entry.metadata, { requireHash: true }) ? 'the invoice commits to another description than the metadata served' : null;
         if (why) { clearTimeout(entry.timer); q.delete(entry.id); entry.resolve({ refused: true }); return fail(res, 400, why); }
         out = { pr };
       } else {
         const code = String(b.code || '');
-        if (!verifySig(rec.pubkey, signedDigest('code', domain, n, entry.id, code), b.sig)) return fail(res, 403, 'The signature does not verify.');
+        if (!verifiedSig(req, rec.pubkey, signedDigest('code', domain, n, entry.id, code), b.sig)) return fail(res, 403, 'The signature does not verify.');
         let pc = null; try { pc = readPayCode(code); } catch {}
         if (!pc || !pc.address) return fail(res, 400, 'not a receive code');
         out = { code, id: entry.id, sig: String(b.sig) };
@@ -479,5 +539,5 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
   }
 
   function close () { if (pruner) clearInterval(pruner); if (pruning) clearTimeout(pruning); if (store) store.close(); }
-  return { handle, store, broken: () => broken, isOnline, close, __test__: { pending, pruneIdle, pruneAll } };
+  return { handle, store, broken: () => broken, isOnline, close, __test__: { pending, pruneIdle, pruneAll, sigTake, knownPair } };
 }

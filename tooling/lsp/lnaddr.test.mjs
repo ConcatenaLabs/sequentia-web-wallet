@@ -190,10 +190,10 @@ test('end to end: a payer pays alice@ in an amount it chooses; the open wallet m
     mode = 'otherhash';
     assert.deepEqual((await get(`${p.body.callback}?amount=5000000`)).body, { status: 'ERROR', reason: "The recipient's wallet can't take this payment right now." });
     // An invoice with a memo and no hash (a wallet made before names committed to their metadata):
-    // handed on: payers that do not check the hash take it.
+    // refused because it lacks the metadata commitment (#857).
     mode = 'plain';
     const plain = await get(`${p.body.callback}?amount=5000000`);
-    assert.equal(decodeBolt11(plain.body.pr).descriptionHash, null);
+    assert.deepEqual(plain.body, { status: 'ERROR', reason: "The recipient's wallet can't take this payment right now." }, 'the service requires h even though external payer invoices may omit it');
     mode = 'good';
 
     // A request naming metadata other than the name's own: the wallet commits to nothing and refuses.
@@ -683,7 +683,7 @@ test('a wallet\'s own /mine, signed: a budget per key, apart from the payers\' l
     assert.equal((await get(`${s.base}/.well-known/lnurlp/heldname`)).status, 429);
     // Unsigned, or signed by another key, it is the payers' budget (spent now) or refused.
     assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${keys[1].pub}`)).status, 429);
-    const t = ts(), forged = `pubkey=${keys[1].pub}&ts=${t}&sig=${signWith(keys[2].priv, signedDigest('mine', DOMAIN, '-', keys[1].pub, t))}`;
+    const t = ts(), forged = `pubkey=${keys[0].pub}&ts=${t}&sig=${signWith(keys[2].priv, signedDigest('mine', DOMAIN, '-', keys[0].pub, t))}`;
     assert.equal((await get(`${s.base}/lnaddr/-/mine?${forged}`)).status, 403);
     assert.equal((await get(`${s.base}/lnaddr/-/mine?${signedMine(keys[1], t - 3600)}`)).status, 400);
   } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
@@ -822,4 +822,162 @@ for (const oldCount of [STOCK_SIZE, 19, 20]) test(`closed profile with ${oldCoun
     try { assert.equal((await get(`${restarted.base}/lnaddr/alice`)).body.id, replacements[1].id); }
     finally { await restarted.close(); }
   } finally { await s.close().catch(() => {}); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('unverified pairs share a global budget; verified pairs and public mine retain service', async () => {
+  const s = await serveAt({ cfg: { sigGlobalBurst: 2, sigGlobalEveryMs: 60_000, sigKeyBurst: 2, sigKeyEveryMs: 60_000 } });
+  const a = nameKey(PHRASE), b = nameKey(OTHER);
+  try {
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice'), '2001:db8:1::1'), 200);
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, { ...reg(b, 'bob'), sig: '1'.repeat(128) }, '2002:db8::1'), 403);
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(b)}`, '2003:db8::1'), 200);
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(a)}`, '2003:db8::1'), 429);
+    for (let i = 0; i < 2; i++) assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(a)}`, '2001:db8:1::2'), 200);
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(a)}`, '2001:db8:1::3'), 429);
+    assert.equal(await getFrom(`${s.base}/lnaddr/alice`, '2003:db8::1'), 200);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('#818: IPv6 signature checks share a canonical /32', async () => {
+  const { clientNet } = await import('./lnaddr.mjs');
+  const req = (ip) => ({ socket: { remoteAddress: ip } });
+  assert.equal(clientNet(req('2001:0db8:1::1'), 32), clientNet(req('2001:db8:ffff::2'), 32));
+  assert.notEqual(clientNet(req('2001:db8:1::1')), clientNet(req('2001:db8:2::1')));
+});
+
+test('unverified requests cannot spend another network’s verified pair budget', async () => {
+  const clock = Date.now(), t = Math.floor(clock / 1000);
+  const s = await serveAt({ cfg: { now: () => clock, holdMs: 1, sigUnknownNetBurst: 240, sigGlobalBurst: 600 } });
+  const a = nameKey(PHRASE), home = '203.0.113.1';
+  const wait = { name: 'alice', ts: t, min_sat: 1, max_sat: 2 };
+  try {
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice', t), home), 200);
+    for (let i = 0; i < 260; i++) {
+      assert.equal(await postFrom(`${s.base}/lnaddr/-/wait`, { ...wait, sig: '1'.repeat(128) }, '198.51.100.1'), i < 240 ? 403 : 429);
+    }
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/wait`, { ...wait, sig: signWith(a.priv, signedDigest('wait', DOMAIN, 'alice', t, 1, 2)) }, home), 200);
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(a, t)}`, home), 200);
+    // Naming a registered key from new networks still spends the global unknown-pair budget.
+    for (let i = 0; i < 360; i++) {
+      assert.equal(await postFrom(`${s.base}/lnaddr/-/wait`, { ...wait, sig: '1'.repeat(128) }, `10.${Math.floor(i / 256)}.${i % 256}.1`), i < 359 ? 403 : 429);
+    }
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(a, t)}`, home), 200);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('twelve unverified enrollment networks leave capacity for new wallets', async () => {
+  const clock = Date.now(), t = Math.floor(clock / 1000);
+  const s = await serveAt({ cfg: { now: () => clock, sigUnknownNetBurst: 10 } });
+  const a = nameKey(PHRASE);
+  try {
+    for (let net = 0; net < 12; net++) for (let i = 0; i < 11; i++) {
+      assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, { ...reg(a, 'alice', t), sig: '1'.repeat(128) }, `10.1.${net}.1`), i < 10 ? 403 : 429);
+    }
+    const home = '203.0.113.1';
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?pubkey=${a.pub}&ts=${t}&sig=invalid`, home), 200);
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice', t), home), 200);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('verified pair trust expires and is capped; known pairs share a global ceiling', async () => {
+  let clock = Date.now();
+  const s = await serveAt({ cfg: { now: () => clock, verifiedPairMax: 1, verifiedPairMs: 1000,
+    sigGlobalBurst: 2, sigGlobalEveryMs: 60_000, sigKnownBurst: 1, sigKnownEveryMs: 60_000 } });
+  const a = nameKey(PHRASE), t = Math.floor(clock / 1000);
+  const url = `${s.base}/lnaddr/-/mine?${signedMine(a, t)}`;
+  try {
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice', t), '10.1.1.1'), 200);
+    assert.equal(await getFrom(url, '10.1.2.1'), 200);
+    assert.equal(await getFrom(url, '10.1.1.1'), 429, 'evicted pair needs unknown capacity');
+    assert.equal(await getFrom(url, '10.1.2.1'), 200);
+    assert.equal(await getFrom(url, '10.1.2.1'), 429, 'known global ceiling');
+    clock += 1001;
+    assert.equal(await getFrom(url, '10.1.2.1'), 429, 'expired trust needs unknown capacity');
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('distinct verified pairs share the known signature ceiling', async () => {
+  const clock = Date.now(), t = Math.floor(clock / 1000);
+  const s = await serveAt({ cfg: { now: () => clock, sigKnownBurst: 1 } });
+  const a = nameKey(PHRASE), b = nameKey(OTHER);
+  try {
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice', t), '10.1.1.1'), 200);
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(b, 'bob', t), '10.1.2.1'), 200);
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(a, t)}`, '10.1.1.1'), 200);
+    assert.equal(await getFrom(`${s.base}/lnaddr/-/mine?${signedMine(b, t)}`, '10.1.2.1'), 429);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('default unknown budgets reserve capacity across networks', async () => {
+  const clock = Date.now(), s = await serveAt({ cfg: { now: () => clock } });
+  const req = ip => ({ socket: { remoteAddress: ip } });
+  try {
+    const { sigTake } = s.svc.__test__;
+    for (const ip of ['192.0.2.1', '198.51.100.1', '203.0.113.1']) {
+      assert.equal(sigTake(req(ip), 'unregistered', 20), true);
+      assert.equal(sigTake(req(ip), 'unregistered'), false);
+    }
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(nameKey(PHRASE), 'alice'), '10.1.1.1'), 200);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('pair admission requires successful registration; IPv6 pairs use /64', async () => {
+  const clock = Date.now(), t = Math.floor(clock / 1000);
+  const s = await serveAt({ cfg: { now: () => clock, holdMs: 1 } });
+  const a = nameKey(PHRASE), b = nameKey(OTHER), home = '2001:db8:1::1';
+  const req = ip => ({ socket: { remoteAddress: ip } });
+  try {
+    const { knownPair, sigTake } = s.svc.__test__;
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice', t), home), 200);
+    assert.ok(knownPair(req(home), a.pub));
+    assert.equal(knownPair(req('2001:db8:beef::1'), a.pub), null);
+    assert.equal(knownPair(req('2001:db8:1:1::1'), a.pub), null);
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(b, 'alice', t), '192.0.2.1'), 409);
+    assert.equal(knownPair(req('192.0.2.1'), b.pub), null);
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/decline`, { pubkey: b.pub, ts: t,
+      sig: signWith(b.priv, signedDigest('decline', DOMAIN, '-', b.pub, t)) }, '192.0.2.1'), 200);
+    assert.equal(knownPair(req('192.0.2.1'), b.pub), null);
+    assert.equal(sigTake(req('2001:db8:beef::1'), a.pub, 19), true);
+    assert.equal(sigTake(req('2001:db8:beef::1'), a.pub), false);
+    const wait = { name: 'alice', ts: t, min_sat: 1, max_sat: 2,
+      sig: signWith(a.priv, signedDigest('wait', DOMAIN, 'alice', t, 1, 2)) };
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/wait`, wait, home), 200);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('signature budget rejection does not partially deduct other buckets', async () => {
+  let clock = Date.now();
+  const s = await serveAt({ cfg: { now: () => clock, sigGlobalBurst: 1, sigGlobalEveryMs: 1000,
+    sigUnknownNetBurst: 1, sigUnknownNetEveryMs: 60_000, sigBurst: 2, sigEveryMs: 60_000,
+    sigKnownBurst: 1, sigKnownEveryMs: 1000 } });
+  const a = nameKey(PHRASE), req = ip => ({ socket: { remoteAddress: ip } });
+  try {
+    const { sigTake, knownPair } = s.svc.__test__;
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice'), '192.0.2.1'), 200);
+    assert.equal(sigTake(req('198.51.100.1'), 'new'), false, 'global rejection');
+    clock += 1000;
+    assert.equal(sigTake(req('198.51.100.1'), 'new'), true, 'unknown network token was preserved');
+    assert.equal(sigTake(req('192.0.2.1'), a.pub), true);
+    const before = knownPair(req('192.0.2.1'), a.pub).n;
+    assert.equal(sigTake(req('192.0.2.1'), a.pub), false, 'known network cap');
+    assert.equal(knownPair(req('192.0.2.1'), a.pub).n, before, 'pair token was preserved');
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('known global rejection preserves network and pair tokens', async () => {
+  let clock = Date.now();
+  const s = await serveAt({ cfg: { now: () => clock, sigKnownBurst: 1, sigKnownEveryMs: 1000,
+    sigBurst: 2, sigEveryMs: 60_000 } });
+  const a = nameKey(PHRASE), b = nameKey(OTHER), req = ip => ({ socket: { remoteAddress: ip } });
+  try {
+    const { sigTake, knownPair } = s.svc.__test__;
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(a, 'alice'), '192.0.2.1'), 200);
+    assert.equal(await postFrom(`${s.base}/lnaddr/-/register`, reg(b, 'bobby'), '198.51.100.1'), 200);
+    assert.equal(sigTake(req('192.0.2.1'), a.pub), true);
+    const before = knownPair(req('198.51.100.1'), b.pub).n;
+    assert.equal(sigTake(req('198.51.100.1'), b.pub), false);
+    assert.equal(knownPair(req('198.51.100.1'), b.pub).n, before);
+    clock += 1000;
+    assert.equal(sigTake(req('198.51.100.1'), b.pub), true);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
 });
