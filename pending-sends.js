@@ -32,18 +32,28 @@ function save (store, tag, list) {
   try { if (list.length) store.setItem(keyOf(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(keyOf(tag)); else store.setItem(keyOf(tag), '[]') } catch {}
 }
 export function putPending (store, tag, rec) {
-  const list = pendingSends(store, tag).filter((r) => r.id !== rec.id)
-  list.push(rec)
-  save(store, tag, list)
-  return rec
+  const snapshot = { ...rec }
+  const cache = () => {
+    const list = pendingSends(store, tag).filter((r) => r.id !== snapshot.id)
+    list.push(snapshot)
+    save(store, tag, list)
+  }
+  // Without IDB preserve the legacy synchronous cache. With IDB, Activity must not see
+  // the new stage before its durable commit, even if another event renders the page.
+  let available = false
+  try { available = !!globalThis.indexedDB } catch {}
+  if (!available) cache()
+  const entry = { ...snapshot, key: keyOf(tag) + ':' + rec.id, tag }
+  return durable('readwrite', (os) => os.put(entry)).then(() => { if (available) cache(); return rec })
 }
 export function dropPending (store, tag, id) {
   save(store, tag, pendingSends(store, tag).filter((r) => r.id !== id))
+  return durable('readwrite', (os) => os.delete(keyOf(tag) + ':' + id))
 }
 // The stage hook leaves.js calls (payCode / offboard `stage`): writes each stage of `rec` down
 // before the library is asked, so a page that closes then finds it as it was.
 export function stageWriter (store, tag, rec) {
-  return (stage) => { rec.state = stage; putPending(store, tag, rec) }
+  return (stage) => { rec.state = stage; return putPending(store, tag, rec) }
 }
 // What a page that opens does with the records it finds, at `nowMs`: the ones it asks again
 // (`resume`, kept in the store until they end), and the ones it drops (`dropped`, each with why:
@@ -57,6 +67,7 @@ export function takePending (store, tag, nowMs = Date.now()) {
     else dropped.push({ ...r, why: 'asking' })
   }
   save(store, tag, resume)
+  for (const d of dropped) dropPending(store, tag, d.id)
   for (const d of dropped) noteEnd(store, tag, d, d.why === 'asking' ? 'unknown' : 'lapsed', nowMs)
   return { resume, dropped }
 }
@@ -80,4 +91,45 @@ export function noteEnd (store, tag, rec, why, nowMs = Date.now()) {
 export function markEndTold (store, tag, id) {
   const list = pendingEnds(store, tag).filter((e) => e.id !== id)
   try { if (list.length) store.setItem(endsKey(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(endsKey(tag)); else store.setItem(endsKey(tag), '[]') } catch {}
+}
+
+// Resolve only on transaction completion: request success precedes the durable commit.
+let transactions = Promise.resolve()
+function durable (mode, action) {
+  const next = transactions.then(() => transact(mode, action))
+  transactions = next.catch(() => {})
+  return next
+}
+async function transact (mode, action) {
+  let db
+  try {
+    if (!globalThis.indexedDB) return
+    db = await new Promise((resolve, reject) => {
+      const r = indexedDB.open('swk.pendingSends', 1)
+      r.onupgradeneeded = () => r.result.createObjectStore('sends', { keyPath: 'key' })
+      r.onsuccess = () => resolve(r.result)
+      r.onerror = () => reject(r.error)
+    })
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('sends', mode, { durability: 'strict' })
+      let value
+      tx.oncomplete = () => resolve(value)
+      tx.onabort = tx.onerror = () => reject(tx.error)
+      const request = action(tx.objectStore('sends'))
+      if (request) request.onsuccess = () => { value = request.result }
+    })
+  } catch { /* Restricted storage: retain the legacy localStorage copy. */ }
+  finally { if (db) db.close() }
+}
+
+export async function loadPending (store, tag) {
+  const disk = await durable('readonly', (os) => os.getAll())
+  const merged = new Map(pendingSends(store, tag).map((r) => [r.id, r]))
+  for (const { key, tag: wallet, ...rec } of disk || []) {
+    if (wallet === tag) merged.set(rec.id, rec)
+  }
+  const list = [...merged.values()]
+  save(store, tag, list)
+  await Promise.all(list.map((rec) => putPending(store, tag, rec)))
+  return list
 }

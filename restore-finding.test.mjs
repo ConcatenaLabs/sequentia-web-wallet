@@ -199,7 +199,7 @@ test('#365: a restore refused for another reason ends the finding: the wallet op
   } finally { api.stop() }
 })
 
-test('a restore that leaves the watchtowers\' deposits owed has them made at once, and the wallet opens without waiting for them', async () => {
+test('a restore that leaves the watchtowers\' deposits owed defers them until idle after opening', async () => {
   const w = slowRestoreWorker()
   const post = w.postMessage
   let releaseDeposits
@@ -213,9 +213,15 @@ test('a restore that leaves the watchtowers\' deposits owed has them made at onc
   const api = mountWith(w)
   try {
     const started = api.start()
+    await started
+    assert.equal(w.posted.some(m => m.args?.command === 'deposits'), false)
+    await until(() => api.state.upkeepLater)
+    api.state.openedAt = 0
+    await api.hold(async () => {})
+    api.state.lastAsked = 0
     await until(() => w.posted.some((m) => m.args && m.args.command === 'deposits'))
     const cmds = w.posted.filter((m) => m.op === 'run').map((m) => m.args.command)
-    assert.equal(cmds[cmds.indexOf('restore') + 1], 'deposits', 'the deposits are asked right after the restore: ' + cmds.join(','))
+    assert.ok(cmds.indexOf('balance') < cmds.indexOf('deposits'))
     assert.equal(api.isOpen(), true, 'open while the deposits are being made')
     releaseDeposits()
     await started
@@ -256,4 +262,45 @@ test('#694: a restore that runs long says so as it goes, and one far past any hi
     assert.equal(api.restoreSlow(), null)
     assert.equal(api.isOpen(), true, 'it still opens once the restore returns')
   } finally { api.stop && api.stop() }
+})
+
+test('#767 serialized worker: restored coins and immediate reads precede slow deposits', async () => {
+  const base = slowRestoreWorker(), w = {}, order = []
+  let fifo = Promise.resolve(), releaseDeposits
+  const slow = new Promise(r => { releaseDeposits = r })
+  w.postMessage = m => {
+    fifo = fifo.then(async () => {
+      const c = m.args?.command
+      order.push(c || m.op)
+      if (c === 'deposits') await slow // models an arbitrarily slow synchronous network call
+      await new Promise(resolve => {
+        base.onmessage = event => {
+          if (c === 'restore') event.data.value.result.deposits = { owed: true }
+          w.onmessage(event); resolve()
+        }
+        base.postMessage(m)
+      })
+    })
+  }
+  base.release()
+  let now = Date.now()
+  const api = mountLeaves({ makeWorker: () => w, store: memStore(), walletTag: () => 'fifo', mnemonic: () => 'abandon', el: () => ({}), now: () => now,
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }), serverInfo: async () => ({ operator: OP }), tickMs: 3_600_000 }, null, null)
+  try {
+    await api.start()
+    await api.hold(async () => { await api.pay('limit'); await api.pay('coins') })
+    assert.equal(order.includes('deposits'), false)
+    assert.ok(order.indexOf('instant_limit') < order.indexOf('set_default_watchtowers'))
+    assert.ok(order.indexOf('set_default_watchtowers') < order.indexOf('balance'))
+    assert.ok(order.includes('balance'))
+    assert.ok(order.includes('coins'))
+    await until(() => api.state.upkeepLater)
+    now += 60_000
+    // Releasing a user hold wakes deferred upkeep, without a real 20-second wait.
+    await api.hold(async () => {})
+    now += 60_000
+    for (let i = 0; i < 100 && !order.includes('deposits'); i++) await new Promise(r => setTimeout(r, 5))
+    assert.ok(order.includes('deposits'))
+    assert.equal(order.filter(c => c === 'deposits').length, 1)
+  } finally { releaseDeposits(); api.stop() }
 })

@@ -1942,7 +1942,7 @@ import { mountBtcArk, arkConfig, BTC_WORDS, splitPay, heldBesideBoard, boardSeen
 import { dueNow, markRaised, raiseRate, btcChildPlan, SPEED_WORDS } from './speed-up.js';
 import { createEngine as createUserTrade, tradeStateWord, USER_WORDS } from './user-trade.js';
 import { noteArrival, noteSent, instantLog, instantRows, addressPayments, setStages, untoldEnds, markTold, pendingOut } from './instant-history.js';
-import { putPending, dropPending, stageWriter, takePending, pendingSends, samePending, pendingEnds, noteEnd, markEndTold } from './pending-sends.js';
+import { loadPending, putPending, dropPending, stageWriter, takePending, pendingSends, samePending, pendingEnds, noteEnd, markEndTold } from './pending-sends.js';
 import { arkMovementRows, keptMovements } from './btc-ark-history.js';
 import { makeUserOnchain } from './user-onchain.js';
 import { hostedBtcLightning } from './btc-lightning.js';
@@ -3047,7 +3047,7 @@ function settleLine(){
 // it ends.
 function sendStage(rec){
   const w = stageWriter(localStorage, walletTag(), rec);
-  return (x)=>{ w(x); try{ renderHistory(); }catch{} };
+  return async (x)=>{ await w(x); try{ renderHistory(); }catch{} };
 }
 function sendEnded(rec){ try{ dropPending(localStorage, walletTag(), rec.id); }catch{} try{ renderHistory(); }catch{} }
 // The review of a payment the same as one still on its way (written down, not ended): said, since
@@ -3222,6 +3222,10 @@ async function treeSendReview(r, onDone, note){
   try{ leavesApi.holdReads(120_000); }catch{}
   { const no=m.querySelector('button.ghost'); if(no){ const was=no.onclick; no.onclick=(e)=>{ try{ leavesApi.holdReads(0); }catch{} return was && was.call(no, e); }; } }
   ok.onclick=async()=>{
+    ok.disabled=true;
+    const rec = { id: 'code-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'code', asset: r.asset, atoms: String(atoms), to: r.addr.trim(), at: Date.now(),
+        state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
+    await putPending(localStorage, walletTag(), rec);
     ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>' + DEFAULT_WORDS.sending;
     const t0=performance.now();
     try{
@@ -3237,13 +3241,12 @@ async function treeSendReview(r, onDone, note){
       // Written down while it waits, so a page closed meanwhile makes it when the wallet is next open
       // (a payment moved in first, as 'moving' with the fee bound shown: resumeSends moves it in and
       // pays it within that bound, or not at all).
-      const rec = { id: 'code-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'code', asset: r.asset, atoms: String(atoms), to: r.addr.trim(), at: Date.now(),
-        state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
+
       if(bring){
         const since = Date.now();
         bringBy = since + bringM*60_000;
         st.innerHTML='<span class="spin"></span>' + esc(settleWords(bringBy, bringM));
-        try{ putPending(localStorage, walletTag(), rec); renderHistory(); }catch{}
+        try{ await putPending(localStorage, walletTag(), rec); renderHistory(); }catch{}
         // What is on the chain is moved in first, for as long as the words say and no longer, and
         // until it is final; the payment is then quoted, and goes only within the fee shown. Nothing
         // moved in: nothing sent, said so.
@@ -3393,6 +3396,10 @@ async function offboardReview(r, onDone){
   { const same = sameOnItsWay(r.asset, atoms, address); if(same){ const line=el('p','sub', same); m.querySelector('.card').insertBefore(line, m.querySelector('.card .row')); } }
   ok.textContent = DEFAULT_WORDS.send;
   ok.onclick=async()=>{
+    ok.disabled=true;
+    const rec = { id: 'address-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'address', asset: r.asset, atoms: String(atoms), to: address,
+      ...(q ? { shown: q } : {}), at: Date.now(), state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
+    await putPending(localStorage, walletTag(), rec);
     ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>' + DEFAULT_WORDS.sending;
     // While what it needs settles first, the wait says so.
     let moving = bring;
@@ -3400,13 +3407,12 @@ async function offboardReview(r, onDone){
     // Written down while it waits, so a page closed meanwhile makes it when the wallet is next open
     // (moved in first: as 'moving', with the fee bound shown; resumeSends moves it in and makes it
     // within that bound, or not at all).
-    const rec = { id: 'address-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'address', asset: r.asset, atoms: String(atoms), to: address,
-      ...(q ? { shown: q } : {}), at: Date.now(), state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
+
     if(bring){
       // An offboard is made only from final coins: the move in is waited for until it is, as long as
       // the words say and no longer; then quoted, and made only within the fee shown.
       const since = Date.now();
-      try{ putPending(localStorage, walletTag(), rec); renderHistory(); }catch{}
+      try{ await putPending(localStorage, walletTag(), rec); renderHistory(); }catch{}
       const got = await movedInWithin(rec, since);
       moving = false;
       const stopped = (words)=>{ clearInterval(tell); sendEnded(rec); st.className='status err'; st.textContent=words; ok.disabled=false; };
@@ -3461,7 +3467,7 @@ async function resumeSends(){
   if(_sendsResumed) return;
   _sendsResumed = true;
   const tag = walletTag();
-  let got; try{ got = takePending(localStorage, tag); }catch{ return; }
+  let got; try{ await loadPending(localStorage, tag); got = takePending(localStorage, tag); }catch{ return; }
   for(const d of got.dropped) console.log('[send] not asked again (' + d.why + '):', d.kind, String(d.asset).slice(0, 8), d.atoms);
   if(got.dropped.length){ try{ renderBalance(); }catch{} }
   try{ renderHistory(); }catch{}

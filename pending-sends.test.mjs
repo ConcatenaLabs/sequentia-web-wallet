@@ -130,3 +130,53 @@ test('the address review counts the settle and the whole way after it (W2), and 
   const leaves = readFileSync(new URL('./leaves.js', import.meta.url), 'utf8')
   assert.equal((leaves.match(/message: DEFAULT_WORDS\.settleGaveUp/g) || []).length, 2, 'past the tries and past the longest wait, in words')
 })
+
+test('#747 strict commits gate stage painting; hydrate, deduplicate and delete both stores', async () => {
+  const { loadPending } = await import('./pending-sends.js')
+  const old = globalThis.indexedDB, rows = new Map(), commits = []
+  globalThis.indexedDB = { open() {
+    const request = {}
+    queueMicrotask(() => {
+      request.result = { close() {}, transaction(name, mode, options) {
+        assert.equal(options.durability, 'strict')
+        const tx = { objectStore() { return {
+          put(rec) { const copy = structuredClone(rec); commits.push(() => { rows.set(copy.key, copy); tx.oncomplete() }); return {} },
+          delete(key) { commits.push(() => { rows.delete(key); tx.oncomplete() }); return {} },
+          getAll() { const r = {}; commits.push(() => { r.result = [...rows.values()]; r.onsuccess(); tx.oncomplete() }); return r }
+        } } }
+        return tx
+      } }
+      request.onsuccess()
+    }); return request
+  } }
+  const flush = async () => { for (let i = 0; i < 60; i++) { await Promise.resolve(); while(commits.length) commits.shift()() } }
+  try {
+    const store = memStore(), rec = { id: 'a', state: 'waiting', at: Date.now() }
+    let painted = false
+    const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+    const source = html.slice(html.indexOf('function sendStage(rec)'), html.indexOf('function sendEnded(rec)'))
+    const sendStage = new Function('stageWriter', 'localStorage', 'walletTag', 'renderHistory', source + '; return sendStage')(stageWriter, store, () => 't', () => { painted = true })
+    const writing = sendStage(rec)('waiting')
+    for(let i=0;i<10;i++) await Promise.resolve()
+    assert.equal(painted, false)
+    assert.deepEqual(pendingSends(store, 't'), [], 'Activity cannot see an uncommitted stage')
+    await flush(); await writing
+    assert.equal(painted, true)
+    const fresh = memStore()
+    fresh.setItem('swk.leaves.pendingSends.t', JSON.stringify([{ ...rec, id: 'legacy' }]))
+    const loading = loadPending(fresh, 't'); await flush(); await loading
+    assert.equal(pendingSends(fresh, 't').length, 2)
+    const again = loadPending(fresh, 't'); await flush(); await again
+    assert.equal(pendingSends(fresh, 't').length, 2)
+    const dropping = dropPending(fresh, 't', 'a'); await flush(); await dropping
+    assert.equal(rows.size, 1); assert.deepEqual(pendingSends(fresh, 't').map(r => r.id), ['legacy'])
+    const legacyDrop = dropPending(fresh, 't', 'legacy'); await flush(); await legacyDrop
+    assert.equal(rows.size, 0)
+    globalThis.indexedDB = { open() { throw Error('restricted') } }
+    await putPending(fresh, 't', rec)
+    assert.equal((await loadPending(fresh, 't')).length, 1)
+    delete globalThis.indexedDB
+    await dropPending(fresh, 't', 'a')
+    assert.deepEqual(await loadPending(fresh, 't'), [])
+  } finally { globalThis.indexedDB = old }
+})

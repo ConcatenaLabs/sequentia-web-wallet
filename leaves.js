@@ -1328,6 +1328,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
       try { await run('set_default_watchtowers', { urls: defaultWatchtowers(ctx.pinned && ctx.pinned()) }) } catch (e) {
         log('[leaves] default watchtowers not set: ' + ((e && e.message) || e))
       }
+      await reload()
+      S.restoring = null
     } catch (e) {
       S.open = false
       S.joinError = e
@@ -1335,8 +1337,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       if (auto && !S.stopped) S.joinTimer = setTimeout(() => { start().catch(() => {}) }, JOIN_RETRY_MS)
       render()
       throw e
-    } finally { S.starting = false }
-    await reload()
+    } finally { S.starting = false; render(); if (ctx.onChange) try { ctx.onChange() } catch {} }
     // The resume pass: one sync when the leaf wallet opens, whatever the schedule says. A
     // wallet closed for a while may have coins a plan's step replaced, payments in its
     // mailbox, or an exit to move on; the schedule wakes a planned coin only at its plan's
@@ -1347,7 +1348,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (!dev() && pinned()) S.openSyncDue = true
     else await openSync()
     if (ctx.onOpen) try { ctx.onOpen() } catch {}
-    await upkeep()
+    if (S.depositsOwed) upkeepSoon(0)
+    else await upkeep()
     schedule()
     watchMailbox()
     watchChannels()
@@ -1545,16 +1547,13 @@ export function mountLeaves (ctx, root, settingsRoot) {
     } finally {
       for (const t of timers) clearTimeout(t)
       // The caller opens the wallet next and the page is drawn again once it has read the balance.
-      S.restoring = null
+      // Keep the finding state until the initial balance reads finish.
     }
   }
 
-  // A restore leaves the watchtowers' deposits of what it found owed (`deposits.owed`): they are
-  // made at once, not awaited, so the wallet opens without them. A page closed first has the next
-  // sync make them first.
+  // Deposits share the serialized worker with reads; only idle upkeep may enqueue them.
   function depositsOwed (restored) {
-    if (!(restored && restored.deposits && restored.deposits.owed)) return
-    run('deposits').then(() => log('[leaves] deposits after the restore: made'), (e) => log('[leaves] deposits after the restore: ' + ((e && e.message) || e)))
+    if (restored && restored.deposits && restored.deposits.owed) S.depositsOwed = true
   }
 
   // A person reviewing a payment the wallet is about to make (`holdReads`): the wallet's own upkeep
@@ -1581,18 +1580,23 @@ export function mountLeaves (ctx, root, settingsRoot) {
     S.upkeepTimer = setTimeout(() => { upkeep().catch(() => {}) }, ms)
   }
   async function upkeep () {
-    if (!S.open || S.stopped) return
+    if (!S.open || S.starting || S.restoring || S.stopped) return
     // At the wallet's opening the rule is asked at once: a payment that arrived while it was closed
     // goes into the next round now, not after the timer's first turn.
     if (!S.needTimer) needSoon(0)
     await new Promise((r) => setTimeout(r, 0))   // the page paints what it holds first
     // A person's payment waiting for its money to be moved in (bringIn) goes first too: upkeep runs
     // once it is done.
-    if (S.busy || S.asked || reviewing() || S.bringWaits) { S.upkeepLater = true; if (!S.asked && !S.bringWaits) upkeepSoon(1000); return }
+    if (S.busy || S.queued || S.asked || reviewing() || S.bringWaits) { S.upkeepLater = true; if (!S.asked && !S.bringWaits) upkeepSoon(1000); return }
     // In user mode on the page's operator, upkeep also leaves room between the steps of what a
     // person asked (a trade's quote asks the library several times, with the network between).
     if (!dev() && pinned()) { const quiet = Math.min(now() - (S.lastAsked || 0), now() - (S.openedAt || 0)); if (quiet < MAILBOX_QUIET_MS) { S.upkeepLater = true; upkeepSoon(MAILBOX_QUIET_MS - quiet + 500); return } }
     S.upkeepLater = false
+    if (S.depositsOwed) {
+      S.depositsOwed = false
+      S.busy = true
+      try { await run('deposits') } catch (e) { log('[leaves] deposits after restore: ' + e.message) } finally { S.busy = false }
+    }
     if (S.openSyncDue) await openSync()
     if (S.asked) { S.upkeepLater = true; return }
     S.busy = true; render()
@@ -2212,12 +2216,11 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // sign), and 'waiting' while the payment waits for a round with nothing signed for it: a page
   // that keeps a payment across a closed page asks again only one that was 'waiting'.
   async function paying (command, args, stage = null) {
-    const tell = (x) => { if (stage) try { stage(x) } catch {} }
     let notLive = 0
     for (let i = 0; ; i++) {
-      tell('asking')
+      if (typeof stage === 'function') await stage('asking')
       try { return await run(command, args) } catch (e) {
-        tell('waiting')
+        if (typeof stage === 'function') await stage('waiting')
         // A coin just moved in that the wallet reads final and the operator does not yet ("pending,
         // not live": its view of the chain a block behind the wallet's, at anchor depth 0): asked
         // again every few seconds, up to NOT_LIVE_MS, after reading the wallet again. Never shown.
@@ -2424,6 +2427,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       root.appendChild(el('div', 'muted', 'Leaves are a developer-mode rail. Choose developer mode in Settings to work with them.'))
       return
     }
+    if (S.starting || S.restoring) { root.appendChild(el('div', 'status', 'Finding what your wallet holds…')); return }
     if (!S.open) { renderJoin(); return }
     if (S.busy || S.queued) root.appendChild(el('div', 'status leaf-busy', 'Working…'))
     if (S.error) { const c = card('Refused: ' + S.error.what); c.appendChild(errBox(S.error.e)); root.appendChild(c) }
@@ -2478,16 +2482,21 @@ export function mountLeaves (ctx, root, settingsRoot) {
           setJoined(ctx.store, tag())
           // A phrase that already holds leaves with this operator (another browser, Ambra, the
           // extension) finds them under its mailbox key: restore once, as Ambra's join does.
+          S.restoring = { since: now() }; emit('restoring', {})
           try { S.restored = (await S.client.run('restore')).result; depositsOwed(S.restored) } catch (e) { S.restored = { error: e.message } }
           try { if (config.node_password) ctx.store.setItem(NODE_PASSWORD_KEY, config.node_password); else ctx.store.removeItem(NODE_PASSWORD_KEY) } catch {}
           S.open = true
           S.joined = info.result
           S.info = info.result
           await applyLimit()
+          await run('set_default_watchtowers', { urls: defaultWatchtowers(ctx.pinned && ctx.pinned()) })
           return info
         })
+        S.restoring = null
+        render()
+        upkeepSoon(0)
         schedule()
-      } catch {}
+      } catch { S.restoring = null; render() }
     }, 'primary')
     go.id = 'btnLeafJoin'
     const row = el('div', 'row'); row.style.marginTop = '12px'; row.appendChild(go); c.appendChild(row)
@@ -3223,7 +3232,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // Leaf atoms of an asset, for the Balance tab's rows and headline total.
     mode: () => walletMode(ctx.store, tag()),
     setMode: (m) => changeMode(m),
-    isOpen: () => S.open,
+    isOpen: () => S.open && !S.starting && !S.restoring,
     command,
     // A person's span of work (a trade's quote, its confirmation): the wallet's own upkeep waits
     // until it is over, not only while one of its commands runs.

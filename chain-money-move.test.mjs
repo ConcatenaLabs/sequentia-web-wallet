@@ -16,7 +16,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY } from './leaves.js'
 import { DEFAULT_WORDS, sendableNow, codeRoute, codeMost, boardMinutes, settleWords } from './default-arca.js'
-import { putPending, dropPending, stageWriter, samePending, pendingSends, takePending } from './pending-sends.js'
+import { loadPending, putPending, dropPending, stageWriter, samePending, pendingSends, takePending } from './pending-sends.js'
 
 const X = '75'.repeat(32)
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
@@ -312,8 +312,8 @@ test('a page closed while a payment\'s money is moved in finds it again, moves i
   assert.equal(got.resume.length, 1, 'a moving payment signed nothing: it is resumable')
   assert.equal(got.dropped.length, 0)
   const ends = []
-  const resume = new Function('leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed',
-    fn('resumeSends') + '\nreturn resumeSends;')(api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, false)
+  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed',
+    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, false)
   await resume()
   assert.deepEqual(ends, [], 'nothing refused')
   assert.equal(lib.calls.filter((c) => c === 'send').length, 1, 'paid once')
@@ -328,8 +328,8 @@ test('a payment found again after the page closed while its money moved in is no
   putPending(p.store, 't', { id: 'code-2', kind: 'code', asset: X, atoms: '1000000', to: 'request', at: Date.now(), state: 'moving', bound: '16000' })
   const got = takePending(p.store, 't')
   const ends = []
-  const resume = new Function('leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed',
-    fn('resumeSends') + '\nreturn resumeSends;')(api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, false)
+  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed',
+    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, false)
   await resume()
   assert.deepEqual(ends, ['refused'], 'said once on Balance: not sent')
   assert.ok(!lib.calls.includes('send'))
