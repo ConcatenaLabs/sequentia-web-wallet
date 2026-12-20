@@ -1017,7 +1017,7 @@ test('a command that waited names the commands it waited behind', () => {
   // Each command the page asks is counted in flight until it answers, and a command asked meanwhile
   // is told the ones ahead of it.
   const src = readFileSync(new URL('./leaves.js', import.meta.url), 'utf8')
-  const run = src.slice(src.indexOf('  async function run (command, args) {'), src.indexOf('  async function run (command, args) {') + 1600)
+  const run = src.slice(src.indexOf('  async function run (command, args) {'), src.indexOf('  async function run (command, args) {') + 2200)
   assert.match(run, /const behind = \(S\.inflight \|\| \[\]\)\.map/)
   assert.equal((run.match(/timing\(command, took, [^)]*, behind\)/g) || []).length, 2)
 })

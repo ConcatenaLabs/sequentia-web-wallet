@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { mountLeaves, codeOpen, JOINED_KEY, CODE_KEY, CODE_MARGIN_S } from './leaves.js'
+import { mountLeaves, LeafError, codeOpen, JOINED_KEY, CODE_KEY, CODE_MARGIN_S } from './leaves.js'
 
 function memStore () {
   const m = new Map()
@@ -93,4 +93,76 @@ test('a code paid while Receive is open is replaced at the next read', async () 
 test('Receive draws a new code when the library says the shown one was used, or the channels it names changed', () => {
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
   assert.match(html, /onEvent: \(name, data\)=>\{ if\(name==='codeUsed' \|\| name==='channelsChanged'\)\{ _recvCode=null; _recvArk=null; _recvInv=null; _recvInvWatch\+\+; try\{ renderReceive\(\); \}catch\{\} \}/)
+})
+
+test('receive codes leave the quiet timer alone and mailbox skips identify the guard', async (t) => {
+  const store = memStore(), logs = [], handed = { n: 0 }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let clock = 100000
+  const api = mountLeaves({ makeWorker: () => worker(() => ['k1'], handed), store, walletTag: () => 't', mnemonic: () => 'abandon',
+    el: () => ({}), now: () => clock, tickMs: 3600000, mailboxPollMs: 5, pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: 'ee'.repeat(32) }), log: (s) => logs.push(s) }, null, null)
+  await api.start()
+  t.after(() => api.stop())
+  const before = api.state.lastAsked
+  await api.receiveCode()
+  assert.equal(api.state.lastAsked, before)
+  await api.receiveCode({ quick: true })
+  assert.equal(api.state.lastAsked, before)
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 25))
+  api.state.lastAsked = clock
+  await tick()
+  assert.ok(logs.some((s) => s.includes('mailbox read: accepted=')), logs.join('\n'))
+  for (const [field, reason] of [['busy', 'busy'], ['asked', 'asked'], ['queued', 'queued'], ['holdUntil', 'review']]) {
+    logs.length = 0
+    api.state[field] = field === 'holdUntil' ? clock + 1000 : 1
+    await tick()
+    assert.equal(logs.filter((s) => s.includes('mailbox skip: ' + reason)).length, 1, logs.join('\n'))
+    assert.ok(!logs.some((s) => s.includes('mailbox read:')))
+    api.state[field] = 0
+  }
+  clock += 61000
+  api.state.lastAsked = clock
+  logs.length = 0
+  await tick()
+  assert.ok(logs.some((s) => s.includes('mailbox skip: asked')))
+  clock += 21000
+  logs.length = 0
+  await tick()
+  assert.ok(logs.filter((s) => s.includes('mailbox read:')).length > 1)
+  api.state.lastAsked = clock
+  logs.length = 0
+  await tick()
+  assert.equal(logs.filter((s) => s.includes('mailbox skip: asked')).length, 1, 'a read resets the repeated skip guard')
+  api.stop()
+})
+
+test('closed receive preserves LeafError and schedule failure stays quiet', async (t) => {
+  const store = memStore(), calls = []
+  let fail = false
+  const w = worker(() => ['k1'], { n: 0 })
+  const post = w.postMessage
+  w.postMessage = (m) => {
+    const cmd = m.args?.command
+    calls.push(cmd)
+    if (fail && cmd === 'schedule') return queueMicrotask(() => w.onmessage({ data: { id: m.id, ok: false, error: { kind: 'refused', message: 'schedule unavailable' } } }))
+    if (fail && cmd === 'receive') {
+      assert.equal(api.state.error, error)
+      assert.deepEqual(calls, ['schedule', 'receive'])
+    }
+    post(m)
+  }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon',
+    el: () => ({}), now: () => 5000, tickMs: 3600000 }, null, null)
+  t.after(() => api.stop())
+  await assert.rejects(api.receiveCode(), LeafError)
+  store.setItem(JOINED_KEY + '.t', '1')
+  await api.start()
+  await api.receiveCode()
+  fail = true
+  calls.length = 0
+  const before = api.state.lastAsked, error = api.state.error
+  await api.receiveCode()
+  assert.equal(api.state.lastAsked, before)
+  assert.equal(api.state.error, error)
+  assert.equal(calls[0], 'schedule')
 })

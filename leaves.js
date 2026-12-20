@@ -1047,6 +1047,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     S.inflight = [...(S.inflight || []), me]
     let v
     try { v = await S.client.run(command, args) } catch (e) {
+      if (command === 'mailbox') log('[leaves] mailbox read failed: ' + (e.message || e))
       S.inflight = (S.inflight || []).filter((x) => x !== me)
       // Every sync is an attempt at the catch-up a wait holds, one that throws too.
       if (command === 'sync') countAttempt()
@@ -1065,6 +1066,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // steps): the one long command that holds every other behind it can then be named.
     S.inflight = (S.inflight || []).filter((x) => x !== me)
     const took = now() - t0
+    if (command === 'mailbox') log(`[leaves] mailbox read: accepted=${(v?.accepted || []).length} pending=${(v?.pending || []).length} refused=${(v?.refused || []).length} ${took} ms`)
     const t = timing(command, took, v && v.cost, behind)
     if (took > 10000) {
       let cost = ''
@@ -1393,18 +1395,27 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // ---- user mode: what is paid to the wallet shows within seconds ----
   // The library's `mailbox` (what sync reads first) every few seconds while the page is open,
   // never while the wallet is busy or a person waits on it; what it takes shows at once.
+  let mailboxSkip = null
+  function logMailboxSkip (reason) {
+    if (reason !== mailboxSkip) log('[leaves] mailbox skip: ' + reason)
+    mailboxSkip = reason
+  }
   function watchMailbox () {
     clearTimeout(S.mailTimer)
-    if (!S.open || S.stopped || dev() || !pinned()) return
+    const stopped = !S.open ? 'closed' : S.stopped ? 'stopped' : dev() ? 'developer' : !pinned() ? 'unpinned' : null
+    if (stopped) { logMailboxSkip(stopped); return }
     S.mailTimer = setTimeout(async () => {
       // Not while a person waits on the wallet, nor between the steps of what they asked (a
       // trade's quote asks the library several times, with the network in between).
-      if (S.open && !dev() && !S.busy && !S.asked && !reviewing() && now() - (S.lastAsked || 0) > MAILBOX_QUIET_MS) {
+      let kept = null; try { kept = JSON.parse(ctx.store.getItem(tagged(CODE_KEY, tag())) || 'null') } catch {}
+      const waiting = kept && now() - S.receiveShownAt < MAILBOX_QUIET_MS * 3 && codeOpen(kept, S.schedule, S.scheduleAt) !== false
+      const skip = !S.open ? 'closed' : dev() ? 'developer' : S.busy ? 'busy' : S.queued ? 'queued' : S.asked ? 'asked' : reviewing() ? 'review' : !waiting && now() - (S.lastAsked || 0) <= MAILBOX_QUIET_MS ? 'asked' : null
+      if (skip) logMailboxSkip(skip)
+      if (!skip) {
+        mailboxSkip = null
         S.busy = true
-        const t0 = now()
         try {
           const v = await run('mailbox')
-          if (now() - t0 > 2000) log(`[leaves] mailbox read: ${now() - t0} ms`)
           // Its refusals too: one of a coin paid to another store's code has the page sync for it.
           arrivals(v)
           if (v && ((v.accepted || []).length || (v.pending || []).length)) {
@@ -1555,12 +1566,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // here. The wallet's own upkeep (care, and the bond's watch, whose first run may read
   // a long stretch of the chain) starts only while none does, and what it put off runs
   // once the last one is done.
-  async function asking (f) {
+  async function asking (f, touchAsked = true) {
     S.asked = (S.asked || 0) + 1
-    S.lastAsked = now()
+    if (touchAsked) S.lastAsked = now()
     try { return await f() } finally {
       S.asked--
-      S.lastAsked = now()
+      if (touchAsked) S.lastAsked = now()
       if (!S.asked && S.upkeepLater) upkeepSoon(0)
     }
   }
@@ -3130,9 +3141,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
   }
 
   // ---- for the page API (wallet-api.js): the library's commands, one at a time ----
-  async function command (cmd, args, stage = null) {
+  async function command (cmd, args, stage = null, touchAsked = true) {
     if (!S.open) throw new LeafError({ kind: 'refused', message: 'this wallet has not joined a leaf operator: join one in the wallet\u2019s Leaves tab' })
-    try { return await asking(() => act(cmd, () => paying(cmd, args || {}, stage))) } catch (e) {
+    try { return await asking(() => act(cmd, () => paying(cmd, args || {}, stage)), touchAsked) } catch (e) {
       // Refused for what the wallet holds out of round (a large payment just received, such as
       // the faucet's five assets): what it received is given up in the next round at the next
       // turn of the upkeep, not after the refresh's usual pace, so room comes back sooner.
@@ -3163,6 +3174,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // that opens it); the next schedule read that says so has the page ask again ('codeUsed'), as a
   // coin that arrives does (leafArrived).
   async function receiveCode ({ quick = false } = {}) {
+    S.receiveShownAt = now()
     const key = tagged(CODE_KEY, tag())
     let kept = null; try { kept = JSON.parse(ctx.store.getItem(key) || 'null') } catch {}
     // A code made before the wallet's channels changed names the wrong ones: made again. Default
@@ -3171,11 +3183,11 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (quick && kept && kept.text && kept.until && kept.until - now() / 1000 > CODE_MARGIN_S && codeOpen(kept, S.schedule, S.scheduleAt) !== false) return kept
     if (kept && kept.text && kept.owner) {
       const t = now()
-      let s = null; try { s = await asking(() => run('schedule')); S.schedule = s; S.scheduleAt = t } catch {}
+      let s = null; try { s = await run('schedule'); S.schedule = s; S.scheduleAt = t } catch {}
       if (codeOpen(kept, s, t)) return kept
     }
     const made = now()
-    const v = await command('receive', receiveArgs())
+    const v = await command('receive', receiveArgs(), null, false)
     const out = { text: v.request, owner: (v.details && v.details.owner) || null, until: (v.details && v.details.until) || null,
       channels: (v.details && v.details.channels) || {}, made }
     try { ctx.store.setItem(key, JSON.stringify(out)) } catch {}
