@@ -1047,6 +1047,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     S.inflight = [...(S.inflight || []), me]
     let v
     try { v = await S.client.run(command, args) } catch (e) {
+      if (command === 'mailbox') log('[leaves] mailbox read failed: ' + (e.message || e))
       S.inflight = (S.inflight || []).filter((x) => x !== me)
       // Every sync is an attempt at the catch-up a wait holds, one that throws too.
       if (command === 'sync') countAttempt()
@@ -1065,6 +1066,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // steps): the one long command that holds every other behind it can then be named.
     S.inflight = (S.inflight || []).filter((x) => x !== me)
     const took = now() - t0
+    if (command === 'mailbox') log(`[leaves] mailbox read: accepted=${(v?.accepted || []).length} pending=${(v?.pending || []).length} refused=${(v?.refused || []).length} ${took} ms`)
     const t = timing(command, took, v && v.cost, behind)
     if (took > 10000) {
       let cost = ''
@@ -1395,16 +1397,19 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // never while the wallet is busy or a person waits on it; what it takes shows at once.
   function watchMailbox () {
     clearTimeout(S.mailTimer)
-    if (!S.open || S.stopped || dev() || !pinned()) return
+    const stopped = !S.open ? 'closed' : S.stopped ? 'stopped' : dev() ? 'developer' : !pinned() ? 'unpinned' : null
+    if (stopped) { log('[leaves] mailbox skip: ' + stopped); return }
     S.mailTimer = setTimeout(async () => {
       // Not while a person waits on the wallet, nor between the steps of what they asked (a
       // trade's quote asks the library several times, with the network in between).
-      if (S.open && !dev() && !S.busy && !S.asked && !reviewing() && now() - (S.lastAsked || 0) > MAILBOX_QUIET_MS) {
+      let kept = null; try { kept = JSON.parse(ctx.store.getItem(tagged(CODE_KEY, tag())) || 'null') } catch {}
+      const waiting = kept && now() - S.receiveShownAt < MAILBOX_QUIET_MS * 3 && codeOpen(kept, S.schedule, S.scheduleAt) !== false
+      const skip = !S.open ? 'closed' : dev() ? 'developer' : S.busy ? 'busy' : S.queued ? 'queued' : S.asked ? 'asked' : reviewing() ? 'review' : !waiting && now() - (S.lastAsked || 0) <= MAILBOX_QUIET_MS ? 'asked' : null
+      if (skip) log('[leaves] mailbox skip: ' + skip)
+      if (!skip) {
         S.busy = true
-        const t0 = now()
         try {
           const v = await run('mailbox')
-          if (now() - t0 > 2000) log(`[leaves] mailbox read: ${now() - t0} ms`)
           // Its refusals too: one of a coin paid to another store's code has the page sync for it.
           arrivals(v)
           if (v && ((v.accepted || []).length || (v.pending || []).length)) {
@@ -3163,6 +3168,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // that opens it); the next schedule read that says so has the page ask again ('codeUsed'), as a
   // coin that arrives does (leafArrived).
   async function receiveCode ({ quick = false } = {}) {
+    S.receiveShownAt = now()
     const key = tagged(CODE_KEY, tag())
     let kept = null; try { kept = JSON.parse(ctx.store.getItem(key) || 'null') } catch {}
     // A code made before the wallet's channels changed names the wrong ones: made again. Default
@@ -3171,11 +3177,11 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (quick && kept && kept.text && kept.until && kept.until - now() / 1000 > CODE_MARGIN_S && codeOpen(kept, S.schedule, S.scheduleAt) !== false) return kept
     if (kept && kept.text && kept.owner) {
       const t = now()
-      let s = null; try { s = await asking(() => run('schedule')); S.schedule = s; S.scheduleAt = t } catch {}
+      let s = null; try { s = await act('schedule', () => run('schedule')); S.schedule = s; S.scheduleAt = t } catch {}
       if (codeOpen(kept, s, t)) return kept
     }
     const made = now()
-    const v = await command('receive', receiveArgs())
+    const v = await act('receive', () => run('receive', receiveArgs()))
     const out = { text: v.request, owner: (v.details && v.details.owner) || null, until: (v.details && v.details.until) || null,
       channels: (v.details && v.details.channels) || {}, made }
     try { ctx.store.setItem(key, JSON.stringify(out)) } catch {}

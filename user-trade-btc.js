@@ -142,7 +142,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, fi
   // Firm terms of one entry (source 'btc-gateway') for `pay` of the pay asset. `onStep(key)`, when
   // given, is told each step as it starts (user-trade.js tradeSteps); `onRefused(e)` is told the
   // wallet's own refusal of the payment it checks.
-  async function firm (entry, payAsset, receiveAsset, pay, have, sized, onStep = null, onRefused = null) {
+  async function firm (entry, payAsset, receiveAsset, pay, have, sized, onStep = null, onRefused = null, refresh = null) {
     if (!B()) return null
     const step = (k) => { if (onStep) try { onStep(k) } catch {} }
     let size = sized
@@ -192,6 +192,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, fi
     }
     // Buying an asset with BTC: the maker's invoice, and what the wallet's leaf would hold.
     let give = size.receive
+    let refreshed = false
     for (let i = 0; i < 4; i++) {
       let o, d, rq, sq
       step('firm')
@@ -199,9 +200,25 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, fi
       catch (e) { log('[user trade] maker btc firm:', e.message); return null }
       step('check')
       try { d = await B().decode(o.invoice) } catch (e) { log('[user trade] btc decode:', e.message); release(entry.maker, o.swap); return null }
-      const fair = ceilDiv(give * entry.rateNum, entry.rateDen)
-      if (big(d.sats) !== big(o.want) || big(d.sats) > fair || d.expires_at * 1000 - now() < (INVOICE_LEFT_SECONDS + 1800) * 1000) {
-        log('[user trade] the maker\'s btc invoice is not the quote\'s'); release(entry.maker, o.swap); return null
+      let fair = ceilDiv(give * entry.rateNum, entry.rateDen)
+      const left = d.expires_at - now() / 1000
+      const needed = INVOICE_LEFT_SECONDS + 1800
+      const amountBad = big(d.sats) !== big(o.want)
+      const expiryBad = left < needed
+      if (amountBad) log(`[user trade] btc invoice amount: invoice=${d.sats} want=${o.want}`)
+      if (expiryBad) log(`[user trade] btc invoice expiry: left=${left} required=${needed}`)
+      if (big(o.want) > fair) {
+        log(`[user trade] btc invoice price: want=${o.want} book=${fair}`)
+        if (!amountBad && !expiryBad && refresh && !refreshed) {
+          refreshed = true
+          let levels = null
+          try { levels = await refresh() } catch (e) { log('[user trade] btc quotes refresh:', e.message) }
+          const fresh = (levels || []).find((e) => give >= e.minReceive && give <= e.maxReceive && big(o.want) <= ceilDiv(give * e.rateNum, e.rateDen))
+          if (fresh) { entry = fresh; fair = ceilDiv(give * entry.rateNum, entry.rateDen) }
+        }
+      }
+      if (amountBad || expiryBad || big(o.want) > fair) {
+        release(entry.maker, o.swap); return null
       }
       // The route's fee and whole lock, which the payment is held to (a payment to the maker's
       // node through another takes the hops' deltas as well as the invoice's).

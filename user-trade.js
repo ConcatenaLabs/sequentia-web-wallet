@@ -909,7 +909,13 @@ export function createEngine (deps) {
     // not hold.
     const size = sizeEntry(entry, pay < have ? pay : have)
     if (!size) return null
-    if (entry.source === 'btc-gateway') return btcT.firm(entry, payAsset, receiveAsset, pay, have, size, quoteStep, (e, at) => { if (refusalSeen) refusalSeen(e, at) })
+    if (entry.source === 'btc-gateway') return btcT.firm(entry, payAsset, receiveAsset, pay, have, size, quoteStep, (e, at) => { if (refusalSeen) refusalSeen(e, at) }, async () => {
+      if (Date.now() >= until || refreshedDesks.has(entry.maker)) return null
+      refreshedDesks.add(entry.maker)
+      const q = await deps.fetchJson(entry.maker + '/v1/quotes')
+      if (Date.now() >= until) return null
+      return makerEntries(entry.maker, q.quotes, { payAsset, receiveAsset })
+    })
     if (entry.source === 'leaf-resting') return firmResting(entry, payAsset, receiveAsset, pay, have, size, hard)
     if (entry.source === 'onchain-fill') return firmOnchain(entry, payAsset, receiveAsset, pay, have)
     if (entry.source === 'covenant-round') {
@@ -1627,8 +1633,10 @@ export function createEngine (deps) {
     return { ok: true, ticket, choice: { source: 'bring-in', payAsset, entry: best.e, minutes: plan.minutes, want: want > 0n ? want : 0n } }
   }
 
+  let refreshedDesks = new Set()
   async function quoteHeld ({ payAsset, receiveAsset, amount, onStep = null, cap = null, only = null }) {
     quoteStep = onStep
+    refreshedDesks = new Set()
     tooOldFrom = null
     liveShort = false
     ownMost = null; ownLive = null; ownAll = null; ownMargins = null
@@ -1790,6 +1798,7 @@ export function createEngine (deps) {
       const shown = deps.held ? big(await Promise.resolve(deps.held(payAsset)).catch(() => 0n)) : 0n
       // With what emptying the coins pays in all (`all`, the margins in), when it is more: what Max
       // asks for then.
+      if (shown > haveLeaf) return settleFirst(payAsset, [], haveLeaf)
       if (shown <= haveLeaf) {
         return Object.assign({ ok: false, why: 'own-short', most: String(ownMost) }, ownAll != null && ownAll > ownMost ? { all: String(ownAll) } : {})
       }

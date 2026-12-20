@@ -94,3 +94,36 @@ test('Receive draws a new code when the library says the shown one was used, or 
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
   assert.match(html, /onEvent: \(name, data\)=>\{ if\(name==='codeUsed' \|\| name==='channelsChanged'\)\{ _recvCode=null; _recvArk=null; _recvInv=null; _recvInvWatch\+\+; try\{ renderReceive\(\); \}catch\{\} \}/)
 })
+
+test('receive codes leave the quiet timer alone and mailbox skips identify the guard', async (t) => {
+  const store = memStore(), logs = [], handed = { n: 0 }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let clock = 100000
+  const api = mountLeaves({ makeWorker: () => worker(() => ['k1'], handed), store, walletTag: () => 't', mnemonic: () => 'abandon',
+    el: () => ({}), now: () => clock, tickMs: 3600000, mailboxPollMs: 5, pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: 'ee'.repeat(32) }), log: (s) => logs.push(s) }, null, null)
+  await api.start()
+  t.after(() => api.stop())
+  const before = api.state.lastAsked
+  await api.receiveCode()
+  assert.equal(api.state.lastAsked, before)
+  await api.receiveCode({ quick: true })
+  assert.equal(api.state.lastAsked, before)
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 25))
+  api.state.lastAsked = clock
+  await tick()
+  assert.ok(logs.some((s) => s.includes('mailbox read: accepted=')), logs.join('\n'))
+  for (const [field, reason] of [['busy', 'busy'], ['asked', 'asked'], ['queued', 'queued'], ['holdUntil', 'review']]) {
+    logs.length = 0
+    api.state[field] = field === 'holdUntil' ? clock + 1000 : 1
+    await tick()
+    assert.ok(logs.some((s) => s.includes('mailbox skip: ' + reason)), logs.join('\n'))
+    assert.ok(!logs.some((s) => s.includes('mailbox read:')))
+    api.state[field] = 0
+  }
+  clock += 61000
+  api.state.lastAsked = clock
+  logs.length = 0
+  await tick()
+  assert.ok(logs.some((s) => s.includes('mailbox skip: asked')))
+  api.stop()
+})
