@@ -525,7 +525,7 @@ test('ark receive quote and settled movement expose net BTC and actual receive f
     balance: () => ({ spendable: '950', total: '950' }),
     receive_fee: () => ({ fee: '50', net: '950' }),
     receive_status: () => ({ state: 'paid', amount: '1000', preimage: 'bb' }),
-    history: () => [{ status: 'successful', subsystem: { name: 'bark.lightning_receive' }, metadata: { payment_hash: 'abcd' }, effective_balance: '950' }],
+    history: () => [{ status: 'successful', subsystem: { name: 'bark.lightning_receive' }, metadata: { payment_hash: 'abcd' }, effective_balance: 950 }],
   })
   const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
   await ark.open()

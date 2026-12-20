@@ -391,6 +391,21 @@ for (const fails of [false, true]) test(`catch-up deposits are detached and fail
   L.pay('deposit-test')
   await advance(60_000)
   assert.ok(arrivedAt(events, 'deposit-test'))
+  await flush()
+  assert.equal(api.state.lastSync.error, undefined)
   if (!fails) { assert.ok(L.release); L.release(); await flush() }
+  api.stop()
+}))
+
+test('failed catch-up sync never starts deposits', timed(async () => {
+  const { L, api } = await opened(false)
+  L.down = 'sync'
+  const start = L.calls.length
+  await advance(11 * 60_000)
+  L.pay('failed-sync')
+  await advance(60_000)
+  const calls = L.calls.slice(start)
+  assert.ok(calls.some(c => c.command === 'sync'))
+  assert.ok(!calls.some(c => c.command === 'deposits'))
   api.stop()
 }))

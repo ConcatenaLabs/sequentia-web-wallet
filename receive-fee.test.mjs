@@ -34,3 +34,38 @@ test('History renders the received BTC and fee on separate amount and fee lines'
   assert.equal(box.children[2].className, 'fee')
   assert.equal(box.children[2].textContent, 'fee 50 BTC')
 })
+
+import { readFileSync } from 'node:fs'
+const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+test('invoice watching starts despite a quote that never resolves', async () => {
+  const src = html.slice(html.indexOf('async function btcArkReceive('), html.indexOf('// The one step that lets'))
+  let watched = 0
+  const st = {}, out = {}
+  const ark = { invoice: async () => ({ invoice: 'invoice', payment_hash: 'hash', expires_at: Date.now()/1000 + 100 }),
+    receiveFee: () => new Promise(() => {}), received: async () => { watched++; return { state: 'paid', amount: '1000' } } }
+  const f = new Function('btcArk', '$', 'oampSetQr', 'BTC_WORDS', 'fmtAtoms', 'receiveFeeText', 'renderBalance',
+    'let _lnRecvWatchStop; ' + src + '; return btcArkReceive;')(ark, () => ({ classList: { add(){}, remove(){} } }), () => {}, { received: () => 'Paid' }, String, receiveFeeText, () => {})
+  await f(1000n, st, out)
+  assert.equal(watched, 1)
+  assert.equal(st.textContent, 'Paid')
+})
+test('rapid amount changes discard old quotes including a return to the original amount', async () => {
+  const src = html.slice(html.indexOf('const receiveFeeReads ='), html.indexOf("$('lnRecvAmt').addEventListener"))
+  const els = { input: { value: '1' }, asset: { value: 'BTC' }, output: {} }, pending = []
+  const paint = new Function('$', 'btcArkRoutes', 'parseAtoms', 'arkDirectWhy', 'btcArk', 'receiveFeeText', 'fmtAtoms',
+    src + '; return paintBtcReceiveFee;')(id => els[id], () => true, BigInt, () => false,
+    { receiveFee: () => new Promise(resolve => pending.push(resolve)) }, receiveFeeText, String)
+  const a = paint('input', 'asset', 'output')
+  els.input.value = '2'; const b = paint('input', 'asset', 'output')
+  els.input.value = '1'; const c = paint('input', 'asset', 'output')
+  pending[2]({ fee: '3', net: '7' }); await c
+  const expected = els.output.textContent
+  pending[0]({ fee: '9', net: '1' }); pending[1]({ fee: '8', net: '2' }); await Promise.all([a,b])
+  assert.equal(els.output.textContent, expected)
+})
+test('composer omits zero and negative receive fees', () => {
+  const src = readFileSync(new URL('./user-composer.js', import.meta.url), 'utf8').match(/const feesOf = .*\n/)[0]
+  const feesOf = new Function(src + '; return feesOf')()
+  for (const fee of ['0', 0n, '-1', null]) assert.deepEqual(feesOf({ ticket: {}, btcReceiveFee: fee }), [])
+  assert.deepEqual(feesOf({ ticket: {}, btcReceiveFee: '5' }), [{ asset: 'BTC', atoms: '5' }])
+})
