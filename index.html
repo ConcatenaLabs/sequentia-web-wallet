@@ -11488,7 +11488,12 @@ async function requestFaucet(asset){
   if(stale()) return;
   const btns=[...document.querySelectorAll('#faucetBtns button')];
   btns.forEach(b=>b.disabled=true);
-  $('faucetStatus').className='status'; $('faucetStatus').innerHTML='<span class="spin"></span>Requesting from the faucet…';
+  const st=$('faucetStatus'), requesting='Requesting from the faucet…';
+  const abortStale=()=>{
+    markFaucet();
+    if(st.textContent===requesting) st.textContent='';
+  };
+  st.className='status'; st.innerHTML='<span class="spin"></span>'+requesting;
   if(asset==='BTC'){ try{ await requestFaucetBtc(); }finally{ markFaucet(); } return; }
   // Default mode, coins in the tree: the faucet pays the wallet's receive code, which arrives in
   // seconds: the coin is in the wallet's mailbox once the faucet answers, and one mailbox read takes
@@ -11498,7 +11503,7 @@ async function requestFaucet(asset){
   if(!devMode()){
     const until=Date.now()+60_000;
     while(leavesApi && !leavesApi.isOpen() && leavesApi.opening()){
-      if(stale()) return;
+      if(stale()){ abortStale(); return; }
       if(leavesApi && leavesApi.joinError && leavesApi.joinError()) break;
       if(Date.now()>=until){
         $('faucetStatus').className='status err';
@@ -11508,7 +11513,7 @@ async function requestFaucet(asset){
       await new Promise(resolve=>setTimeout(resolve,100));
     }
   }
-  if(stale()) return;
+  if(stale()){ abortStale(); return; }
   let codePaid=false;
   if(!devMode() && leavesApi && leavesApi.isOpen()){
     try{
@@ -11538,7 +11543,7 @@ async function requestFaucet(asset){
       markFaucet();
       return;
     }catch(e){
-      if(stale()) return;
+      if(stale()){ abortStale(); return; }
       if(codePaid || !(e.status===400 || (leavesApi.joinError && leavesApi.joinError()))){
         $('faucetStatus').className='status err'; $('faucetStatus').textContent='Faucet error: '+(e?.message??e);
         markFaucet(); return;
