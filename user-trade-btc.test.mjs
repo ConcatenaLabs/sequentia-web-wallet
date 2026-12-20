@@ -561,3 +561,21 @@ for (const freshMatches of [true, false]) test(`BTC moved book refresh matches=$
   assert.equal(q.ok, freshMatches, q.why)
   if (q.ok) assert.ok(BigInt(q.ticket.amountIn) <= 100000n)
 })
+
+test('dust refusal settles first with the exact live held balance', async () => {
+  const { readFile, writeFile, unlink } = await import('node:fs/promises')
+  const url = new URL('./.d87-quote-held-test.mjs', import.meta.url)
+  const source = await readFile(new URL('./user-trade.js', import.meta.url), 'utf8')
+  await writeFile(url, source.replace('return { quote: personWaits(quote),', 'return { quote: quoteHeld,'))
+  try {
+    const { createEngine: rawEngine } = await import(url.href)
+    const s = standIn()
+    const leaves = { command (cmd, a) {
+      if (cmd === 'lightning_pay_quote') throw new Error("refused: the change would be below the operator's smallest leaf in asset " + X + ' (1000 atoms): pay a little less, or that much more')
+      return s.lib.command(cmd, a)
+    } }
+    const eng = rawEngine({ leaves, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(X, 'BTC'), store: s.store, btc: s.btc, held: () => 2000000n })
+    assert.deepEqual(await eng.quote({ payAsset: X, receiveAsset: 'BTC', amount: '200680' }),
+      { ok: false, why: 'settle-first', payAsset: X, coins: [], held: '1000000' })
+  } finally { await unlink(url) }
+})
