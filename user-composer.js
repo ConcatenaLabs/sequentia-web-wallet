@@ -26,7 +26,7 @@
 // step now (engine.offered), then the admitted rest, then every other asset known; it starts on
 // the first one offered.
 
-import { USER_WORDS, QUOTE_FIRM_MS, OFFERED_AGAIN_EVERY_MS, pickerOrder, costLine, tradeStateWord, tradeSteps, heldAlready, SLOW_SETTLE_MIN } from './user-trade.js'
+import { USER_WORDS, QUOTE_FIRM_MS, OFFERED_AGAIN_EVERY_MS, pickerOrder, costLine, tradeStateWord, tradeNeedsFollow, tradeSteps, heldAlready, SLOW_SETTLE_MIN } from './user-trade.js'
 import { settleWords } from './default-arca.js'
 import { mountMarketView } from './market-view.js'
 import { openPicker, PICKER_WORDS } from './asset-picker.js'
@@ -718,7 +718,7 @@ export function mountUserComposer (ctx) {
   }
   async function followOnce () {
     clearTimeout(S.timer)
-    const openRecs = ctx.engine.records().filter((r) => !['settled', 'returned', 'failed', 'undone'].includes(r.state))
+    const openRecs = ctx.engine.records().filter(tradeNeedsFollow)
     if (!openRecs.length) { paintTrades(); return }
     if (S.busy) { S.timer = setTimeout(follow, ctx.followMs || 4000); return }
     // A trade written since the last paint (a site's, accepted as waiting) has its row before the

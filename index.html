@@ -1944,6 +1944,7 @@ import { createEngine as createUserTrade, tradeStateWord, USER_WORDS } from './u
 import { noteArrival, noteSent, instantLog, instantRows, addressPayments, setStages, untoldEnds, markTold, pendingOut } from './instant-history.js';
 import { loadPending, putPending, dropPending, stageWriter, takePending, pendingSends, samePending, pendingEnds, noteEnd, markEndTold } from './pending-sends.js';
 import { arkMovementRows, keptMovements } from './btc-ark-history.js';
+import { tradeAnchorFinal } from './trade-finality.js';
 import { makeUserOnchain } from './user-onchain.js';
 import { hostedBtcLightning } from './btc-lightning.js';
 import { admittedReceives, admittedSources } from './tooling/lsp/single-step-book.mjs';
@@ -5091,11 +5092,19 @@ function restrictedFeeAtoms(hex, vbytes){
   const rate = feeRateFor(hex), ref = BigInt(DEFAULT_FEERATE) * BigInt(vbytes) / 1000n;
   return (ref * BigInt(EXCHANGE_RATE_SCALE) + rate - 1n) / rate;
 }
+// Re-read live evidence for this transaction, never cache a block's finality across a reorg.
+async function userTradeFinality(txid){
+  const r = await fetch('/lsp/anchor?tx=' + encodeURIComponent(txid), { cache:'no-store', signal: AbortSignal.timeout(USER_READ_TIMEOUT_MS) });
+  if(!r.ok) throw new Error('trade finality: HTTP ' + r.status);
+  const depth = leavesApi && leavesApi.anchorDepth ? leavesApi.anchorDepth() : null;
+  return tradeAnchorFinal(await r.json(), depth ?? 0);
+}
 let _restrictedHost = null;
 function restrictedHost(){
   if(_restrictedHost) return _restrictedHost;
   _restrictedHost = makeRestrictedHost({
     policyBase: restrictedPolicyBase,
+    finality: userTradeFinality,
     aid: ()=> OAMP_AID,
     utxos: ()=>{ const out = []; for(const u of wollet.utxos()){ try{ const sec = u.unblinded(); if(sec.isExplicit && !sec.isExplicit()) continue; const op = u.outpoint(), spk = u.scriptPubkey();
       out.push({ txid: op.txid().toString(), vout: op.vout(), asset: sec.asset().toString(), value: String(sec.value()), scriptPubkey: spk.toString(), chain: chainOf(u), index: u.wildcardIndex() }); }catch{} } return out; },
@@ -5898,6 +5907,7 @@ function initUserComposer(){
     // The wallet's own on-chain coins, which take a covenant order on the chain in one FILL: a
     // wallet that holds nothing in the tree trades from them (user-onchain.js).
     onchain: makeUserOnchain({
+      finality: userTradeFinality,
       wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction, scriptToAddress, buildCovenantFillTx },
       wollet: ()=> wollet, network: ()=> network, mnemonic: ()=> bip39Phrase(),
       esploraFetch: (path, opts)=> fetch(ESPLORA + path, opts), noteOwnTx: noteAppliedOwnTx,

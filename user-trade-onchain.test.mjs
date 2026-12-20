@@ -1,7 +1,7 @@
 // The user composer's fill of a transparent covenant order on the chain ('onchain-fill'), from
 // the wallet's own on-chain coins, against stand-ins of the relay and the page's on-chain wallet:
 // the ticket from the FILL's own amounts and one fill's network fee, the FILL built from the
-// terms shown, Settled once it is final, Returned when it never reaches the chain.
+// terms shown, Settled once it is final, pending while a signed fill can still land.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createEngine, UNCERTAIN_MS } from './user-trade.js'
@@ -61,7 +61,7 @@ test('a fee in another asset is shown in that asset, the price alone in what is 
   assert.deepEqual(q.ticket.fees, [{ asset: Z, atoms: '7' }])
 })
 
-test('nothing on the chain and no leaves: no funds; a FILL the chain never takes is Returned after the wait', async () => {
+test('nothing on the chain and no leaves: no funds; a missing signed FILL remains pending after the wait', async () => {
   assert.equal((await standIn({ onchainX: 0n }).engine.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })).why, 'no-funds')
   const s = standIn()
   const q = await s.engine.quote({ payAsset: X, receiveAsset: Y, amount: '400050' })
@@ -71,7 +71,7 @@ test('nothing on the chain and no leaves: no funds; a FILL the chain never takes
   assert.equal(r.state, 'sent', 'looked for a while')
   s.t += UNCERTAIN_MS
   r = await s.engine.advance(s.engine.records()[0])
-  assert.equal(r.state, 'returned')
+  assert.equal(r.state, 'sent')
 })
 
 test('an order whose covenant sells another asset than it is listed for is not taken', async () => {

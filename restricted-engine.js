@@ -33,7 +33,8 @@
 //                           `only`: the outpoints the asset paid comes from, no other coin of it
 //   address()            -> the wallet's own unconfidential address on the chain (composed purchases)
 //   unspent(outpoint)    -> false once the wallet's coin there is spent (composed purchases)
-//   status(txid)         -> 'confirmed' | 'pending' | 'unknown'
+//   status(txid)         -> 'final' | 'pending' | 'unknown' ('confirmed' for legacy hosts)
+//   cancelled(txid, rec) -> optional: true only after our input is confirmed spent elsewhere
 //   name(asset)          -> its ticker
 
 import { restrictedEntries, btcRoute, RESTRICTED_WORDS } from './restricted-trade.js'
@@ -165,16 +166,18 @@ export async function restrictedConfirm (R, choice, rec, put) {
   return put(rec)
 }
 
-// Follows a restricted trade: Settled once a block holds it; Returned when the chain never shows
-// it for `uncertainMs`.
-export async function restrictedAdvance (R, rec, put, { now = Date.now, uncertainMs }) {
+// Missing signed trades remain live: absence cannot revoke their signatures.
+// cancelled(txid, rec), if provided, must prove our input was confirmed spent elsewhere.
+export async function restrictedAdvance (R, rec, put, { now = Date.now }) {
   let st = 'unknown'
   if (rec.txid) { try { st = await Promise.resolve(R.status(rec.txid)) } catch { return rec } }
   rec.chainState = st
-  if (st === 'confirmed') { rec.state = 'settled'; rec.settledAt = now() }
+  const final = st === 'final' || st === 'confirmed' // confirmation-only legacy hosts
+  if (rec.state === 'settled' && !final) { rec.state = 'sent'; delete rec.settledAt }
+  if (final) { rec.state = 'settled'; rec.settledAt = now(); rec.chainFinal = true }
   else if (st === 'unknown') {
     if (rec.missingSince == null) rec.missingSince = now()
-    if (now() - rec.missingSince >= uncertainMs) { rec.state = 'returned'; rec.error = 'the trade never reached the chain' }
+    if (R.cancelled && await R.cancelled(rec.txid, rec) === true) { rec.state = 'returned'; rec.returnedAt = now() }
   } else rec.missingSince = null
   return put(rec)
 }

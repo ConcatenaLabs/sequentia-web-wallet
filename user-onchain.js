@@ -5,9 +5,11 @@
 // broadcasts.
 //
 // ctx: { wasm, wollet(), network(), mnemonic(), esploraFetch(path), noteOwnTx, receiveAddress(),
+//        finality(txid, status) -> optional live finality check (true only when final),
 //        balance(asset) -> atoms the page can spend on the chain now,
 //        feeRateFor(asset) -> the asset's fee rate (throws when the node takes no fee in it),
 //        feerate -> the reference fee rate in sat/kvB, rateScale -> the rates' scale }
+import { tradeChainStatus } from './trade-finality.js'
 import { makeCovenantHooks } from './covenant-fill-host.js'
 import { settleFill } from './covenant-order.js'
 
@@ -77,8 +79,8 @@ export function makeUserOnchain (ctx) {
     return { txid: r.txid }
   }
 
-  // Where a FILL stands: final once it is in a block (a block of this chain is final as soon as it
-  // is certified; only a Bitcoin reorganisation undoes it), pending in the mempool, unknown only
+  // Where a FILL stands: explicit finality or the host's check gates settlement;
+  // confirmation alone is supported only for legacy hosts. Unknown only
   // when the explorer answers HTTP 404. Any other HTTP/network/JSON failure throws so an outage
   // never reads as absent.
   async function status (txid) {
@@ -87,7 +89,7 @@ export function makeUserOnchain (ctx) {
     if (!res || !res.ok) throw new Error(`explorer /tx/${txid}: HTTP ${res ? res.status : 'no response'}`)
     const tx = await res.json()
     if (!tx || typeof tx !== 'object') throw new Error(`explorer /tx/${txid}: malformed response`)
-    return tx.status && tx.status.confirmed ? 'final' : 'pending'
+    return tradeChainStatus(tx.status, ctx.finality, txid)
   }
 
   return { balance: (asset) => ctx.balance(asset), fee, take, status }

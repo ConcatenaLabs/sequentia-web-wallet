@@ -22,9 +22,11 @@
 //                      openCourierSession): { send, recv, fail, close }
 //   gatedScript(terms) -> the script a gated order's terms build, or null (optional)
 //   fetchJson(url, init) -> parsed JSON, throwing an Error whose message is the server's
+//   finality(txid, status) -> optional live finality check (true only when final)
 //   now()           -> seconds
 // }
 
+import { tradeChainStatus } from './trade-finality.js'
 import { buildTx, psetOf, readTx } from './restricted-trade.js'
 import { explorerScriptHash } from './explorer-script-hash.js'
 
@@ -138,8 +140,8 @@ export function makeRestrictedHost (ctx) {
     // The coins a trade held, given back when it ends without spending them.
     release (coins) { for (const c of coins || []) held.delete(key(c)) },
     releaseAll () { held.clear(); only = null },
-    // A transaction's state on the chain: 'confirmed' once in a block, 'pending' while the
-    // explorer holds it unconfirmed, 'unknown' only when the explorer answers 404 (null or
+    // Explicit finality (or the host check) gates settlement; legacy hosts expose only
+    // 'confirmed'. Pending while unfinal or unconfirmed, 'unknown' only when the explorer answers 404 (null or
     // status 404). Any other explorer or network error throws rather than reading as 'unknown'.
     async status (txid) {
       let tx
@@ -148,7 +150,7 @@ export function makeRestrictedHost (ctx) {
         throw e
       }
       if (tx == null) return 'unknown'
-      return tx.status && tx.status.confirmed ? 'confirmed' : 'pending'
+      return tradeChainStatus(tx.status, ctx.finality, txid, 'confirmed')
     },
     readTx,
   }
