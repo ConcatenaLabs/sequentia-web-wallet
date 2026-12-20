@@ -115,6 +115,7 @@ test('sends go where the destination says, priced by the wallet first', async ()
     pay: (a) => ({ state: 'complete', preimage: 'ab'.repeat(32), max: a.max_fee_sats }),
     offboard_fee: () => ({ fee: '900' }),
     offboard: () => ({ txid: 'cd'.repeat(32) }),
+    history: () => [],
   })
   const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
   await ark.open()

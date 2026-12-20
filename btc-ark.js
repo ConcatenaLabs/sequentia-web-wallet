@@ -548,7 +548,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       if (r.state === 'failed') throw new Error(r.reason || 'the payment failed')
       // 'complete' once the payee took it; 'pending' while they hold it (payOutcome follows it).
       r = { ...r, hash }
-    } else r = await run('offboard', { address: dest, sats: String(q.sats) }, PAY_TIMEOUT_MS)
+    } else r = await sendOffboard(run, dest, q.sats)
     refresh().catch(() => {})
     return { route: q.route, fee: q.fee, sats: q.sats, ...r }
   }
@@ -696,5 +696,28 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     exitStart: (vtxos) => run('exit_start', vtxos ? { vtxos } : {}, PAY_TIMEOUT_MS).then((r) => { keepCost(String(r.cost), String(r.amount)); exitAt = 0; exitPending = true; exitHolds = true; return r }),
     exitStatus: () => run('exit_status', {}),
     close () { if (timer) clearInterval(timer); timer = null; if (worker) worker.terminate(); worker = null; isOpen = false; opened = null },
+  }
+}
+
+// The wasm interface exposes history and sync, but not pending_offboards. Only a new
+// movement for this destination and amount can resolve a parked send.
+export async function sendOffboard(run, address, sats, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+  const before = await run('history');
+  const ids = new Set(before.map(m => m.id));
+  const match = rows => rows.find(m => !ids.has(m.id) && m.subsystem?.name === 'bark.offboard'
+    && m.sent_to?.some(d => d.destination?.value === address && BigInt(d.amount) === BigInt(sats)));
+  let original;
+  try { return await run('offboard', { address, sats: String(sats) }, PAY_TIMEOUT_MS); }
+  catch(e) { original = e; }
+  const parked = /offboard \S+ could not complete yet \(parked in [\s\S]+\); it remains pending and will be retried on wallet sync/.test(String(original?.message || original));
+  let movement = match(await run('history').catch(() => []));
+  if (!parked && !movement) throw original;
+  for (;;) {
+    if (movement?.status === 'successful') return { state: 'complete' };
+    if (['failed', 'canceled'].includes(movement?.status)) throw original;
+    await pause(3000);
+    // A failed read/sync does not prove that the persisted payment has failed.
+    await run('sync').catch(() => {});
+    movement = match(await run('history').catch(() => []));
   }
 }

@@ -1,3 +1,4 @@
+import { minimumPaymentWords } from './default-arca.js'
 // LEAVES: coins held as leaves of an operator's tree, and the wallet's mode.
 //
 // The mode is one setting, kept for each wallet, user mode until the user changes it.
@@ -426,8 +427,15 @@ export function devRefusal (e) {
 
 // A refusal for user mode: the bond's, a frozen coin's and one the operator declines said
 // plainly; every other refusal as it is.
-export function plainRefusal (e) {
+export function plainRefusal (e, assetMeta = () => null) {
   const m = String((e && e.message) || '')
+  if (/below the operator's smallest leaf/.test(m)) {
+    const minimum = m.match(/smallest leaf in asset [^ ,]+, (\d+)/) || m.match(/smallest leaf in asset \S+ \((\d+) atoms\)/) || m.match(/smallest leaf (\d+)/);
+    const asset = m.match(/smallest leaf in asset ([^ ,]+)/)?.[1];
+    let meta; try { meta = asset && assetMeta(asset); } catch {}
+    const message = minimum ? minimumPaymentWords(minimum[1], meta?.precision || 0, meta?.ticker || 'atoms') : "That's less than the least that can be sent in seconds. Nothing was sent.";
+    return new LeafError({ kind: e.kind || 'refused', code: e.code, status: e.status, message });
+  }
   // The operator's own reason, when it asks for the wallet to be updated: said so, plainly.
   if (e && e.code === 'declined' && /\bupdate the wallet\b/i.test(m)) return new LeafError({ kind: e.kind || 'refused', code: e.code, status: e.status, message: UPDATE_WORDS })
   if (e && e.code === 'declined') return new LeafError({ kind: e.kind || 'refused', code: e.code, status: e.status, message: DECLINED_WORDS })
@@ -3258,7 +3266,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     pay: (cmd, args) => {
       if (!S.open) return Promise.reject(new LeafError({ kind: 'refused', message: 'this wallet holds no leaves' }))
       const read = COMPOSER_READS.has(String(cmd))
-      const fail = (e) => { throw dev() ? devRefusal(e) : plainRefusal(e) }
+      const fail = (e) => { throw dev() ? devRefusal(e) : plainRefusal(e, ctx.assetMeta) }
       if (!S.holds && read) return run(cmd, args || {}).catch(fail)
       if (!S.holds && cmd === 'sync') return run('sync', args || {}).catch(fail)
       return asking(() => (read ? run(cmd, args || {}) : paying(cmd, args || {}))).catch(fail)
@@ -3380,7 +3388,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       return asking(async () => {
         while (S.busy) await sleep(50)
         const t1 = now()
-        const v = await act('send', () => paying('send', { request: text, amount: String(amount), asset }, stage), { answerFirst: true }).catch((e) => { throw dev() ? devRefusal(e) : plainRefusal(e) })
+        const v = await act('send', () => paying('send', { request: text, amount: String(amount), asset }, stage), { answerFirst: true }).catch((e) => { throw dev() ? devRefusal(e) : plainRefusal(e, ctx.assetMeta) })
         log(`[leaves] send: waited ${t1 - t0} ms for the wallet, paid in ${now() - t1} ms`)
         if (ctx.onChange) try { ctx.onChange() } catch {}
         return v

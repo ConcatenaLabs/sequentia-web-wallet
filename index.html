@@ -1922,7 +1922,7 @@ import { STAKE_WORDS, poolName, formatDate, poolPayout } from './stake-words.js'
 import { mountLeaves, devModeOn, frozenSentence, servedPairs } from './leaves.js';
 import { REPORT_WORDS, REPORT_URL, createErrorLog, buildReport, refusal, sendReport, sentWords } from './problem-report.js';
 import { receiveFeeText } from './receive-fee.js';
-import { DEFAULT_WORDS, settleWords, arrivingRows, boardMinutes, roundMinutes, causeWhen, statedSeconds, BOARD_QUIET_MS, sendableNow, sendableAfterFreeing, feeFromRefusal, addressRoute, codeRoute, codeMost, arrivalMinutes, offboardOutcome, offboardEnds, offboardNewsText, heldAssetList, vestingShort, homeSummary, homeOnWay, homeHours, receiveCodeRetry, treeSendMax, amountFits, moveOutMinutes, arrivingSyncDue } from './default-arca.js';
+import { minimumPaymentRefusal, DEFAULT_WORDS, settleWords, arrivingRows, boardMinutes, roundMinutes, causeWhen, statedSeconds, BOARD_QUIET_MS, sendableNow, sendableAfterFreeing, feeFromRefusal, addressRoute, codeRoute, codeMost, arrivalMinutes, offboardOutcome, offboardEnds, offboardNewsText, heldAssetList, vestingShort, homeSummary, homeOnWay, homeHours, receiveCodeRetry, treeSendMax, amountFits, moveOutMinutes, arrivingSyncDue } from './default-arca.js';
 import { mountLightningToArk, allowanceAtoms, CLOSE_UNILATERAL_S } from './lightning-to-ark.js';
 import { buildPayCode, readPayCode, nameLnurlUrl } from './pay-code.js';
 import { nextReceiveIndex, shownReceiveIndex } from './receive-index.js';
@@ -3160,6 +3160,7 @@ async function treeSendReview(r, onDone, note){
   // through after the next settlement (leaves.js paying). So does what is held on the chain, moved in
   // first (`r.bringIn`, payCodeRoute), less what that keeps back for its fees. Only more than the
   // wallet holds is said here.
+  if(!devMode()){ const refusal = minimumPaymentRefusal(leavesApi.info(), r.asset, atoms, m0); if(refusal) throw new Error(refusal); }
   const bring = !!r.bringIn && !devMode();
   let all = (leavesApi.leafAtoms(r.asset) || 0n) + onItsWay(r.asset);
   if(bring){ const more = chainMovable(r.asset) - bringMargin(r.asset); if(more > 0n) all += more; }
@@ -5761,7 +5762,7 @@ async function btcArkSendReview(r, onDone, satPerVb = 0){
   const {m, ok, st} = modalRows({ title: BTC_WORDS.review(what), kv });
   ok.textContent = BTC_WORDS.send;
   ok.onclick = async()=>{
-    ok.disabled = true; st.className = 'status'; st.innerHTML = '<span class="spin"></span>' + BTC_WORDS.sending;
+    ok.disabled = true; st.className = 'status'; st.innerHTML = '<span class="spin"></span>' + BTC_WORDS.sending + ' Keep this page open until it is sent.';
     const t0 = performance.now();
     try{
       const res = await btcArk.send(r.addr, q.sats);
@@ -5799,7 +5800,7 @@ async function btcSplitReview(r, { chainAddr, chain, ark, arkTo, satPerVb }, onD
   const {m, ok, st} = modalRows({ title: BTC_WORDS.review(what), kv });
   ok.textContent = BTC_WORDS.send;
   ok.onclick = async()=>{
-    ok.disabled = true; st.className = 'status'; st.innerHTML = '<span class="spin"></span>' + BTC_WORDS.sending;
+    ok.disabled = true; st.className = 'status'; st.innerHTML = '<span class="spin"></span>' + BTC_WORDS.sending + ' Keep this page open until it is sent.';
     try{ await btcArk.send(arkTo, ark); }
     catch(e){ st.className = 'status err'; st.textContent = btcFailText(e); ok.disabled = false; return; }
     ok.classList.add('hide'); { const no = m.querySelector('button.ghost'); if(no) no.textContent = 'Close'; }
