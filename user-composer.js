@@ -587,10 +587,10 @@ export function mountUserComposer (ctx) {
   }
   // What a trade brought: a composed purchase that ended at its first step brought that step's asset.
   // What it holds of that asset: what the move put on the chain once it has, else the coin itself.
-  const got = (r) => (r.source === 'composed' && r.ended === 'via' ? amt(r.via, r.viaOut ? r.viaOut.value : r.viaAtoms) : amt(r.ticket.receiveAsset, r.ticket.amountOut))
+  const got = (r) => (r.source === 'composed' && r.ended === 'via' ? amt(r.via, r.viaOut ? r.viaOut.value : r.viaAtoms) : amt(r.ticket.receiveAsset, r.ticket.receiveAsset === 'BTC' ? (r.btcNet ?? r.ticket.amountOut) : r.ticket.amountOut))
   // The fees a trade paid: a composed purchase that ended holding its first step's asset, that
   // step's and, once made, the move's.
-  const feesOf = (r) => (r.ended !== 'via' ? r.ticket.fees : [...(r.firstFees || []), ...(r.viaOut && r.move ? [{ asset: r.via, atoms: r.move.fee }] : [])])
+  const feesOf = (r) => (r.ended !== 'via' ? [...(r.ticket.fees || []), ...(r.btcReceiveFee != null && BigInt(r.btcReceiveFee) > 0n ? [{ asset: 'BTC', atoms: r.btcReceiveFee }] : [])] : [...(r.firstFees || []), ...(r.viaOut && r.move ? [{ asset: r.via, atoms: r.move.fee }] : [])])
   const what = (r) => `${amt(r.ticket.payAsset, r.ticket.amountIn)} → ${got(r)}`
 
   function paintTrades () {

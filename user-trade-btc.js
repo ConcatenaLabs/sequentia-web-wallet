@@ -377,6 +377,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, fi
     const inv = await B().invoiceStatus(rec.hash).catch(() => ({ status: 'unknown' }))
     if (inv.status === 'paid') {
       rec.btcPaid = true
+      if (inv.net != null && inv.receiveFee != null) { rec.btcNet = String(inv.net); rec.btcReceiveFee = String(inv.receiveFee) }
       if (p.state !== 'paid' && inv.preimage && !rec.posted) {
         try { await run('lightning_post_preimage', { hash: rec.hash, preimage: inv.preimage }); rec.posted = true } catch (e) { log('[user trade] post preimage:', e.message) }
       }

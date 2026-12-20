@@ -518,3 +518,20 @@ test('a payment whose call times out is followed by its hash, not said unsent', 
   await assert.rejects(ark.send(LNTB), /expiry is too low/, 'never sent: the error stands')
   ark.close()
 })
+
+test('ark receive quote and settled movement expose net BTC and actual receive fee', async () => {
+  const { w, asked } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '950', total: '950' }),
+    receive_fee: () => ({ fee: '50', net: '950' }),
+    receive_status: () => ({ state: 'paid', amount: '1000', preimage: 'bb' }),
+    history: () => [{ status: 'successful', subsystem: { name: 'bark.lightning_receive' }, metadata: { payment_hash: 'abcd' }, effective_balance: 950 }],
+  })
+  const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await ark.open()
+  assert.deepEqual(await ark.receiveFee(1000n), { fee: '50', net: '950' })
+  assert.deepEqual(asked.find(x => x.command === 'receive_fee').args, { sats: '1000' })
+  assert.deepEqual(await ark.lightning().invoiceStatus('ABCD'), { status: 'paid', preimage: 'bb', net: '950', receiveFee: '50' })
+  assert.deepEqual(await ark.lightning().invoiceStatus('other'), { status: 'paid', preimage: 'bb' })
+  ark.close()
+})

@@ -601,6 +601,12 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     return boarding
   }
 
+  // The ark estimates the deduction and net amount in satoshis.
+  async function receiveFee (sats) {
+    await open()
+    return run('receive_fee', { sats: String(sats) })
+  }
+
   // A Lightning invoice paid into the ark. -> { invoice, payment_hash, expires_at }
   async function invoice (sats, description = 'Receive BTC') {
     await open()
@@ -642,7 +648,11 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       async decode (inv) { return read(inv) },
       async invoiceStatus (hash) {
         const r = await run('receive_status', { hash, claim: true })
-        if (r.state === 'paid') return { status: 'paid', preimage: r.preimage }
+        if (r.state === 'paid') {
+          const movements = await run('history').catch(() => [])
+          const m = (Array.isArray(movements) ? movements : []).find((m) => m.status === 'successful' && m.subsystem?.name === 'bark.lightning_receive' && m.metadata?.payment_hash?.toLowerCase() === String(hash).toLowerCase())
+          return { status: 'paid', preimage: r.preimage, ...(m && r.amount != null && big(m.effective_balance) > 0n && big(r.amount) >= big(m.effective_balance) ? { net: String(m.effective_balance), receiveFee: String(big(r.amount) - big(m.effective_balance)) } : {}) }
+        }
         if (r.state === 'unknown') return { status: 'unknown' }
         return { status: 'unpaid' }
       },
@@ -676,7 +686,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
 
   return {
     open, isOpen: () => isOpen, read: () => isOpen && read, refresh, renewDue, figures: () => figures, info: () => info,
-    route: (to) => routeOf(to, decode), quote, max, send, payOutcome, board, invoice, invoiceCommitted, received, lightning, run,
+    route: (to) => routeOf(to, decode), quote, max, send, payOutcome, board, receiveFee, invoice, invoiceCommitted, received, lightning, run,
     // The last Bitcoin ark watchtower plan (covered, uncovered, not worth it), for developer mode.
     towerPlan: () => lastPlan,
     // Leaving the Ark alone: what default mode says (exitNote), whether the wallet keeps what arrives

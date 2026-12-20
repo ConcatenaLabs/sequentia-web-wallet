@@ -113,8 +113,8 @@ export function tradeRows (records) {
       // what was paid.
       out.push({ kind: 'swap', at, trade: r, legs: r.undoneBack ? [] : [{ asset: t.payAsset, atoms: '-' + String(big(t.amountIn) - big(r.cancelFees) - big(r.shapeFees)) }], fees: [] })
     } else if (['sent', 'waiting', 'settled'].includes(r.state) || (r.state === 'confirming' && r.uncertain)) {
-      out.push({ kind: 'swap', at, trade: r, legs: [{ asset: t.payAsset, atoms: '-' + String(big(t.amountIn)) }, { asset: t.receiveAsset, atoms: String(big(t.amountOut)) }],
-        fees: (t.fees || []).filter((f) => big(f.atoms) > 0n) })
+      out.push({ kind: 'swap', at, trade: r, legs: [{ asset: t.payAsset, atoms: '-' + String(big(t.amountIn)) }, { asset: t.receiveAsset, atoms: String(big(t.receiveAsset === 'BTC' ? (r.btcNet ?? t.amountOut) : t.amountOut)) }],
+        fees: [...(t.fees || []), ...(t.receiveAsset === 'BTC' && r.btcReceiveFee != null ? [{ asset: 'BTC', atoms: String(r.btcReceiveFee) }] : [])].filter((f) => big(f.atoms) > 0n) })
     } else if (r.state === 'returned' && (r.feesPaid || []).length) {
       out.push({ kind: 'returned', at, trade: r, legs: [], fees: r.feesPaid.filter((f) => big(f.atoms) > 0n) })
     }
