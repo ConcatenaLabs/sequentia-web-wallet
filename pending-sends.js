@@ -29,36 +29,66 @@ export function pendingSends (store, tag) {
   try { const v = JSON.parse(store.getItem(keyOf(tag)) || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
 }
 function save (store, tag, list) {
-  try { if (list.length) store.setItem(keyOf(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(keyOf(tag)); else store.setItem(keyOf(tag), '[]') } catch {}
+  try { if (list.length) store.setItem(keyOf(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(keyOf(tag)); else store.setItem(keyOf(tag), '[]') } catch (e) { throw e }
 }
+// Send IDs are never reused. Retain in-memory tombstones after deletion so an
+// older hydration already in flight cannot reinsert a completed payment.
+const deleted = new WeakMap()
+function dead(store, tag) {
+  let tags = deleted.get(store); if (!tags) deleted.set(store, tags = new Map())
+  if (!tags.has(tag)) tags.set(tag, new Set(JSON.parse(store.getItem(keyOf(tag) + '.deleted') || '[]')))
+  return tags.get(tag)
+}
+function saveDead(store, tag) { store.setItem(keyOf(tag) + '.deleted', JSON.stringify([...dead(store, tag)])) }
 export function putPending (store, tag, rec) {
-  const list = pendingSends(store, tag).filter((r) => r.id !== rec.id)
-  list.push(rec)
-  save(store, tag, list)
-  return rec
+  const snapshot = { ...rec }
+  const cache = () => {
+    if (dead(store, tag).has(snapshot.id)) return
+    const list = pendingSends(store, tag).filter((r) => r.id !== snapshot.id)
+    list.push(snapshot)
+    save(store, tag, list)
+  }
+  // Without IDB preserve the legacy synchronous cache. With IDB, Activity must not see
+  // the new stage before its durable commit, even if another event renders the page.
+  let available = false
+  try { available = !!globalThis.indexedDB } catch {}
+  if (!available) cache()
+  const entry = { ...snapshot, key: keyOf(tag) + ':' + rec.id, tag }
+  return durable('readwrite', (os) => dead(store, tag).has(snapshot.id) ? null : os.put(entry)).then(() => { if (available) cache(); return rec })
 }
 export function dropPending (store, tag, id) {
+  dead(store, tag).add(id)
+  saveDead(store, tag)
   save(store, tag, pendingSends(store, tag).filter((r) => r.id !== id))
+  return durable('readwrite', (os) => os.delete(keyOf(tag) + ':' + id)).then(committed => {
+    if (committed) {
+      const key = keyOf(tag) + '.deleted'
+      const remaining = JSON.parse(store.getItem(key) || '[]').filter(x => x !== id)
+      store.setItem(key, JSON.stringify(remaining))
+    }
+  })
 }
 // The stage hook leaves.js calls (payCode / offboard `stage`): writes each stage of `rec` down
 // before the library is asked, so a page that closes then finds it as it was.
 export function stageWriter (store, tag, rec) {
-  return (stage) => { rec.state = stage; putPending(store, tag, rec) }
+  return (stage) => { rec.state = stage; return putPending(store, tag, rec) }
 }
 // What a page that opens does with the records it finds, at `nowMs`: the ones it asks again
 // (`resume`, kept in the store until they end), and the ones it drops (`dropped`, each with why:
 // 'asking' or 'lapsed', removed from the store here).
-export function takePending (store, tag, nowMs = Date.now()) {
+export function takePending (store, tag, nowMs = Date.now(), live = new Set()) {
   const resume = [], dropped = []
   for (const r of pendingSends(store, tag)) {
     if (!r || !r.id) continue
+    if (live.has(r.id)) { resume.push(r); continue }
     if (nowMs - Number(r.at || 0) > PENDING_MOST_MS) dropped.push({ ...r, why: 'lapsed' })
     else if (r.state === 'waiting' || r.state === 'moving') resume.push(r)
     else dropped.push({ ...r, why: 'asking' })
   }
   save(store, tag, resume)
+  const cleanup = Promise.all(dropped.map(d => dropPending(store, tag, d.id).catch(() => {})))
   for (const d of dropped) noteEnd(store, tag, d, d.why === 'asking' ? 'unknown' : 'lapsed', nowMs)
-  return { resume, dropped }
+  return { resume: resume.filter(r => !live.has(r.id)), dropped, cleanup }
 }
 
 // The same payment (asset, amount, recipient) written down and not ended: a second one asked
@@ -80,4 +110,58 @@ export function noteEnd (store, tag, rec, why, nowMs = Date.now()) {
 export function markEndTold (store, tag, id) {
   const list = pendingEnds(store, tag).filter((e) => e.id !== id)
   try { if (list.length) store.setItem(endsKey(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(endsKey(tag)); else store.setItem(endsKey(tag), '[]') } catch {}
+}
+
+// Resolve only on transaction completion: request success precedes the durable commit.
+let transactions = Promise.resolve()
+function durable (mode, action) {
+  const next = transactions.then(() => transact(mode, action))
+  transactions = next.catch(() => {})
+  return next
+}
+export let pendingTimeoutMs = 5000
+export function setPendingTimeout(ms) { pendingTimeoutMs = ms }
+async function transact (mode, action) {
+  let db
+  try {
+    if (!globalThis.indexedDB) return
+    try {
+      db = await new Promise((resolve, reject) => {
+        let done = false
+        const timer = setTimeout(() => { done = true; reject(new Error('Pending payment storage open timed out')) }, pendingTimeoutMs)
+        const fail = (e) => { done = true; clearTimeout(timer); reject(e) }
+        let r
+        try { r = indexedDB.open('swk.pendingSends', 1) } catch (e) { fail(e); return }
+        r.onupgradeneeded = () => r.result.createObjectStore('sends', { keyPath: 'key' })
+        r.onsuccess = () => { if (done) { r.result.close(); return }; done = true; clearTimeout(timer); resolve(r.result) }
+        r.onerror = () => fail(r.error)
+        r.onblocked = () => fail(new Error('Pending payment storage blocked'))
+      })
+    } catch { return } // Disabled IDB: caller must successfully persist its local cache.
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('sends', mode, { durability: 'strict' })
+      let value
+      const timer = setTimeout(() => { try { tx.abort() } catch {}; reject(new Error('Pending payment storage transaction timed out')) }, pendingTimeoutMs)
+      tx.oncomplete = () => { clearTimeout(timer); resolve(mode === 'readwrite' ? true : value) }
+      tx.onabort = tx.onerror = () => { clearTimeout(timer); reject(tx.error || new Error('Pending payment storage failed')) }
+      try {
+        const request = action(tx.objectStore('sends'))
+        if (request) request.onsuccess = () => { value = request.result }
+      } catch (e) { clearTimeout(timer); try { tx.abort() } catch {}; reject(e) }
+    })
+  } finally { if (db) db.close() }
+}
+
+export async function loadPending (store, tag) {
+  const disk = await durable('readonly', (os) => os.getAll())
+  const merged = new Map(pendingSends(store, tag).map((r) => [r.id, r]))
+  for (const { key, tag: wallet, ...rec } of disk || []) {
+    if (wallet === tag) merged.set(rec.id, rec)
+  }
+  const tombstones = dead(store, tag)
+  for (const id of tombstones) dropPending(store, tag, id).catch(() => {})
+  const list = [...merged.values()].filter(r => !tombstones.has(r.id))
+  save(store, tag, list)
+  await Promise.all(list.map((rec) => putPending(store, tag, rec)))
+  return list
 }

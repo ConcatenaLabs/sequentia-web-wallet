@@ -11,7 +11,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY, LeafError } from './leaves.js'
 import { settleWords } from './default-arca.js'
-import { stageWriter, dropPending, samePending } from './pending-sends.js'
+import { putPending, stageWriter, dropPending, samePending } from './pending-sends.js'
 import { DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, addressRoute } from './default-arca.js'
 
 const X = '75'.repeat(32)
@@ -100,8 +100,8 @@ async function mount (t) {
 // The page's own functions, on a stand-in document, with `leavesApi` the mounted module.
 function page (leavesApi) {
   const modals = []
-  const deps = {
-    leavesApi, DEFAULT_WORDS, settleWords, stageWriter, dropPending, samePending, sendableNow, offboardOutcome, arrivalMinutes,
+  const deps = { _livePendingIds: new Map(),
+    leavesApi, DEFAULT_WORDS, settleWords, putPending, stageWriter, dropPending, samePending, sendableNow, offboardOutcome, arrivalMinutes,
     devMode: () => false,
     assetMeta: () => ({ ticker: 'XT', precision: 8 }),
     parseAtoms: (s, p) => BigInt(Math.round(Number(s) * 10 ** p)),
@@ -209,7 +209,7 @@ test('Send lists an asset whose only money is still arriving, so it can be chose
   const { api } = await mount(t)
   const opts = []
   const sel = { value: '', innerHTML: '', options: opts, appendChild: (o) => { opts.push(o); return o } }
-  const deps = {
+  const deps = { _livePendingIds: new Map(),
     leavesApi: api, lnLastStatus: null, oampBalances: {}, devMode: () => false,
     balObj: () => ({}), el: () => ({}), assetMeta: () => ({ ticker: 'XT' }), lnBalanceFor: () => 0n, vestingFor: () => 0n,
     heldAssetList: (await import('./default-arca.js')).heldAssetList,
