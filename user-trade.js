@@ -1626,11 +1626,22 @@ export function createEngine (deps) {
       .sort((a, b) => (b.s.receive > a.s.receive ? 1 : b.s.receive < a.s.receive ? -1 : 0))
     if (!ind.length) return { ok: false, why: all.length ? 'too-small' : 'not-offered' }
     const best = ind[0]
+    let minutes = plan.minutes
+    if (plan.tree > 0n) {
+      // Read the operator's round timing without starting a refresh or moving money.
+      const coins = await run('coins')
+      const info = await run('info')
+      const limit = Number(info?.server_info?.depth_limit)
+      if (coins.some((c) => c.asset === payAsset &&
+        (c.state !== 'live' || c.hops == null || !Number.isFinite(limit) || Number(c.hops) >= limit - 1))) {
+        minutes = Math.max(minutes, settleMinutesOf(info))
+      }
+    }
     const ticket = { payAsset, receiveAsset, amountIn: String(A), amountOut: String(best.s.receive),
       fees: [{ asset: payAsset, atoms: String(plan.margin), most: true }],
-      source: best.e.source, asked: String(A), bringIn: plan.minutes }
+      source: best.e.source, asked: String(A), bringIn: minutes }
     const want = A + big(plan.margin) - plan.tree
-    return { ok: true, ticket, choice: { source: 'bring-in', payAsset, entry: best.e, minutes: plan.minutes, want: want > 0n ? want : 0n } }
+    return { ok: true, ticket, choice: { source: 'bring-in', payAsset, entry: best.e, minutes, want: want > 0n ? want : 0n } }
   }
 
   let refreshedDesks = new Set()
@@ -2154,20 +2165,24 @@ export function createEngine (deps) {
     // The record as stored now: never written back over a state another follow moved it to.
     const stored = records().find((r) => r.id === rec.id)
     if (!stored || stored.state !== 'settling') return stored || rec
-    // How long it may wait: what the library first said it takes, twice, with a margin (settleBound),
-    // kept on the record so a page opened later holds it to the same bound. A trade paid with money
-    // moved in first already waits its ticket's minutes (bringMost): the library's word, counted from
-    // when it first spoke, extends that bound, never shortens it, so the move and the settle are one
-    // wait, the later of the two.
+    // The ticket's bound stays fixed. One later library estimate may extend it,
+    // with the same new time shown in the row; repeated polls cannot renew it.
     if (v && !v.ready && v.final_in_seconds != null) {
-      if (rec.settleMost == null) rec.settleMost = settleBound(v.final_in_seconds)
-      else if (rec.bringIn && !rec.settleHeard) {
-        const since = rec.settleSince || rec.at || now()
-        rec.settleMost = Math.max(rec.settleMost, now() - since + settleBound(v.final_in_seconds))
+      const n = nextFinalBy(rec.finalBy != null ? { finalBy: rec.finalBy, step: rec.finalStep ?? null } : null, v, now())
+      if (rec.bringIn) {
+        const since = rec.settleSince || rec.at
+        const deadline = since + rec.settleMost
+        if (!rec.waitExtended && n.finalBy > deadline) {
+          rec.waitExtended = true
+          rec.settleMost = n.finalBy - since
+          rec.finalBy = n.finalBy
+        } else if (rec.finalBy == null) rec.finalBy = deadline
+        rec.finalStep = n.step
+      } else {
+        if (rec.settleMost == null) rec.settleMost = settleBound(v.final_in_seconds)
+        rec.finalBy = n.finalBy; rec.finalStep = n.step
       }
       rec.settleHeard = true
-      const n = nextFinalBy(rec.finalBy != null ? { finalBy: rec.finalBy, step: rec.finalStep ?? null } : null, v, now())
-      rec.finalBy = n.finalBy; rec.finalStep = n.step
       put(rec)
     }
     const upTo = rec.settleMost || most
