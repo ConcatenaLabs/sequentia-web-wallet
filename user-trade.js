@@ -418,11 +418,11 @@ export function tradeStateWord (r, now = Date.now()) {
   if (r.state === 'returned' && r.whyKind === 'gone') return W.returnedGone
   // Confirmed, and what it pays being settled first (or moved in first): it goes ahead by itself once
   // through, within one wait (settlingBy: the later of the move's minutes and what the library last
-  // said), and past that by two minutes, that it takes longer.
+  // said). Moves show taking longer during their two-minute grace period.
   if (r.state === 'settling') {
     const by = settlingBy(r)
     if (by == null) return W.settling
-    return now > by + 120_000 ? W.goesThroughLate : W.goesThrough(Math.max(1, Math.ceil((by - now) / 60_000)))
+    return now > by + (r.bringIn ? 0 : SETTLE_LATE_MS) ? W.goesThroughLate : W.goesThrough(Math.max(1, Math.ceil((by - now) / 60_000)))
   }
   if (r.state === 'returned' || r.state === 'failed') return W.returned
   if (r.state === 'confirming') return W.sending
@@ -1626,17 +1626,24 @@ export function createEngine (deps) {
       .sort((a, b) => (b.s.receive > a.s.receive ? 1 : b.s.receive < a.s.receive ? -1 : 0))
     if (!ind.length) return { ok: false, why: all.length ? 'too-small' : 'not-offered' }
     const best = ind[0]
-    let minutes = plan.minutes
-    if (plan.tree > 0n) {
-      // Read the operator's round timing without starting a refresh or moving money.
-      const coins = await run('coins')
-      const info = await run('info')
-      const limit = Number(info?.server_info?.depth_limit)
-      if (coins.some((c) => c.asset === payAsset &&
-        (c.state !== 'live' || c.hops == null || !Number.isFinite(limit) || Number(c.hops) >= limit - 1))) {
-        minutes = Math.max(minutes, settleMinutesOf(info))
-      }
-    }
+    const minutes = await (async () => {
+      try {
+        const bringAtoms = A + big(plan.margin) - plan.tree
+        const needFromTree = A - (bringAtoms > 0n ? bringAtoms : 0n)
+        if (needFromTree <= 0n) return plan.minutes
+        const coins = await run('coins', { held: true, brief: true })
+        const info = await operatorInfo()
+        if (!info) return plan.minutes
+        const limit = info.server_info?.depth_limit
+        const immediate = (coins || []).filter((c) => c.asset === payAsset &&
+          c.state === 'live' && c.hops != null && limit != null &&
+          Number(c.hops) < Number(limit) - 1)
+          .reduce((sum, c) => sum + big(c.value), 0n)
+        const roundMinutes = settleMinutesOf(info)
+        return immediate < needFromTree && Number.isFinite(roundMinutes)
+          ? Math.max(plan.minutes, roundMinutes) : plan.minutes
+      } catch { return plan.minutes }
+    })()
     const ticket = { payAsset, receiveAsset, amountIn: String(A), amountOut: String(best.s.receive),
       fees: [{ asset: payAsset, atoms: String(plan.margin), most: true }],
       source: best.e.source, asked: String(A), bringIn: minutes }
@@ -2171,11 +2178,14 @@ export function createEngine (deps) {
       const n = nextFinalBy(rec.finalBy != null ? { finalBy: rec.finalBy, step: rec.finalStep ?? null } : null, v, now())
       if (rec.bringIn) {
         const since = rec.settleSince || rec.at
-        const deadline = since + rec.settleMost
-        if (!rec.waitExtended && n.finalBy > deadline) {
+        const namedMost = rec.settleMost ?? bringMost(rec.bringMinutes)
+        rec.settleMost = namedMost
+        const deadline = since + namedMost
+        const candidate = now() + Math.max(v.usual_in_seconds ?? 0, v.final_in_seconds ?? 0) * 1000
+        if (!rec.waitExtended && Number.isFinite(candidate) && candidate > deadline) {
           rec.waitExtended = true
-          rec.settleMost = n.finalBy - since
-          rec.finalBy = n.finalBy
+          rec.settleMost = candidate - since
+          rec.finalBy = candidate
         } else if (rec.finalBy == null) rec.finalBy = deadline
         rec.finalStep = n.step
       } else {
@@ -2185,7 +2195,7 @@ export function createEngine (deps) {
       rec.settleHeard = true
       put(rec)
     }
-    const upTo = rec.settleMost || most
+    const upTo = (rec.settleMost || most) + (rec.bringIn ? SETTLE_LATE_MS : 0)
     if (!v || !v.ready) { if (now() - (rec.settleSince || rec.at) > upTo) return late(); syncShared(); return rec }
     // Through, by the wallet's word, but the last price asked was refused for coins that wait for a
     // round: the other side is asked again only once that refusal's wait is through.
