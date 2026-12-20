@@ -659,6 +659,7 @@ function normMarket(m){
 // init / render
 // ---------------------------------------------------------------------------
 export function initSwap(ctx){
+  if (!C || C.signer !== ctx.signer){ _lostHadSpends = false; _lostScanAt = 0; }
   C = ctx;
   X = ctx.xroute || null;     // cross-chain bridge wired in index.html (see initSwapTab)
   L = ctx.ln || null;         // Lightning (LSP) bridge wired in index.html (see initSwapTab)
@@ -10548,9 +10549,23 @@ async function renderMyOrders(){
   for (const r of PLACED){
     const listed = orders.find(o => {
       const c = o.covenant || o.Covenant;
-      return c && r.covTxid && c.covenant_txid === r.covTxid && Number(c.covenant_vout) === Number(r.covVout);
+      const amountMatches = (a, b) => a != null && b != null && /^\d+$/.test(String(a)) && /^\d+$/.test(String(b)) && BigInt(a) === BigInt(b);
+      const maker = o.maker_pubkey || o.makerPubkey || o.maker;
+      const localMaker = r.maker_pubkey || r.makerPubkey || r.maker;
+      return c && r.covTxid && c.covenant_txid === r.covTxid && Number(c.covenant_vout) === Number(r.covVout)
+        && (o.payAsset || o.offer_asset || o.offerAsset) === (r.advertiseAs || r.pay)
+        && (o.recvAsset || o.want_asset || o.wantAsset) === r.receive
+        && amountMatches(o.payAtoms ?? o.offer_amount ?? o.offerAmount, r.sellAtoms)
+        && amountMatches(o.recvAtoms ?? o.want_amount ?? o.wantAmount, r.recvAtoms)
+        && (!maker || !localMaker || String(maker).toLowerCase() === String(localMaker).toLowerCase());
     });
     if (listed && (r.offerId !== (listed.offer_id || listed.offerId) || !r.posted)){
+      const newId = listed.offer_id || listed.offerId;
+      if (!newId) continue;
+      if (_ordStatus[r.offerId] && r.offerId !== newId){
+        _ordStatus[newId] = _ordStatus[newId] || _ordStatus[r.offerId];
+        delete _ordStatus[r.offerId];
+      }
       r.offerId = listed.offer_id || listed.offerId; r.posted = true; matchedRestored = true;
     }
   }
@@ -10568,15 +10583,17 @@ async function renderMyOrders(){
   const localRows = localReclaim.map(r => {
     const give = C.assetMeta(r.pay), want = C.assetMeta(r.receive);
     const rest = BigInt(r.restAtoms || r.sellAtoms);
+    const wantText = r.recvAtoms != null && /^\d+$/.test(String(r.recvAtoms))
+      ? ` · want ${esc(C.fmtAtoms(BigInt(r.recvAtoms), want.precision))} ${esc(want.ticker)}` : '';
     // Before its lock opens the covenant has no way back but a fill: say until when, and how long
     // that is, instead of a Reclaim that answers with a toast and does nothing.
     const ls = lockState(r.expiry, tipNow);
     const locked = ls.known && !ls.open;
     if (!r.posted && !r.delisted && locked) return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)} · want ${esc(C.fmtAtoms(BigInt(r.recvAtoms), want.precision))} ${esc(want.ticker)} · funded on-chain, not listed yet</span>
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${wantText} · funded on-chain, not listed yet</span>
       <button type="button" class="ghost swrepost" data-id="${esc(r.offerId)}">List it</button><button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}">Cancel</button></div>`;
     return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''} · want ${esc(C.fmtAtoms(BigInt(r.recvAtoms), want.precision))} ${esc(want.ticker)} · delisted · ${locked
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''}${wantText} · delisted · ${locked
         ? `locked on-chain until ${esc(ls.until)}, ${esc(lockLeftText(ls))} from now`
         : 'its lock has expired: reclaim it'}</span>
       <button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}"${locked ? ' disabled title="The covenant returns the coins only once its lock has passed."' : ''}>${locked ? 'Reclaim later' : 'Reclaim'}</button></div>`;
@@ -10649,7 +10666,10 @@ async function renderMyOrders(){
           if (rec.pegged){ try { await C.sync(); await pegOutReceivedSbtc(BigInt(out.locked)); } catch { recordPendingPegOut(BigInt(out.locked)); } }
         }
       } else if (rec && rec.covTxid != null){
-        await seqob.signAndCancel(id, makerPriv()).catch(() => {});
+        if (rec.posted || relayIds.has(id)){
+          try { await seqob.signAndCancel(id, makerPriv()); }
+          catch (e){ throw new Error('Relay cancellation failed; the order may still be listed. Retry cancellation. ' + C.prettyErr(e)); }
+        }
         rec.delisted = true; savePlaced();
         const meta = C.assetMeta(rec.pay);
         C.toast('Order delisted. The locked ' + esc(meta.ticker) + ' is reclaimable on-chain after ' + lockState(rec.expiry, tipNow).until + '.');
