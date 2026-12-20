@@ -429,7 +429,9 @@ export function devRefusal (e) {
 // plainly; every other refusal as it is.
 export function plainRefusal (e, assetMeta = () => null) {
   const m = String((e && e.message) || '')
-  if (/below the operator's smallest leaf/.test(m)) {
+  if (/change would be below the operator's smallest leaf/.test(m))
+    return new LeafError({ kind: e.kind || 'refused', code: e.code, status: e.status, message: m });
+  if (/^\d+ is below the operator's smallest leaf/.test(m)) {
     const minimum = m.match(/smallest leaf in asset [^ ,]+, (\d+)/) || m.match(/smallest leaf in asset \S+ \((\d+) atoms\)/) || m.match(/smallest leaf (\d+)/);
     const asset = m.match(/smallest leaf in asset ([^ ,]+)/)?.[1];
     let meta; try { meta = asset && assetMeta(asset); } catch {}

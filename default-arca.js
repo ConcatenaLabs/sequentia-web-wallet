@@ -1126,6 +1126,6 @@ export function minimumPaymentWords(min, precision = 0, ticker = '') {
 
 export function minimumPaymentRefusal(info, asset, atoms, meta = {}) {
   const a = info?.server_info?.assets?.find(a => a.asset === asset);
-  const min = BigInt(a?.min_leaf || 0);
+  const min = (/^\d+$/.test(String(a?.min_leaf)) ? BigInt(a.min_leaf) : 0n);
   return BigInt(atoms) < min ? minimumPaymentWords(min, meta.precision, meta.ticker) : null;
 }

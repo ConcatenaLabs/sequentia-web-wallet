@@ -548,7 +548,10 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       if (r.state === 'failed') throw new Error(r.reason || 'the payment failed')
       // 'complete' once the payee took it; 'pending' while they hold it (payOutcome follows it).
       r = { ...r, hash }
-    } else r = await sendOffboard(run, dest, q.sats)
+    } else {
+      const sendingWorker = worker
+      r = await sendOffboard(run, dest, q.sats, undefined, { active: () => isOpen && worker === sendingWorker })
+    }
     refresh().catch(() => {})
     return { route: q.route, fee: q.fee, sats: q.sats, ...r }
   }
@@ -701,23 +704,58 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
 
 // The wasm interface exposes history and sync, but not pending_offboards. Only a new
 // movement for this destination and amount can resolve a parked send.
-export async function sendOffboard(run, address, sats, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) {
-  const before = await run('history');
-  const ids = new Set(before.map(m => m.id));
-  const match = rows => rows.find(m => !ids.has(m.id) && m.subsystem?.name === 'bark.offboard'
-    && m.sent_to?.some(d => d.destination?.value === address && BigInt(d.amount) === BigInt(sats)));
+export async function sendOffboard(run, address, sats, pause = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  { active = () => true, parkedWaitMs = 600_000, now = Date.now } = {}) {
+  const uint = v => /^(0|[1-9]\d*)$/.test(String(v)) ? BigInt(v) : null;
+  const magnitude = v => uint(String(v).replace(/^-/, ''));
+  const before = await run('history').catch(() => null);
+  const ids = new Set((Array.isArray(before) ? before : []).map(m => m.id));
+  const startedAt = now(), deadline = startedAt + parkedWaitMs;
+  const pending = { state: 'pending', pending: true };
+  if (!active()) return pending;
   let original;
   try { return await run('offboard', { address, sats: String(sats) }, PAY_TIMEOUT_MS); }
   catch(e) { original = e; }
   const parked = /offboard \S+ could not complete yet \(parked in [\s\S]+\); it remains pending and will be retried on wallet sync/.test(String(original?.message || original));
-  let movement = match(await run('history').catch(() => []));
-  if (!parked && !movement) throw original;
-  for (;;) {
+  const match = rows => (Array.isArray(rows) ? rows : []).find(m => {
+    if (!m || ids.has(m.id) || m.subsystem?.name !== 'bark.offboard') return false;
+    const recent = Date.parse(m.time?.created_at) >= startedAt;
+    if (before === null && !recent) return false;
+    if (Array.isArray(m.sent_to) && m.sent_to.some(d =>
+      (typeof d?.destination === 'string' ? d.destination : d?.destination?.value) === address
+      && uint(d?.amount) !== null && uint(d.amount) === uint(sats))) return true;
+    return parked && recent && Array.isArray(m.sent_to) && !m.sent_to.length
+      && [m.intended_balance, m.effective_balance].some(v => magnitude(v) === uint(sats) || magnitude(v) === 0n);
+  });
+  // Reads on a terminated worker may never settle. Bound them independently too.
+  const followRun = op => new Promise(resolve => {
+    let settled = false;
+    const finish = value => { if (!settled) { settled = true; clearInterval(timer); resolve(value); } };
+    const timer = setInterval(() => { if (!active() || now() >= deadline) finish(null); }, 100);
+    Promise.resolve().then(() => run(op)).then(finish, () => finish(null));
+  });
+  let delay = 3000;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (!active()) return pending;
+    const movement = match(await followRun('history'));
+    if (!active()) return pending;
+    if (!parked && !movement && attempt === 0) throw original;
     if (movement?.status === 'successful') return { state: 'complete' };
     if (['failed', 'canceled'].includes(movement?.status)) throw original;
-    await pause(3000);
-    // A failed read/sync does not prove that the persisted payment has failed.
-    await run('sync').catch(() => {});
-    movement = match(await run('history').catch(() => []));
+    if (now() >= deadline) return pending;
+    // Short slices allow a closed/replaced worker to cancel during backoff.
+    let remaining = Math.min(delay, deadline - now());
+    while (remaining > 0) {
+      if (!active()) return pending;
+      const slice = Math.min(250, remaining);
+      await pause(slice);
+      if (!active()) return pending;
+      remaining -= slice;
+    }
+    if (now() >= deadline || !active()) return pending;
+    await followRun('sync');
+    if (!active()) return pending;
+    delay = Math.min(10000, delay * 2);
   }
+  return pending;
 }
