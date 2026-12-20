@@ -54,7 +54,7 @@ test('a code paid while the page was closed is not shown again', async () => {
     el: () => ({}), now: () => clock, tickMs: 3_600_000, onEvent: (n, d) => events.push([n, d]) }, null, null)
   await api.start()
   assert.deepEqual(events.filter(([n]) => n === 'codeUsed'), [['codeUsed', { owner: 'old' }]], 'the page is told to draw Receive again')
-  assert.equal(store.getItem(CODE_KEY + '.t'), null, 'the paid code is forgotten')
+  assert.equal(JSON.parse(store.getItem(CODE_KEY + '.t')).owner, 'k1', 'a fresh code is cached before opening sync')
   // Receive asks for its code the quick way, as on a page just opened: a new one.
   clock += 10
   const c = await api.receiveCode({ quick: true })
@@ -165,4 +165,36 @@ test('closed receive preserves LeafError and schedule failure stays quiet', asyn
   assert.equal(api.state.lastAsked, before)
   assert.equal(api.state.error, error)
   assert.equal(calls[0], 'schedule')
+})
+
+test('opening caches Receive before a serialized worker enters sync or upkeep', async (t) => {
+  const store = memStore(), handed = { n: 0 }, calls = []
+  store.setItem(JOINED_KEY + '.t', '1')
+  const w = worker(() => ['k1'], handed), post = w.postMessage
+  let release, entered
+  const syncing = new Promise((resolve) => { entered = resolve })
+  let tail = Promise.resolve()
+  w.postMessage = (m) => {
+    tail = tail.then(async () => {
+      const cmd = m.args?.command
+      calls.push(cmd)
+      if (cmd === 'sync') {
+        entered()
+        await new Promise((resolve) => { release = resolve })
+      }
+      post(m)
+    })
+  }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon',
+    el: () => ({}), now: () => 5000, tickMs: 3600000 }, null, null)
+  t.after(() => api.stop())
+  const opening = api.start()
+  await syncing
+  assert.equal((await api.receiveCode({ quick: true })).owner, 'k1')
+  assert.ok(calls.indexOf('receive') < calls.indexOf('sync'))
+  assert.ok(!calls.includes('care'))
+  assert.ok(!calls.includes('watch_bond'))
+  release()
+  await opening
+  assert.equal(handed.n, 1)
 })

@@ -1371,6 +1371,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
         log('[leaves] default watchtowers not set: ' + ((e && e.message) || e))
       }
       await reload()
+      // Cache Receive before the opening sync can occupy the serialized worker.
+      try { await receiveCode({ quick: true }) } catch (e) { log('[leaves] opening receive: ' + e.message) }
     } catch (e) {
       S.open = false
       S.joinError = e
@@ -3248,7 +3250,13 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // schedule read so far says it was paid, without waiting for the library (busy with the sync
   // that opens it); the next schedule read that says so has the page ask again ('codeUsed'), as a
   // coin that arrives does (leafArrived).
-  async function receiveCode ({ quick = false } = {}) {
+  let receiving = null
+  function receiveCode (options = {}) {
+    if (receiving) return receiving
+    receiving = asking(() => drawReceiveCode(options), false).finally(() => { receiving = null })
+    return receiving
+  }
+  async function drawReceiveCode ({ quick = false } = {}) {
     S.receiveShownAt = now()
     const key = tagged(CODE_KEY, tag())
     let kept = null; try { kept = JSON.parse(ctx.store.getItem(key) || 'null') } catch {}
