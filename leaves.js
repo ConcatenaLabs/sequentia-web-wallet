@@ -353,7 +353,7 @@ export function upkeepSelection (needed, coins, { places, channels = [], plans =
     const p = placed.get(c.leaf_id) || c
     return !held.has(c.leaf_id) && !c.channel && !p.channel && !c.order && !p.order &&
       !c.locked && !p.locked && c.spent_elsewhere_until == null && p.spent_elsewhere_until == null &&
-      (!p.state || p.state === 'live') && (!p.place || ['counted', 'settled'].includes(p.place))
+      (!p.state || p.state === 'live') && (!p.place || ['counted', 'settled', 'proceeds'].includes(p.place))
   })
   for (const asset of new Set(spendable.map(c => c.asset))) {
     const group = spendable.filter(c => c.asset === asset)
