@@ -328,14 +328,40 @@ export function arrivingCoins (places, claims = {}) {
   }
   return out
 }
-// The coins a refresh gives up (`refresh_received`'s `leaves`): when the only rule the library's
-// `refresh_needed` gives is `arriving`, those coins alone, so what counts already stays spendable;
-// otherwise every received coin (null).
+// Use the library's exact selection, including an empty selection and its kept-back coins.
+// Older libraries restrict arriving-only refreshes through the reasons list.
 export function refreshLeaves (needed) {
+  if (Array.isArray(needed?.give_up)) return [...new Set(needed.give_up)]
+  // Older libraries do not return give_up.
   // The rule `shape` names coins settled on their own (shapeCoins), not by this refresh.
   const reasons = ((needed && Array.isArray(needed.reasons)) ? needed.reasons : []).filter((r) => r && r.rule !== 'shape')
   if (!reasons.length || reasons.some((r) => r.rule !== 'arriving')) return null
   return [...new Set(reasons.flatMap((r) => r.coins || []))]
+}
+
+// Reserve a spendable coin across both background refresh operations.
+export function upkeepSelection (needed, coins, { places, channels = [], plans = [] } = {}) {
+  let leaves = refreshLeaves(needed)
+  let shape = shapeCoins(needed)
+  const live = (coins || []).filter(c => c.state === 'live')
+  if (leaves === null && live.length) leaves = live.filter(c => ['transfer', 'fill', 'received'].includes(c.kind)).map(c => c.leaf_id)
+  const urgent = new Set((needed?.reasons || []).filter(r => ['arriving', 'expiry', 'depth'].includes(r.rule)).flatMap(r => r.coins || []))
+  const selected = new Set([...(leaves || []), ...shape])
+  const placed = new Map((places?.coins || []).map(c => [c.leaf_id, c]))
+  const held = new Set([...(channels || []).map(c => c.leaf_id), ...plannedCoins(plans).keys()])
+  const spendable = live.filter(c => {
+    const p = placed.get(c.leaf_id) || c
+    return !held.has(c.leaf_id) && !c.channel && !p.channel && !c.order && !p.order &&
+      !c.locked && !p.locked && c.spent_elsewhere_until == null && p.spent_elsewhere_until == null &&
+      (!p.state || p.state === 'live') && (!p.place || ['counted', 'settled', 'proceeds'].includes(p.place))
+  })
+  for (const asset of new Set(spendable.map(c => c.asset))) {
+    const group = spendable.filter(c => c.asset === asset)
+    if (!group.every(c => selected.has(c.leaf_id))) continue
+    const keep = group.find(c => !urgent.has(c.leaf_id))
+    if (keep) { leaves = leaves.filter(id => id !== keep.leaf_id); shape = shape.filter(id => id !== keep.leaf_id) }
+  }
+  return { leaves, shape }
 }
 
 // The wallet's coins of `asset` its own refresh holds in a round (`given` or `forfeited`): in the
@@ -1125,7 +1151,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (ctx.onChange) try { ctx.onChange() } catch {}
     if (gaveWay()) return
     const [c, p, s, r] = [await read('coins'), await read('participations'), await read('schedule'), await read('refusals')]
+    const seen = new Set((c || []).filter(liveReceived).map(c => c.leaf_id))
+    const arrived = S.seenLiveReceived != null && [...seen].some(id => !S.seenLiveReceived.has(id))
+    S.seenLiveReceived = seen
     S.coins = c || []; S.participations = p || []; S.refusals = r || []
+    scheduleIdleRefresh()
+    if (arrived) upkeepSoon(0)
     if (S.catchUp) { const h = catchUpHeld(S.catchUp, S.coins, now()); setCatchUp(h.wait); caughtIn(h.arrived) }
     readSchedule(s, t)
     if (gaveWay()) return
@@ -1332,6 +1363,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       }
       S.joinError = null
       S.openedAt = now()
+      scheduleIdleRefresh()
       await applyLimit()
       // The other operators' watchtowers, beside the operator's own: the wallet deposits each
       // coin with them too, sealed, at its next sync.
@@ -1580,8 +1612,22 @@ export function mountLeaves (ctx, root, settingsRoot) {
     try { return await f() } finally {
       S.asked--
       if (touchAsked) S.lastAsked = now()
+      scheduleIdleRefresh()
       if (!S.asked && S.upkeepLater) upkeepSoon(0)
     }
+  }
+  function liveReceived (c) { return c.state === 'live' && ['transfer', 'fill', 'received'].includes(c.kind) }
+  function scheduleIdleRefresh () {
+    clearTimeout(S.idleRefreshTimer)
+    S.idleRefreshTimer = null
+    if (S.stopped || !S.open || dev() || !(S.coins || []).some(liveReceived)) return
+    const deadline = Math.max(S.lastAsked || 0, S.openedAt || 0) + REFRESH_IDLE_MS
+    if (S.idleRefreshDeadline === deadline) return
+    S.idleRefreshTimer = setTimeout(() => {
+      S.idleRefreshTimer = null
+      S.idleRefreshDeadline = deadline
+      upkeepSoon(0)
+    }, Math.max(0, deadline - now()))
   }
   function upkeepSoon (ms) {
     clearTimeout(S.upkeepTimer)
@@ -1625,7 +1671,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     S.needTimer = setTimeout(async () => {
       S.needTimer = null
       if (S.stopped) return
-      if (S.open && !dev() && pinned() && !S.busy && !S.asked) {
+      if (S.open && !dev() && pinned() && !S.busy && !S.queued && !S.asked && !reviewing()) {
         S.busy = true
         try { await refreshReceived() } catch {} finally { S.busy = false }
       } else if (urgent && S.open && !dev() && pinned() && S.busy && !S.asked) {
@@ -1655,7 +1701,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // payment or a trade that needs its coins takes it back first.
   async function refreshReceived () {
     if (!refreshReceivedOn()) return
-    if (!S.open || dev() || !pinned() || S.asked) return
+    if (S.stopped || !S.open || dev() || !pinned() || S.asked) return
     const paced = S.refreshedAt != null && now() - S.refreshedAt < REFRESH_EVERY_MS
     // Only when the library's rule says so (D95), or at once after a payment was refused for what
     // the wallet holds out of round (settleSoon). The idle rule keeps the pace of one refresh every
@@ -1670,18 +1716,18 @@ export function mountLeaves (ctx, root, settingsRoot) {
         v = { needed: true, reasons: [{ rule: 'pace' }] }
       }
       if (!v || !v.needed) return
-      only = refreshLeaves(v)
-      shape = shapeCoins(v)
+      ;({ leaves: only, shape } = upkeepSelection(v, S.coins, { places: S.places, channels: S.channels, plans: S.plans }))
       const rules = (v.reasons || []).map((r) => r.rule)
       const now_ = rules.filter((r) => r !== 'idle' && r !== 'pace')
       if (!now_.length && paced) return
       if (now_.length) log('[leaves] refreshing what was received now: ' + now_.join(', '))
     }
     try { if (ctx.onchainQuiet && ctx.onchainQuiet()) return } catch {}
+    if (S.stopped || S.asked || reviewing()) return
     S.settleNow = false
-    S.refreshedAt = now()
     try {
-      const v = await run('refresh_received', only ? { leaves: only } : {})
+      if (only === null || only.length) S.refreshedAt = now()
+      const v = only && !only.length ? { refreshed: [] } : await run('refresh_received', only ? { leaves: only } : {})
       S.lastRefresh = { at: now(), value: v }
       const n = ((v && v.refreshed) || []).length
       if (n) { log(`[leaves] ${n} coin(s) received out of round given up in the next round`); await reload() }
@@ -1692,7 +1738,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // trade from them goes at once. Never while the person asks anything.
     if (shape.length && !S.asked) {
       try {
-        const v = await run('settle_first', { coins: shape })
+        const v = await run('settle_first', { coins: shape, spread: true })
         const n = ((v && v.settling) || []).length
         if (n) { log(`[leaves] ${n} coin(s) too deep to trade part of given up in the next round`); await reload() }
       } catch (e) { log('[leaves] settling coins too deep to trade part of: ' + (e && e.message)) }
@@ -1721,7 +1767,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     try { ctx.store.setItem(tagged(BOARDS_KEY, tag()), JSON.stringify(all)) } catch {}
   }
   async function boardArrivals () {
-    if (!S.open || dev() || !pinned() || S.asked) return
+    if (S.stopped || !S.open || dev() || !pinned() || S.asked) return
     try { if (ctx.onchainQuiet && ctx.onchainQuiet()) { upkeepSoon(30_000); return } } catch {}
     await coverReceiveKeys()
     const refused = S.boardRefused || (S.boardRefused = new Map())
@@ -3471,7 +3517,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     holdReads: (ms) => { S.holdUntil = ms > 0 ? now() + ms : 0 },
     // The assets the operator serves in the tree.
     servedAssets: () => (((S.info && S.info.server_info && S.info.server_info.assets) || []).map((a) => a && a.asset).filter(Boolean)),
-    stop: () => { S.stopped = true; clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer) },
+    stop: () => { S.stopped = true; S.seenLiveReceived = null; S.idleRefreshDeadline = null; clearTimeout(S.idleRefreshTimer); clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer) },
   }
   render()
   return api
