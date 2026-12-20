@@ -81,6 +81,7 @@ test('the button sends all of the wallet\'s tSEQ to its own address in the clear
     $: (id) => ids[id], tab: (t) => { seen.tab = t }, addRecipientRow () {}, POLICY_HEX: 'T', sendFee, STAKE_WORDS, Event: class { constructor (t) { this.type = t } },
     wollet: { address: (i) => ({ address: () => ({ toUnconfidential: () => ({ toString: () => (i === undefined ? 'ert1own' : 'x') }) }) }) },
     buildSendPset: (rows, f) => { seen.built = { rows, f }; return 'pset' }, drainedAtoms: (p, a) => (p === 'pset' && a === 'ert1own' ? 123_456_789n : 0n),
+    fmtInput: (n) => (Number(n) / 1e8).toFixed(8),
     fmtAtoms: (n) => (Number(n) / 1e8).toFixed(8), feeMeta: () => ({ precision: 8 }), wayOutButton: () => ({ t: 'button' }), setTimeout,
   })
   await sb.go()

@@ -2083,7 +2083,7 @@ function fmtAtoms(atoms, d){ atoms = BigInt(atoms); const neg = atoms<0n; if(neg
   return (neg?'-':'')+s; }
 // An amount as a person reads it: the integer part grouped the way the browser's locale groups
 // thousands, the locale's decimal mark, and the asset's own decimals (trailing zeros dropped), exact
-// to the atom. For display only: amount fields keep fmtAtoms, which parseAtoms reads back.
+// to the atom. Display grouping stays out of fields; fmtInput uses the same decimal mark.
 function fmtAmount(atoms, d){
   const plain = fmtAtoms(atoms, d), neg = plain.startsWith('-'), [i, f] = (neg ? plain.slice(1) : plain).split('.');
   let grouped = i, dec = '.';
@@ -2094,10 +2094,29 @@ function fmtAmount(atoms, d){
   } catch {}
   return (neg ? '-' : '') + grouped + (f ? dec + f : '');
 }
+function fmtInput(atoms, d){
+  const dec = new Intl.NumberFormat().formatToParts(1.5).find(x => x.type === 'decimal')?.value || '.';
+  return fmtAtoms(atoms, d).replace('.', dec);
+}
 function parseAtoms(str, d){ str=(str||'').trim();
-  if(!/^\d+(\.\d+)?$/.test(str)) throw new Error('enter a valid amount');
-  let [i,f='']=str.split('.'); if(f.length>d) throw new Error(`max ${d} decimals for this asset`);
-  f=(f+'0'.repeat(d)).slice(0,d); return BigInt(i)*(10n**BigInt(d))+BigInt(f||'0'); }
+  const parts = new Intl.NumberFormat().formatToParts(12345.5);
+  const dec = parts.find(x => x.type === 'decimal')?.value || '.';
+  let group = parts.find(x => x.type === 'group')?.value;
+  if (group && /\s/u.test(group)) { str = str.replace(/[ \u00a0\u202f]/g, ' '); group = ' '; }
+  // A lone dot always means decimals, including 1.000. Dot grouping requires
+  // the explicit locale decimal mark (1.000,0); never guess from asset precision.
+  const mark = dec !== '.' && str.includes(dec) ? dec : '.';
+  let [i, f = '', ...extra] = str.split(mark);
+  if (extra.length || (str.includes(mark) && !f)) throw new Error('enter a valid amount');
+  if (group && group !== mark && i.includes(group)) {
+    const chunks = i.split(group);
+    if (!/^\d{1,3}$/.test(chunks[0]) || chunks.slice(1).some(x => !/^\d{3}$/.test(x))) throw new Error('enter a valid amount');
+    i = chunks.join('');
+  }
+  if (!/^\d+$/.test(i) || !/^\d*$/.test(f)) throw new Error('enter a valid amount');
+  if(f.length>d) throw new Error(`max ${d} decimals for this asset`);
+  return BigInt(i)*(10n**BigInt(d))+BigInt((f+'0'.repeat(d)).slice(0,d)||'0');
+}
 
 // ---------- local asset labels ----------
 // Built-in tickers for the public testnet demo assets, so they render as
@@ -2395,7 +2414,7 @@ function oampPrefillSend(id, toAid, atomsStr){
   const raddr=row.querySelector('.raddr');
   if(toAid) raddr.value=toAid;
   if(atomsStr!=null){
-    try{ const prec=oampAssets[id]?.precision ?? 0; row.querySelector('.ramt').value=fmtAtoms(BigInt(atomsStr), prec); }
+    try{ const prec=oampAssets[id]?.precision ?? 0; row.querySelector('.ramt').value=fmtInput(BigInt(atomsStr), prec); }
     catch{ /* malformed atoms param: leave the amount blank rather than guess */ }
   }
   try{ (toAid ? row.querySelector('.ramt') : raddr).focus(); }catch{}
@@ -4931,7 +4950,7 @@ function siteDeps(){
       if(!siteOrders){
         initUserComposer();
         siteOrders = makeSiteOrders({
-          engine: userTrade, assetMeta, fmtAtoms, store: localStorage, tag: walletTag,
+          engine: userTrade, assetMeta, fmtAtoms: fmtAmount, store: localStorage, tag: walletTag,
           // The Trade tab's follow moves every trade on, a site's among them: woken the moment a
           // site's trade is written, so one accepted while it rested has its row and its end (#770).
           followTrades: ()=> userComposer ? userComposer.follow() : null,
@@ -5902,7 +5921,7 @@ function initUserComposer(){
     log: (...a)=> console.log(...a),
   });
   userComposer = mountUserComposer({
-    root: $('userComposerRoot'), engine: userTrade, assetMeta, fmtAtoms, fmtShow: fmtAmount, parseAtoms,
+    root: $('userComposerRoot'), engine: userTrade, assetMeta, fmtAtoms: fmtInput, fmtShow: fmtAmount, parseAtoms,
     session: (()=>{ try{ return sessionStorage; }catch{ return null; } })(), tag: walletTag,
     knownAssets: userKnownAssets, held: userHeld, vestingAtoms: vestingFor, onItsWay: (a)=> onItsWay(a),
     // A trade asked while the wallet is still opening waits for it, as a payment does (walletOpening).
@@ -7021,7 +7040,7 @@ function lnReceiveRoomDialog(leg, startAtoms){
       no.disabled=false; inp.disabled=false; ok.disabled=false;
     }
   };
-  if(startAtoms>0n){ inp.value=fmtAtoms(startAtoms, prec).replace(/,/g,''); requote(); }
+  if(startAtoms>0n){ inp.value=fmtInput(startAtoms, prec); requote(); }
   setTimeout(()=>inp.focus(), 50);
 }
 // The "room to receive" part of Move to Lightning: an optional amount, priced as it is typed. value()
@@ -10052,7 +10071,7 @@ async function fillMax(r){
         // The same figure a payment of more is refused with (codeWay).
         const best=codeMost({ tree, onItsWay: onItsWay(hex), chain: onChain, movable: chainMovable(hex), margin: feeMarginAtoms(hex), moveMargin: bringMargin(hex), address: !!(c && c.address) });
         if(best > 0n && best > inT){
-          const v=fmtAtoms(best, m.precision).replace(/,/g,'');
+          const v=fmtInput(best, m.precision);
           if(amt._refMode){ const rv=refValue(hex, best); amt.value = rv ? String(Math.floor(rv.v*1e8)/1e8) : v; } else amt.value=v;
           amt.dispatchEvent(new Event('input'));
           return;
@@ -10091,7 +10110,7 @@ async function fillMax(r){
         if(!addr) throw new Error('enter the address first, so the fee can be sized');
         const rows=[{ addr, asset:hex, amtS:'1', ref:null, drain:true }];
         max = drainedAtoms(buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }), addr);
-        r._drainFor = { addr, amtS: fmtAtoms(max, m.precision).replace(/,/g,'') };
+        r._drainFor = { addr, amtS: fmtInput(max, m.precision) };
       }
       else if(!inTree && sendFee && sendFee.hex===hex && !isOampAsset(hex)){
         // Size the transaction with every coin of the asset in it, then take its fee off.
@@ -10099,7 +10118,7 @@ async function fillMax(r){
         if(!addr) throw new Error('enter the address first, so the fee can be sized');
         const half=max/2n > 0n ? max/2n : 1n;
         const rows=collectRows().filter(x=>x.addr && x.amtS && !(x.addr===addr && x.asset===hex));
-        rows.push({ addr, asset:hex, amtS: fmtAtoms(half, m.precision).replace(/,/g,''), ref:null });
+        rows.push({ addr, asset:hex, amtS: fmtInput(half, m.precision), ref:null });
         const p=buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb });
         const v=p.extractTx().bytes().length + 27 * Math.max(1, p.inputs().length);
         max -= BigInt(sendFee.totalFor(v));
@@ -10107,7 +10126,7 @@ async function fillMax(r){
         // USDX short, so Max built a payment the wallet then refused). Build the real one and take
         // off whatever SWK says is missing.
         for(let i=0; i<4 && max>0n; i++){
-          rows[rows.length-1].amtS=fmtAtoms(max, m.precision).replace(/,/g,'');
+          rows[rows.length-1].amtS=fmtInput(max, m.precision);
           try{ buildSendPset(rows, { hex, unitsPerVb: sendFee.unitsPerVb }); break; }
           catch(e){ const k=/missing (\d+) units/i.exec(String((e && e.message) || e)); if(!k) throw e; max -= BigInt(k[1]); }
         }
@@ -10115,7 +10134,7 @@ async function fillMax(r){
       }
     }
     if(max<=0n) throw new Error('nothing left to send after the fee');
-    const s=fmtAtoms(max, m.precision).replace(/,/g,'');
+    const s=fmtInput(max, m.precision);
     if(amt._refMode){ const rv=refValue(hex, max); amt.value = rv ? String(Math.floor(rv.v*1e8)/1e8) : s; } else amt.value=s;
     amt.dispatchEvent(new Event('input'));
   }catch(e){ st.textContent=plainErr(e); }
@@ -10132,7 +10151,7 @@ function fillFromCode(r){
   if(!d || !d.ok || d.chain!=='seq' || !d.asset || d.amountMsat==null || d.amountMsat % 1000n !== 0n) return;
   if(![...sel.options].some(o=>o.value===d.asset)) return;
   if(sel.value!==d.asset){ sel.value=d.asset; sel.dispatchEvent(new Event('change')); }
-  amt.value=fmtAtoms(d.amountMsat/1000n, assetMeta(d.asset).precision||0).replace(/,/g,''); amt.dispatchEvent(new Event('input'));
+  amt.value=fmtInput(d.amountMsat/1000n, assetMeta(d.asset).precision||0); amt.dispatchEvent(new Event('input'));
 }
 function addRecipientRow(){
   const box=$('recipients'); const i=box.children.length;
@@ -10219,7 +10238,7 @@ function refillDrains(rows, reviewRows){
   let changed=false;
   rows.forEach((r, i)=>{
     if(!r.drain) return;
-    const now=fmtAtoms(reviewRows[i].atoms, sendPrecision(r.asset)).replace(/,/g,'');
+    const now=fmtInput(reviewRows[i].atoms, sendPrecision(r.asset));
     if(now===r.amtS) return;
     for(const el of $('recipients').children){
       const d=el._drainFor;
@@ -14150,7 +14169,7 @@ async function sendAllTseqToSelf(){
   for(let i=0; i<40 && sendFee && sendFee.hex===POLICY_HEX && !(sendFee.perKvb>0); i++) await new Promise(ok=>setTimeout(ok, 250));
   if(!sendFee || sendFee.hex!==POLICY_HEX || !(sendFee.perKvb>0)) throw new Error(STAKE_WORDS.sendAllNoFee);
   const max=drainedAtoms(buildSendPset([{ addr, asset:POLICY_HEX, amtS:'1', ref:null, drain:true }], { hex:POLICY_HEX, unitsPerVb: sendFee.unitsPerVb }), addr);
-  const s=fmtAtoms(max, feeMeta(POLICY_HEX).precision).replace(/,/g,'');
+  const s=fmtInput(max, feeMeta(POLICY_HEX).precision);
   r._drainFor={ addr, amtS:s };
   const amt=r.querySelector('.ramt'); amt.value=s; amt.dispatchEvent(new Event('input'));
   $('btnReview').click();

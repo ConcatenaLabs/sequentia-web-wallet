@@ -2015,7 +2015,7 @@ export function createEngine (deps) {
       // what replaced it, so the trade is priced again into the same record under what was
       // accepted, as a maker's gone offer is (advanceGone, #710). A person does not know which kind
       // of offer was the best price, so all behave the same.
-      if (rec.state === 'confirming' && refused && spentElsewhere(e, rec.before) && ['leaf-resting', 'covenant-round', 'leaf-maker'].includes(choice.source)) {
+      if (rec.state === 'confirming' && (refused && spentElsewhere(e, rec.before) || /order \S+ is spent\b|filled or refunded/i.test(String(e.message || ''))) && ['leaf-resting', 'covenant-round', 'leaf-maker'].includes(choice.source)) {
         drop(choice)
         rec.gave = [...(rec.gave || []), { ...(rec.order ? { order: rec.order } : { swap: rec.swap }), why: String(e.message || '').slice(0, 300), whose: 'taker' }]
         log('[user trade] a coin it paid from was spent elsewhere; pricing again:', rec.id)
