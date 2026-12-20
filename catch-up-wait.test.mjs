@@ -153,6 +153,8 @@ test('user mode, idle: a payment to another store\'s code shows within seconds o
   assert.ok(at && at - paid <= 15_000)
   assert.equal(L.syncs.length - n, 1)
   assert.deepEqual(L.syncs.at(-1).args, { deposits: false })
+  const syncIndex = L.calls.findLastIndex(c => c.command === 'sync')
+  assert.ok(L.calls.slice(syncIndex + 1).some(c => c.command === 'deposits'))
   api.stop()
 }))
 
@@ -375,4 +377,20 @@ test('stopped: the library is asked nothing more, whatever asks (care\'s claims 
   }
   await advance(3 * 60_000)
   assert.deepEqual(L.calls.slice(n).map((c) => c.command), [], 'nothing reached the library')
+}))
+
+for (const fails of [false, true]) test(`catch-up deposits are detached and failure is contained (${fails})`, timed(async () => {
+  const { L, api, events } = await opened(false)
+  const run = L.run
+  if (!fails) L.hold = 'deposits'
+  L.run = (command, args) => {
+    if (command === 'deposits' && fails) throw new Error('deposit unavailable')
+    return run(command, args)
+  }
+  await advance(11 * 60_000)
+  L.pay('deposit-test')
+  await advance(60_000)
+  assert.ok(arrivedAt(events, 'deposit-test'))
+  if (!fails) { assert.ok(L.release); L.release(); await flush() }
+  api.stop()
 }))

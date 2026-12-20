@@ -888,6 +888,7 @@
         <div id="recvMore" class="hide" style="margin-top:6px">
           <p class="sub hide" id="recvMoreName" style="margin:0 0 10px"></p>
           <label class="lbl hide" id="recvAmtLbl" for="recvAmt">Request a specific amount</label>
+          <p id="recvFee" class="sub"></p>
           <div id="recvAmtRow" class="recv-amt-row hide"><input id="recvAmt" class="mono" inputmode="decimal" style="flex:1 1 auto;min-width:0"><select id="recvAsset" style="flex:0 0 auto;width:auto"></select></div>
           <div class="row" id="recvMoreBtns">
             <button class="ghost" id="btnRecvNew">New code</button>
@@ -939,7 +940,7 @@
         <p class="sub" style="margin:0 0 10px">Make an invoice to be paid over Lightning. Keep this page open until it is paid: the wallet signs for it here.</p>
         <div class="row">
           <select id="lnRecvAsset" style="flex:1"></select>
-          <input id="lnRecvAmt" class="mono" placeholder="amount" style="width:130px">
+          <span id="lnRecvFee" class="sub"></span><input id="lnRecvAmt" class="mono" placeholder="amount" style="width:130px">
         </div>
         <div class="sub" id="lnRecvRoom" style="margin-top:8px"></div>
         <button class="primary" id="lnRecvBtn" style="margin-top:10px">Create invoice</button>
@@ -1919,6 +1920,7 @@ import * as idleStake from './idle-stake.js';
 import { STAKE_WORDS, poolName, formatDate, poolPayout } from './stake-words.js';
 import { mountLeaves, devModeOn, frozenSentence, servedPairs } from './leaves.js';
 import { REPORT_WORDS, REPORT_URL, createErrorLog, buildReport, refusal, sendReport, sentWords } from './problem-report.js';
+import { receiveFeeText } from './receive-fee.js';
 import { DEFAULT_WORDS, settleWords, arrivingRows, boardMinutes, roundMinutes, causeWhen, statedSeconds, BOARD_QUIET_MS, sendableNow, sendableAfterFreeing, feeFromRefusal, addressRoute, codeRoute, codeMost, arrivalMinutes, offboardOutcome, offboardEnds, offboardNewsText, heldAssetList, vestingShort, homeSummary, homeOnWay, homeHours, receiveCodeRetry, treeSendMax, amountFits, moveOutMinutes, arrivingSyncDue } from './default-arca.js';
 import { mountLightningToArk, allowanceAtoms, CLOSE_UNILATERAL_S } from './lightning-to-ark.js';
 import { buildPayCode, readPayCode, nameLnurlUrl } from './pay-code.js';
@@ -7212,12 +7214,33 @@ function refreshLnSendReceive(){
 }
 // A BTC invoice paid into the Bitcoin ark (default mode): shown on the receive card, and Received
 // once the wallet has claimed the payment, which it does as soon as the ark's server holds it.
+const receiveFeeReads = new Map();
+async function paintBtcReceiveFee(inputId, assetId, outputId){
+  const output = $(outputId), input = $(inputId);
+  if(!output || !input) return;
+  const asset = $(assetId)?.value || 'BTC';
+  const key = asset + ':' + input.value + ':' + btcArkRoutes();
+  if(receiveFeeReads.get(outputId) === key) return;
+  receiveFeeReads.set(outputId, key);
+  output.textContent = '';
+  if(asset !== 'BTC' || !btcArkRoutes()) return;
+  if(!input.value.trim()){ output.textContent = 'Lightning payments received incur an ark receive fee, deducted from the amount sent.'; return; }
+  let sats; try { sats = parseAtoms(input.value, 8); } catch { return; }
+  if(sats <= 0n){ output.textContent = 'Lightning payments received incur an ark receive fee, deducted from the amount sent.'; return; }
+  if(arkDirectWhy('BTC', sats)) return;
+  output.textContent = 'Checking ark Lightning receive fee…';
+  let quote = null; try { quote = await btcArk.receiveFee(sats); } catch {}
+  if(receiveFeeReads.get(outputId) !== key) return;
+  output.textContent = receiveFeeText(quote, n => fmtAtoms(n, 8));
+}
+$('lnRecvAmt').addEventListener('input', () => paintBtcReceiveFee('lnRecvAmt', 'lnRecvAsset', 'lnRecvFee'));
+$('lnRecvAsset').addEventListener('change', () => paintBtcReceiveFee('lnRecvAmt', 'lnRecvAsset', 'lnRecvFee'));
 async function btcArkReceive(sats, st, out){
   st.className = 'status'; st.innerHTML = '<span class="spin"></span>' + BTC_WORDS.invoiceWait;
   const inv = await btcArk.invoice(sats, 'Receive BTC');
   out.textContent = inv.invoice; $('lnRecvCopy').classList.remove('hide');
   oampSetQr('lnRecvQr', String(inv.invoice).toUpperCase());
-  st.className = 'status'; st.textContent = BTC_WORDS.invoiceReady(fmtAtoms(BigInt(sats), 8));
+  st.className = 'status'; st.textContent = 'Invoice ready. Requested ' + fmtAtoms(BigInt(sats), 8) + ' BTC. ' + receiveFeeText(await btcArk.receiveFee(sats).catch(() => null), n => fmtAtoms(n, 8));
   let stop = false;
   _lnRecvWatchStop = () => { stop = true; };
   (async () => {
@@ -9431,6 +9454,7 @@ function paintRecvSimple(){
   // The address, while a wallet opened here for the first time finds what it holds.
   else if(!codeMode && !nameView && leavesApi && leavesApi.restoring && leavesApi.restoring()) line = DEFAULT_WORDS.findingTip;
   $('recvLine').textContent = line;
+  paintBtcReceiveFee('recvAmt', 'recvAsset', 'recvFee');
   // The code's text is shown only when asked for: the full code, for a wallet that can't look names up.
   show('addr', _showFull && named && !!_recvCode && !_codeConf);
   $('btnCopy').textContent = DEFAULT_WORDS.copy;

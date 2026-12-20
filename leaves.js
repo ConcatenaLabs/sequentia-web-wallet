@@ -2156,6 +2156,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
         S.busy = true; render()
         try {
           const v = await run('sync', forCatchUp ? { deposits: false } : {})
+          if (forCatchUp) run('deposits').then(() => log('[leaves] deposits after catch-up: made'), (e) => log('[leaves] deposits after catch-up: ' + ((e && e.message) || e)))
           S.lastSync = { at: now(), value: v, auto: true }
         } catch (e) { S.lastSync = { at: now(), error: e, auto: true } }
         if (S.stopped) { S.busy = false; return }

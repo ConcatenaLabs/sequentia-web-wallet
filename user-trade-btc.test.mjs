@@ -60,7 +60,7 @@ function standIn () {
     balance: async () => 500000n,
     invoice: async ({ sats }) => { s.invoices[H] = { sats, status: 'unpaid' }; return { invoice: 'lnbcrt-wallet', payment_hash: H, expires_at: 4e9 } },
     decode: async () => ({ sats: s.makerSats, payment_hash: H, expires_at: 4e9, min_final_cltv: 18 }),
-    invoiceStatus: async (h) => (s.invoices[h] && s.invoices[h].status === 'paid' ? { status: 'paid', preimage: P } : { status: 'unpaid' }),
+    invoiceStatus: async (h) => (s.invoices[h] && s.invoices[h].status === 'paid' ? { status: 'paid', preimage: P, ...(s.invoices[h].net != null ? { net: s.invoices[h].net, receiveFee: s.invoices[h].receiveFee } : {}) } : { status: 'unpaid' }),
     cancelInvoice: async () => {},
     pay: async ({ invoice }) => { s.btcPaid.push(invoice); return { state: 'complete', preimage: P } },
     payStatus: async () => (s.btcPaid.length ? { state: 'complete', preimage: P } : { state: 'none' }),
@@ -86,6 +86,8 @@ test('selling for BTC: the wallet\'s hash, its leaf pays first, and the preimage
   r = await eng.advance(eng.records()[0])
   assert.equal(r.state, 'sent', 'nothing settled before the BTC comes')
   s.invoices[H].status = 'paid'
+  s.invoices[H].net = '98997'
+  s.invoices[H].receiveFee = '1000'
   r = await eng.advance(eng.records()[0])
   assert.equal(s.posted, P, 'the preimage is handed to the operator, so the wallet\'s payment settles')
   assert.equal(r.state, 'sent')
@@ -95,6 +97,8 @@ test('selling for BTC: the wallet\'s hash, its leaf pays first, and the preimage
   s.parts.forEach((p) => { p.state = 'released'; p.new_leaves = [{ state: 'live' }] })
   r = await eng.advance(eng.records()[0])
   assert.equal(r.state, 'settled')
+  assert.equal(r.btcNet, '98997')
+  assert.equal(r.btcReceiveFee, '1000')
 })
 
 test('buying with BTC: the maker\'s hash, its leaf first, and the BTC paid only once the wallet\'s leaf is held for good', async () => {
