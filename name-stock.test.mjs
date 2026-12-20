@@ -25,7 +25,7 @@ test('a top-up: what was handed out, what is near its lapse, how many to make', 
   assert.deepEqual(p.served, ['d']);
   assert.deepEqual(p.drop, ['b'], 'its request lapses within the margin');
   assert.deepEqual(p.keep, ['a', 'c']);
-  assert.equal(p.make, 10 - 2 - 1, 'a code another copy of the wallet left counts');
+  assert.equal(p.make, 10 - 2, 'another profile does not reduce this wallet target');
   assert.equal(planTopUp({ mine: {}, held: [], nowS: now }).make, STOCK_SIZE);
   assert.ok(STOCK_MARGIN_S >= 3600);
 });
@@ -71,7 +71,7 @@ test('after any lookups, payments, top-ups and closed spells, a restore finds ev
       const r = rnd();
       if (r < 0.05) open = !open;                          // the wallet opens or closes
       else if (r < 0.55) {                                 // a payer looks the name up
-        let c = stock.shift();
+        let c = stock.pop();
         if (c) last = c; else { c = last; if (c) reusedTotal++; }
         if (c) {
           everHanded.add(c.index); handedTotal++;

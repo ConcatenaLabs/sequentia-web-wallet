@@ -271,7 +271,8 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       if (!nameTake(n)) return again() || send(res, 429, { status: 'ERROR', reason: BUSY }, { cors: true });
       const lapsed = liveStock(rec);
       if (rec.stock.length) {
-        const c = rec.stock.shift();
+        // Prefer the profile that most recently replenished the name.
+        const c = rec.stock.pop();
         remember(rec, c); store.put(n, rec);
         for (const w of waiters.get(n) || []) w();      // the open wallet hears its stock went down
         return send(res, 200, codeOut(n, rec, c, { fresh: true, reused: false }), { cors: true });
@@ -312,11 +313,13 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       const have = new Set(stock.map((c) => c.id));
       for (const c of add) {
         if (gone.has(c.id) || have.has(c.id)) continue;
-        if (stock.length >= stockMax) break;
         stock.push({ id: c.id, code: c.code, sig: c.sig, until: requestUntil(c.code) }); have.add(c.id);
       }
       const before = JSON.stringify(rec.stock || []);
       rec.stock = stock; liveStock(rec);
+      // Prune before capping: expired additions must not evict usable codes.
+      // A full stock from a closed profile must leave room for fresh additions.
+      rec.stock = rec.stock.slice(-stockMax);
       // An empty message (each top-up starts with one) changes nothing and writes nothing.
       if (touch(rec) || JSON.stringify(rec.stock) !== before) store.put(n, rec);
       return send(res, 200, { ok: true, held: rec.stock.map((c) => c.id) });

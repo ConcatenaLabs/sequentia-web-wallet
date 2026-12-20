@@ -286,7 +286,7 @@ test('a wallet whose answer does not come in time: the payer hears it is offline
 // A short receive request (pay-code.js's form) with a given `until` and a marker byte.
 import { bech32mEncode } from '../../pay-code.js';
 import { signCode, codeId, NAME_WORDS } from '../../lnaddr.js';
-import { STOCK_SIZE } from '../../name-stock.js';
+import { STOCK_SIZE, planTopUp } from '../../name-stock.js';
 import { RECEIVE_GAP } from '../../receive-index.js';
 function sqr (until, mark = 0) {
   const b = [1, 0, 1, 2, 3, 4, 5, 6, 7, 8, mark & 255, ...new Array(95).fill(7), 0, 144, (until >>> 24) & 255, (until >>> 16) & 255, (until >>> 8) & 255, until & 255];
@@ -319,14 +319,14 @@ test('the stock: signed codes, each handed out once, then the latest again; noth
     r = await post(`${s.base}/lnaddr/-/stock`, stockMsg(a, 'alice', [], [], ts() - 3600));
     assert.equal(r.body.code, 'clock');
 
-    // Handed out in order, each once, with the key beside it.
+    // Newest first so an active profile takes precedence over a closed profile, each once.
     const got = [];
     for (let i = 0; i < 3; i++) got.push((await get(`${s.base}/lnaddr/alice`)).body);
-    assert.deepEqual(got.map((g) => g.id), three.map((c) => c.id));
+    assert.deepEqual(got.map((g) => g.id), three.map((c) => c.id).reverse());
     assert.ok(got.every((g) => g.pubkey === a.pub && g.fresh === true && g.reused === false));
     // Empty, the wallet closed: the latest again, marked so.
     const again = (await get(`${s.base}/lnaddr/alice`)).body;
-    assert.equal(again.id, three[2].id); assert.equal(again.reused, true);
+    assert.equal(again.id, three[0].id); assert.equal(again.reused, true);
     // A replayed message never puts a code handed out back.
     r = await post(`${s.base}/lnaddr/-/stock`, stockMsg(a, 'alice', three));
     assert.deepEqual(r.body.held, []);
@@ -360,7 +360,7 @@ test('lookups are limited per name and per network: nobody drains a stock', asyn
     assert.deepEqual(ids.slice(3).map((x) => [x.id, x.reused]), [[codes[2].id, true], [codes[2].id, true]], 'past the name\'s limit: the latest again');
     // The stock still holds the other two.
     const left = await post(`${s.base}/lnaddr/-/stock`, stockMsg(a, 'alice', []));
-    assert.deepEqual(left.body.held, [codes[3].id, codes[4].id]);
+    assert.deepEqual(left.body.held, [codes[0].id, codes[1].id]);
     // The network's limit (5 lookups) is reached: refused for a while, whatever the name.
     let r = await get(`${s.base}/lnaddr/alice`);
     assert.equal(r.status, 429); assert.equal(r.body.reason, NAME_WORDS.busy);
@@ -771,4 +771,55 @@ test('a check refused for too many requests (429) leaves the name shown, and is 
 
 test('Settings says the name can be looked up by anyone, and what a payer sees (#805)', () => {
   assert.match(NAME_WORDS.tip, /^Anyone can look this name up and pay you at it, in any amount they choose, and see the address each payment goes to\./);
+});
+
+for (const oldCount of [STOCK_SIZE, 19, 20]) test(`closed profile with ${oldCount} codes yields to the active profile`, async () => {
+  let clock = ts();
+  const s = await serveAt({ cfg: { now: () => clock * 1000, stockMax: 20, nameBurst: 100, netBurst: 100 } });
+  const a = nameKey(PHRASE), b = nameKey(PHRASE);
+  const code = (k, i, until = clock + 3 * 86400) => signCode(k.priv, DOMAIN, 'alice', buildPayCode({ address: ADDRESS, sequentia: sqr(until, i) }));
+  const stock = async (add = [], drop = []) => {
+    const r = await post(`${s.base}/lnaddr/-/stock`, stockMsg(b, 'alice', add, drop, clock));
+    assert.equal(r.status, 200);
+    return r.body.held;
+  };
+  try {
+    await post(`${s.base}/lnaddr/-/register`, reg(a, 'alice', clock));
+    const old = Array.from({ length: oldCount }, (_, i) => code(a, i));
+    let held = await stock(old);
+    const plan = planTopUp({ held, nowS: clock });
+    assert.equal(plan.make, STOCK_SIZE);
+    const fresh = Array.from({ length: plan.make }, (_, i) => code(b, 30 + i));
+    held = await stock(fresh);
+    const expected = [...old, ...fresh].slice(-20).map(c => c.id);
+    assert.deepEqual(held, expected, 'oldest entries evicted at the cap');
+    const mine = Object.fromEntries(fresh.map((c, index) => [c.id, { index, until: clock + 3 * 86400 }]));
+    for (let i = 0; i < 3; i++) {
+      assert.equal(planTopUp({ mine, held, nowS: clock }).make, 0);
+      assert.deepEqual(await stock(fresh), expected, 'duplicate top-ups neither grow nor reorder stock');
+    }
+    // Expired additions cannot displace valid stock, even at the cap.
+    assert.deepEqual(await stock([code(b, 80, clock - 1)]), expected);
+    const r = await post(`${s.base}/lnaddr/-/stock`, stockMsg(b, 'alice', Array.from({ length: 21 }, (_, i) => code(b, 90 + i)), [], clock));
+    assert.equal(r.status, 400, 'batch limit is still enforced');
+    assert.deepEqual(await stock(), expected);
+    // Expiry between stocking and lookup is pruned before choosing the newest valid code.
+    const expiring = code(b, 120, clock + 7201);
+    await stock([expiring]);
+    clock += 2;
+    const got = await Promise.all([get(`${s.base}/lnaddr/alice`), get(`${s.base}/lnaddr/alice`)]);
+    assert.deepEqual(got.map(r => r.body.id).sort(), fresh.slice(-2).map(c => c.id).sort());
+    held = await stock();
+    assert.ok(!held.includes(expiring.id));
+    assert.equal(planTopUp({ mine, held, nowS: clock }).make, 2);
+    const replacements = [code(b, 121), code(b, 122)];
+    held = await stock(replacements);
+    for (const c of replacements) mine[c.id] = { until: clock + 3 * 86400 };
+    assert.equal(planTopUp({ mine, held, nowS: clock }).make, 0);
+    assert.ok(held.length <= 20);
+    await s.close();
+    const restarted = await serveAt({ dir: s.dir, cfg: { now: () => clock * 1000 } });
+    try { assert.equal((await get(`${restarted.base}/lnaddr/alice`)).body.id, replacements[1].id); }
+    finally { await restarted.close(); }
+  } finally { await s.close().catch(() => {}); fs.rmSync(s.dir, { recursive: true, force: true }); }
 });
