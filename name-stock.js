@@ -48,7 +48,8 @@ export function pickStockIndices (count, { nextUnused = 0, held = [], handed = [
 // service still holds of it (`held`: ids), and the time: which codes were handed out since (`served`,
 // their indices to remember), which to take back (`drop`: a code still held whose Sequentia part
 // lapses within the margin), and how many to make (`make`). `held` ids the wallet did not make (a
-// copy of the wallet open elsewhere) count toward the stock and are left alone.
+// copy of the wallet open elsewhere) do not count toward this wallet's target. The service
+// retains the newest valid codes up to its cap, evicting older entries when necessary.
 export function planTopUp ({ mine = {}, held = [], nowS = Date.now() / 1000, size = STOCK_SIZE, margin = STOCK_MARGIN_S } = {}) {
   const at = new Set(held);
   const served = [], drop = [], keep = [];
@@ -56,6 +57,5 @@ export function planTopUp ({ mine = {}, held = [], nowS = Date.now() / 1000, siz
     if (!at.has(id)) { served.push(id); continue; }
     if (c && c.until != null && Number(c.until) - nowS < margin) drop.push(id); else keep.push(id);
   }
-  const others = held.filter((id) => !(id in mine)).length;
-  return { served, drop, keep, make: Math.max(0, size - keep.length - others) };
+  return { served, drop, keep, make: Math.max(0, size - keep.length) };
 }
