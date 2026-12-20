@@ -6,7 +6,7 @@
 //   node --test refresh-yields.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mountLeaves, refreshNeededArgs, JOINED_KEY, MODE_KEY, REFRESH_IDLE_MS } from './leaves.js'
+import { mountLeaves, refreshNeededArgs, JOINED_KEY, MODE_KEY, REFRESH_IDLE_MS, upkeepSelection } from './leaves.js'
 
 test('the idle seconds the page hands the library', () => {
   assert.deepEqual(refreshNeededArgs(10_000, 5_000, 130_000), { idle_seconds: 120 })
@@ -49,6 +49,7 @@ async function mounted ({ arrivesAt = 0, deep = false, withRule = true } = {}) {
       return { id: m.id, ok: true, value: { result: { needed: reasons.length > 0, reasons }, start: {} } }
     }
     const result = c === 'schedule' ? { now: 1, due: false, next_sync_at: null }
+      : c === 'coins' ? (held ? [{ leaf_id: 'r1', asset: 'a', state: 'live', kind: 'transfer' }] : [])
       : c === 'balance' ? { arca: { a: { live: held ? '100' : '0' } } }
       : c === 'info' ? { operator: 'ee'.repeat(32), server_info: { assets: [], depth_limit: 5 } }
       : c === 'refresh_received' ? { refreshed: ['r1'] }
@@ -100,5 +101,50 @@ test('a library without the rule: refreshed on the pace alone, as before', async
   try {
     await wait(800)
     assert.ok(count(runs, 'refresh_received') >= 1, runs.map(([c]) => c).join(','))
+  } finally { api.stop() }
+})
+
+test('background selection honors give_up and reserves across shape and refresh', () => {
+  const coins = ['a', 'b'].map(leaf_id => ({ leaf_id, asset: 'x', state: 'live', kind: 'transfer' }))
+  assert.deepEqual(upkeepSelection({ give_up: ['b'], reasons: [{ rule: 'idle' }] }, coins), { leaves: ['b'], shape: [] })
+  assert.deepEqual(upkeepSelection({ give_up: [], reasons: [{ rule: 'idle' }] }, coins).leaves, [])
+  assert.equal(upkeepSelection({ give_up: ['a', 'b'], reasons: [{ rule: 'idle' }] }, coins).leaves.length, 1)
+  const mixed = upkeepSelection({ give_up: ['a'], reasons: [{ rule: 'shape', coins: ['b'] }] }, coins)
+  assert.equal(mixed.leaves.length + mixed.shape.length, 1)
+  assert.equal(upkeepSelection({ give_up: ['a', 'b'], reasons: [{ rule: 'expiry', coins: ['a', 'b'] }] }, coins).leaves.length, 2)
+})
+
+for (const mode of ['idle', 'urgent', 'stop']) test(`receipt schedules ${mode} upkeep with fake timers`, async t => {
+  const deep = mode === 'urgent'
+  const flush = async () => { for (let i = 0; i < 100; i++) await Promise.resolve() }
+  const { api, runs, clock } = await mounted({ arrivesAt: 130_000, deep })
+  api.stop()
+  api.state.stopped = false
+  api.state.needTimer = null
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const advance = async ms => { clock.t += ms; t.mock.timers.tick(ms); await flush(); t.mock.timers.tick(0); await flush() }
+  try {
+    await advance(0)
+    clock.t += 130_000
+    await api.command('balance', {})
+    await advance(0)
+    if (mode === 'stop') {
+      assert.ok(api.state.idleRefreshTimer)
+      api.stop()
+      const before = count(runs, 'refresh_needed')
+      await advance(REFRESH_IDLE_MS * 2)
+      assert.equal(count(runs, 'refresh_needed'), before)
+      assert.equal(count(runs, 'refresh_received'), 0)
+      return
+    }
+    if (!deep) {
+      assert.equal(count(runs, 'refresh_received'), 0)
+      await advance(REFRESH_IDLE_MS)
+    }
+    assert.equal(count(runs, 'refresh_received'), 1)
+    api.stop()
+    const before = count(runs, 'refresh_needed')
+    await advance(REFRESH_IDLE_MS * 2)
+    assert.equal(count(runs, 'refresh_needed'), before)
   } finally { api.stop() }
 })
