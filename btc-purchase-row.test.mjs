@@ -347,3 +347,26 @@ test('a store written with the whole coin history in every record is made lean a
   assert.ok(await follow(ui, () => eng.records().every((r) => r.state === 'settled')))
   clearTimeout(ui.state.timer)
 })
+
+for (const state of ['settled', 'returned', 'failed']) test(`open Sending card follows an externally completed trade: ${state}`, async () => {
+  closeCards()
+  const s = standIn()
+  const eng = engineOf(s)
+  const { ui, root } = composerOf(eng)
+  const rec = { id: 'sending-card', at: Date.now(), source: 'leaf-maker', state: 'confirming',
+    ticket: { payAsset: X, receiveAsset: 'BTC', amountIn: '1', amountOut: '1', fees: [] } }
+  s.store.setItem('swk.usertrade.default', JSON.stringify([rec]))
+  ui.render()
+  root.querySelector('#ucTrades').querySelector('.uc-trade').onclick()
+  const modal = card()
+  assert.equal(modal.querySelector('.sent-title').textContent, USER_WORDS.cardSent)
+  assert.equal(cardState(), 'Sending…')
+  s.store.setItem('swk.usertrade.default', JSON.stringify([{ ...rec, state, endedAt: Date.now() }]))
+  await ui.follow()
+  assert.equal(card(), modal, 'updates the existing modal')
+  assert.equal(modal.querySelector('.sent-title').textContent, state === 'settled' ? USER_WORDS.cardSettled : USER_WORDS.cardReturned)
+  assert.equal(rows(root)[0][1], state)
+  assert.equal(cardState(), rows(root)[0][2])
+  clearTimeout(ui.state.timer)
+  closeCards()
+})

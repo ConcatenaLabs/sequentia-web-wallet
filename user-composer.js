@@ -719,7 +719,7 @@ export function mountUserComposer (ctx) {
   async function followOnce () {
     clearTimeout(S.timer)
     const openRecs = ctx.engine.records().filter((r) => !['settled', 'returned', 'failed', 'undone'].includes(r.state))
-    if (!openRecs.length) return
+    if (!openRecs.length) { paintTrades(); return }
     if (S.busy) { S.timer = setTimeout(follow, ctx.followMs || 4000); return }
     // A trade written since the last paint (a site's, accepted as waiting) has its row before the
     // pass over the trades, which waits on the wallet.
