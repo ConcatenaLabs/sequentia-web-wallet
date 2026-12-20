@@ -100,7 +100,7 @@ async function mount (t) {
 // The page's own functions, on a stand-in document, with `leavesApi` the mounted module.
 function page (leavesApi) {
   const modals = []
-  const deps = {
+  const deps = { _livePendingIds: new Map(),
     leavesApi, DEFAULT_WORDS, settleWords, putPending, stageWriter, dropPending, samePending, sendableNow, offboardOutcome, arrivalMinutes,
     devMode: () => false,
     assetMeta: () => ({ ticker: 'XT', precision: 8 }),
@@ -209,7 +209,7 @@ test('Send lists an asset whose only money is still arriving, so it can be chose
   const { api } = await mount(t)
   const opts = []
   const sel = { value: '', innerHTML: '', options: opts, appendChild: (o) => { opts.push(o); return o } }
-  const deps = {
+  const deps = { _livePendingIds: new Map(),
     leavesApi: api, lnLastStatus: null, oampBalances: {}, devMode: () => false,
     balObj: () => ({}), el: () => ({}), assetMeta: () => ({ ticker: 'XT' }), lnBalanceFor: () => 0n, vestingFor: () => 0n,
     heldAssetList: (await import('./default-arca.js')).heldAssetList,

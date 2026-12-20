@@ -3046,10 +3046,10 @@ function settleLine(){
 // before the library is asked, and Activity drawn again, where the payment reads "Sending" until
 // it ends.
 function sendStage(rec){
-  const w = stageWriter(localStorage, walletTag(), rec);
+  const w = stageWriter(localStorage, rec.wallet || walletTag(), rec);
   return async (x)=>{ await w(x); try{ renderHistory(); }catch{} };
 }
-function sendEnded(rec){ try{ dropPending(localStorage, walletTag(), rec.id); }catch{} try{ renderHistory(); }catch{} }
+async function sendEnded(rec){ try{ await dropPending(localStorage, rec.wallet || walletTag(), rec.id); }catch(e){ console.warn('[send] cleanup deferred:', e); } try{ renderHistory(); }catch{} }
 // The review of a payment the same as one still on its way (written down, not ended): said, since
 // sending it again pays it twice.
 function sameOnItsWay(asset, atoms, to){ try{ return samePending(localStorage, walletTag(), { asset, atoms: String(atoms), to }) ? DEFAULT_WORDS.sameOnItsWay : ''; }catch{ return ''; } }
@@ -3225,7 +3225,10 @@ async function treeSendReview(r, onDone, note){
     ok.disabled=true;
     const rec = { id: 'code-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'code', asset: r.asset, atoms: String(atoms), to: r.addr.trim(), at: Date.now(),
         state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
-    await putPending(localStorage, walletTag(), rec);
+    rec.wallet = walletTag();
+    if(!_livePendingIds.has(rec.wallet)) _livePendingIds.set(rec.wallet, new Set());
+    _livePendingIds.get(rec.wallet).add(rec.id);
+    try{ await putPending(localStorage, rec.wallet, rec); }catch(e){ ok.disabled=false; st.className='status err'; st.textContent='Could not save payment: ' + (e?.message || e); return; }
     ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>' + DEFAULT_WORDS.sending;
     const t0=performance.now();
     try{
@@ -3246,26 +3249,26 @@ async function treeSendReview(r, onDone, note){
         const since = Date.now();
         bringBy = since + bringM*60_000;
         st.innerHTML='<span class="spin"></span>' + esc(settleWords(bringBy, bringM));
-        try{ await putPending(localStorage, walletTag(), rec); renderHistory(); }catch{}
+        try{ await putPending(localStorage, rec.wallet || walletTag(), rec); renderHistory(); }catch{}
         // What is on the chain is moved in first, for as long as the words say and no longer, and
         // until it is final; the payment is then quoted, and goes only within the fee shown. Nothing
         // moved in: nothing sent, said so.
         const got = await movedInWithin(rec, since);
         bringBy = null;
-        const stopped = (words)=>{ clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} sendEnded(rec); st.className='status err'; st.textContent=words; ok.disabled=false; };
-        if(got.late){ stopped(DEFAULT_WORDS.bringLate); return; }
-        if(got.refused){ stopped(DEFAULT_WORDS.bringRefused); return; }
+        const stopped = async (words)=>{ clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} await sendEnded(rec); st.className='status err'; st.textContent=words; ok.disabled=false; };
+        if(got.late){ await stopped(DEFAULT_WORDS.bringLate); return; }
+        if(got.refused){ await stopped(DEFAULT_WORDS.bringRefused); return; }
         if(!got.within){
           // The fee is not what was shown: nothing is sent, and the payment is shown again with its
           // fee now (the money is in, so its quote is exact), to be confirmed or not.
-          clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} sendEnded(rec);
+          clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} await sendEnded(rec);
           try{ await treeSendReview({ ...r, bringIn: false }, onDone, DEFAULT_WORDS.feeMoved); m.remove(); }
           catch(err){ st.className='status err'; st.textContent=String(err?.message??err); ok.classList.add('hide'); }
           return;
         }
       }
       try{ await leavesApi.payCode(r.addr.trim(), atoms, r.asset, sendStage(rec)); }
-      finally{ clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} sendEnded(rec); }
+      finally{ clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} await sendEnded(rec); }
       try{ noteSent(localStorage, walletTag(), { asset: r.asset, atoms }); }catch{}
       const ms=Math.round(performance.now()-t0);
       console.log('[tree send] paid in', ms, 'ms');
@@ -3399,7 +3402,10 @@ async function offboardReview(r, onDone){
     ok.disabled=true;
     const rec = { id: 'address-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'address', asset: r.asset, atoms: String(atoms), to: address,
       ...(q ? { shown: q } : {}), at: Date.now(), state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
-    await putPending(localStorage, walletTag(), rec);
+    rec.wallet = walletTag();
+    if(!_livePendingIds.has(rec.wallet)) _livePendingIds.set(rec.wallet, new Set());
+    _livePendingIds.get(rec.wallet).add(rec.id);
+    try{ await putPending(localStorage, rec.wallet, rec); }catch(e){ ok.disabled=false; st.className='status err'; st.textContent='Could not save payment: ' + (e?.message || e); return; }
     ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>' + DEFAULT_WORDS.sending;
     // While what it needs settles first, the wait says so.
     let moving = bring;
@@ -3412,15 +3418,15 @@ async function offboardReview(r, onDone){
       // An offboard is made only from final coins: the move in is waited for until it is, as long as
       // the words say and no longer; then quoted, and made only within the fee shown.
       const since = Date.now();
-      try{ await putPending(localStorage, walletTag(), rec); renderHistory(); }catch{}
+      try{ await putPending(localStorage, rec.wallet || walletTag(), rec); renderHistory(); }catch{}
       const got = await movedInWithin(rec, since);
       moving = false;
-      const stopped = (words)=>{ clearInterval(tell); sendEnded(rec); st.className='status err'; st.textContent=words; ok.disabled=false; };
-      if(got.late){ stopped(DEFAULT_WORDS.bringLate); return; }
-      if(got.refused){ stopped(DEFAULT_WORDS.bringRefused); return; }
+      const stopped = async (words)=>{ clearInterval(tell); await sendEnded(rec); st.className='status err'; st.textContent=words; ok.disabled=false; };
+      if(got.late){ await stopped(DEFAULT_WORDS.bringLate); return; }
+      if(got.refused){ await stopped(DEFAULT_WORDS.bringRefused); return; }
       if(!got.within){
         // Not the fee shown: nothing is sent; the payment is shown again with its fee now.
-        clearInterval(tell); sendEnded(rec);
+        clearInterval(tell); await sendEnded(rec);
         try{ await offboardReview({ ...r, bringIn: false, why: DEFAULT_WORDS.feeMoved }, onDone); m.remove(); }
         catch(err){ st.className='status err'; st.textContent=String(err?.message??err); ok.classList.add('hide'); }
         return;
@@ -3430,7 +3436,7 @@ async function offboardReview(r, onDone){
     let v;
     try{ v = await leavesApi.offboard({ asset: r.asset, amount: String(atoms), address, ...(q ? { shown: q } : {}) }, sendStage(rec)); }
     catch(e){ st.className='status err'; st.textContent=prettyErr(e); ok.disabled=false; return; }
-    finally{ clearInterval(tell); sendEnded(rec); }
+    finally{ clearInterval(tell); await sendEnded(rec); }
     // The same payment asked again while the first is on its way is that first one: nothing more
     // is sent, nothing more is written down, and the person is told so (offboardOutcome).
     const out = offboardOutcome(v, amt, m0.ticker, minutes, leavesApi.blockSeconds(), leavesApi.unlockSeconds());
@@ -3462,16 +3468,17 @@ async function offboardReview(r, onDone){
 // now, once (pending-sends.js): one that was waiting is asked again with what was reviewed; one the
 // library was being asked for when the page closed is never asked again (it may have gone; Balance
 // and Activity show what it became).
-let _sendsResumed = false;
+const _sendsResumed = new Set(), _livePendingIds = new Map();
 async function resumeSends(){
-  if(_sendsResumed) return;
-  _sendsResumed = true;
   const tag = walletTag();
-  let got; try{ await loadPending(localStorage, tag); got = takePending(localStorage, tag); }catch{ return; }
+  if(_sendsResumed.has(tag)) return;
+  _sendsResumed.add(tag);
+  let got; try{ await loadPending(localStorage, tag); if(walletTag() !== tag){ _sendsResumed.delete(tag); return; } got = takePending(localStorage, tag, Date.now(), _livePendingIds.get(tag)); await got.cleanup; }catch{ _sendsResumed.delete(tag); return; }
   for(const d of got.dropped) console.log('[send] not asked again (' + d.why + '):', d.kind, String(d.asset).slice(0, 8), d.atoms);
   if(got.dropped.length){ try{ renderBalance(); }catch{} }
   try{ renderHistory(); }catch{}
   for(const rec of got.resume){
+    rec.wallet = tag;
     const atoms = BigInt(rec.atoms), stage = sendStage(rec);
     console.log('[send] made after the page was closed while it waited:', rec.kind, String(rec.asset).slice(0, 8), rec.atoms);
     try{
@@ -3496,7 +3503,7 @@ async function resumeSends(){
       // Said once, on Balance: nothing left the wallet.
       try{ noteEnd(localStorage, tag, rec, 'refused'); }catch{}
     }
-    finally{ sendEnded(rec); }
+    finally{ await sendEnded(rec); }
     try{ renderBalance(); }catch{} try{ renderHistory(); }catch{}
   }
 }

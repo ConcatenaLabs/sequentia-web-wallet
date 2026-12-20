@@ -154,7 +154,7 @@ test('#747 strict commits gate stage painting; hydrate, deduplicate and delete b
     const store = memStore(), rec = { id: 'a', state: 'waiting', at: Date.now() }
     let painted = false
     const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
-    const source = html.slice(html.indexOf('function sendStage(rec)'), html.indexOf('function sendEnded(rec)'))
+    const source = html.slice(html.indexOf('function sendStage(rec)'), html.indexOf('async function sendEnded(rec)'))
     const sendStage = new Function('stageWriter', 'localStorage', 'walletTag', 'renderHistory', source + '; return sendStage')(stageWriter, store, () => 't', () => { painted = true })
     const writing = sendStage(rec)('waiting')
     for(let i=0;i<10;i++) await Promise.resolve()
@@ -173,10 +173,10 @@ test('#747 strict commits gate stage painting; hydrate, deduplicate and delete b
     const legacyDrop = dropPending(fresh, 't', 'legacy'); await flush(); await legacyDrop
     assert.equal(rows.size, 0)
     globalThis.indexedDB = { open() { throw Error('restricted') } }
-    await putPending(fresh, 't', rec)
+    await putPending(fresh, 't', { ...rec, id: 'new' })
     assert.equal((await loadPending(fresh, 't')).length, 1)
     delete globalThis.indexedDB
-    await dropPending(fresh, 't', 'a')
+    await dropPending(fresh, 't', 'new')
     assert.deepEqual(await loadPending(fresh, 't'), [])
   } finally { globalThis.indexedDB = old }
 })

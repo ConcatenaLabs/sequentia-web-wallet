@@ -1329,7 +1329,6 @@ export function mountLeaves (ctx, root, settingsRoot) {
         log('[leaves] default watchtowers not set: ' + ((e && e.message) || e))
       }
       await reload()
-      S.restoring = null
     } catch (e) {
       S.open = false
       S.joinError = e
@@ -1337,7 +1336,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       if (auto && !S.stopped) S.joinTimer = setTimeout(() => { start().catch(() => {}) }, JOIN_RETRY_MS)
       render()
       throw e
-    } finally { S.starting = false; render(); if (ctx.onChange) try { ctx.onChange() } catch {} }
+    } finally { S.restoring = null; S.starting = false; render(); if (ctx.onChange) try { ctx.onChange() } catch {} }
     // The resume pass: one sync when the leaf wallet opens, whatever the schedule says. A
     // wallet closed for a while may have coins a plan's step replaced, payments in its
     // mailbox, or an exit to move on; the schedule wakes a planned coin only at its plan's
@@ -1592,10 +1591,10 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // person asked (a trade's quote asks the library several times, with the network between).
     if (!dev() && pinned()) { const quiet = Math.min(now() - (S.lastAsked || 0), now() - (S.openedAt || 0)); if (quiet < MAILBOX_QUIET_MS) { S.upkeepLater = true; upkeepSoon(MAILBOX_QUIET_MS - quiet + 500); return } }
     S.upkeepLater = false
-    if (S.depositsOwed) {
-      S.depositsOwed = false
+    if (S.depositsOwed && !S.depositsRunning) {
+      S.depositsRunning = true
       S.busy = true
-      try { await run('deposits') } catch (e) { log('[leaves] deposits after restore: ' + e.message) } finally { S.busy = false }
+      try { await run('deposits'); S.depositsOwed = false } catch (e) { log('[leaves] deposits after restore: ' + e.message); upkeepSoon(30_000) } finally { S.depositsRunning = false; S.busy = false }
     }
     if (S.openSyncDue) await openSync()
     if (S.asked) { S.upkeepLater = true; return }
@@ -2489,7 +2488,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
           S.joined = info.result
           S.info = info.result
           await applyLimit()
-          await run('set_default_watchtowers', { urls: defaultWatchtowers(ctx.pinned && ctx.pinned()) })
+          try { await run('set_default_watchtowers', { urls: defaultWatchtowers(ctx.pinned && ctx.pinned()) }) } catch (e) {
+            log('[leaves] default watchtowers not set: ' + ((e && e.message) || e))
+          }
           return info
         })
         S.restoring = null

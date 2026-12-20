@@ -184,7 +184,7 @@ const textOf = (n) => [n.textContent, ...n.children.map(textOf)].filter(Boolean)
 function page (leavesApi, at) {
   const modals = []
   const store = at.store || memStore()
-  const deps = {
+  const deps = { _livePendingIds: new Map(),
     leavesApi, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, settleWords,
     putPending, dropPending, stageWriter, samePending, renderHistory: () => {},
     settleLine: () => DEFAULT_WORDS.settling, settleAhead: () => DEFAULT_WORDS.settling,
@@ -312,8 +312,8 @@ test('a page closed while a payment\'s money is moved in finds it again, moves i
   assert.equal(got.resume.length, 1, 'a moving payment signed nothing: it is resumable')
   assert.equal(got.dropped.length, 0)
   const ends = []
-  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed',
-    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, false)
+  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed', '_livePendingIds',
+    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, new Set(), new Map())
   await resume()
   assert.deepEqual(ends, [], 'nothing refused')
   assert.equal(lib.calls.filter((c) => c === 'send').length, 1, 'paid once')
@@ -328,8 +328,8 @@ test('a payment found again after the page closed while its money moved in is no
   putPending(p.store, 't', { id: 'code-2', kind: 'code', asset: X, atoms: '1000000', to: 'request', at: Date.now(), state: 'moving', bound: '16000' })
   const got = takePending(p.store, 't')
   const ends = []
-  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed',
-    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, false)
+  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed', '_livePendingIds',
+    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, new Set(), new Map())
   await resume()
   assert.deepEqual(ends, ['refused'], 'said once on Balance: not sent')
   assert.ok(!lib.calls.includes('send'))
