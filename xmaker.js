@@ -28,7 +28,7 @@ import { XcType, openMakerListener } from './xcourier.js';
 import * as seqob from './seqob.js';
 import { sha256, secp256k1 } from './btc.js';
 import { bytesToHex, hexToBytes } from './seqob.js';
-import { checkLockChainFinality } from './swap-lock-finality.js';
+import { blockFinality, checkLockChainFinality } from './swap-lock-finality.js';
 
 // The maker identity key — the SAME per-browser key swap.js uses (localStorage
 // 'seqobMakerKey'), so same-chain and cross offers share one maker pubkey. It
@@ -137,14 +137,16 @@ async function legAnchorEvidence(txid, blockHashFallback){
   if (!q) return { anchor: -1, statusOk: false, certified: null, onActiveChain: false };
   for (let i = 0; i < ANCHOR_READ_TRIES; i++){
     try {
-      const j = await fetch(ANCHOR_BASE() + '/anchor?' + q, { signal: AbortSignal.timeout(6000) })
+      const j = await fetch(ANCHOR_BASE() + '/lsp/anchor?' + q, { signal: AbortSignal.timeout(6000) })
         .then(r => r.ok ? r.json() : null);
       const raw = (j && j.anchor_height != null) ? Number(j.anchor_height) : NaN;
       if (j && j.ok && Number.isFinite(raw)){
         return {
           anchor: raw,
-          statusOk: j.anchor_status === 'ok',   // absent counts as NOT ok: never assume health we cannot see
-          certified: (j.poscertified != null) ? !!j.poscertified : null,   // null = node predates the field
+          // Node anchor_status ("ok") is independent of pos_anchor_status
+          // (the explorer header's anchorstatus, which must be "standing").
+          statusOk: j.anchor_status === 'ok',
+          certified: blockFinality(j),
           // Absent on an older LSP. Treat that as unproven only when we asked by
           // BLOCK; a tx lookup already resolves through the node's own view of
           // which block confirms it.
@@ -189,7 +191,7 @@ async function fetchSeqTxAnchor(txid){
     if (ah == null) return { confirmed: true, anchorHeight: null, statusKnown: false };
     return { confirmed: true, anchorHeight: ah, statusKnown: true };
   }
-  const r = await fetch(ANCHOR_BASE() + '/anchor?tx=' + encodeURIComponent(txid), { signal: AbortSignal.timeout(6000) });
+  const r = await fetch(ANCHOR_BASE() + '/lsp/anchor?tx=' + encodeURIComponent(txid), { signal: AbortSignal.timeout(6000) });
   if (!r.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
   const j = await r.json();
   if (!j || !j.ok) return { confirmed: false, anchorHeight: null, statusKnown: false };
@@ -285,13 +287,11 @@ async function fundWindowClosed({ seqLocktime, btcLocktime }){
   } catch {}
   return null;
 }
-// Whether a Sequentia block is quorum-certified (final unless its Bitcoin anchor is reorged). Returns
-// null when the node/endpoint predates the poscertified field (feature-detect:
-// the caller then keeps anchor-only, matching the daemon's VerifySeqLegSafe).
+// The explorer keeps the header's original anchorstatus field.
 async function posCertifiedOf(blockHash){
   if (C && C.posCertifiedOf) return C.posCertifiedOf(blockHash);
   const a = await fetch(ANCHOR_BASE() + '/anchor/' + blockHash).then(r => r.ok ? r.json() : null);
-  return (a && a.poscertified != null) ? !!a.poscertified : null;
+  return a ? blockFinality(a) : false;
 }
 
 export function initXmaker(ctx){ C = ctx; if (C && C.SEQOB && seqob.setSeqobBase) seqob.setSeqobBase(C.SEQOB); }
@@ -779,10 +779,7 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
   //    so a Bitcoin reorg that drops our BTC lock's block also drops the anchored
   //    Sequentia block (valid transactions still return to the mempool and can be
   //    mined again, so anchor alignment lowers rather than eliminates reorg risk).
-  // Also require QUORUM CERTIFICATION of the asset block (in addition to the
-  // anchor ordering), mirroring the daemon's VerifySeqLegSafe. Feature-detected:
-  // certNull (field absent on an un-upgraded node) keeps anchor-only. This adds NO
-  // min-anchor-DEPTH wait — the anchor axis stays 0-conf by design.
+  // Require the block's PoS verdict when reported, with no extra burial wait.
   //
   // HOW LONG IT WAITS. By the TIMELOCK and the user, never by a clock. This loop
   // previously read `nowMs() + T.anchorWait`, but T has deliberately carried no
@@ -821,7 +818,7 @@ export async function RunMakerReverse(session, lift, offer, onState, signal){
     if (closed)
       return await refundReverseBtc(st, onState,
         `anchor gate never passed (anchor ${ev.anchor < 0 ? 'unknown' : ev.anchor} vs BTC ${hp}, status ok=${ev.statusOk}, ` +
-        `quorum-certified=${ev.certified}, on active chain=${ev.onActiveChain}` +
+        `PoS final=${ev.certified}, on active chain=${ev.onActiveChain}` +
         `${lastFinReason ? ', finality=' + lastFinReason : ''}); ${closed}; not revealing`);
     await sleep(T.poll);
   }
@@ -888,5 +885,5 @@ function randHex16(){ const a = new Uint8Array(8); (crypto || window.crypto).get
 const T_DEFAULTS = { ...T };
 function setTiming(o){ Object.assign(T, o ? o : T_DEFAULTS); }
 
-export const __test__ = { RunMakerForward, settleMakerForward, buildForwardCrossOffer, RunMakerReverse, buildReverseCrossOffer, readPreimageOnChain, fetchSeqTxAnchor, sha256Hex, setC: (c) => { C = c; },
+export const __test__ = { legAnchorEvidence, posCertifiedOf, RunMakerForward, settleMakerForward, buildForwardCrossOffer, RunMakerReverse, buildReverseCrossOffer, readPreimageOnChain, fetchSeqTxAnchor, sha256Hex, setC: (c) => { C = c; },
   setTiming, resumeMakerSwaps, loadState, saveMakerSwap, dropMakerSwap, _resetResume: () => { _resumed = false; } };
