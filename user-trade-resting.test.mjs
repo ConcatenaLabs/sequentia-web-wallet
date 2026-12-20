@@ -367,7 +367,7 @@ for (const refusals of [1, 10]) {
     let attempts = 0
     s.lib.command = (cmd, a) => {
       if (cmd === 'order_fill_resting' && ++attempts <= refusals) {
-        throw new Error("order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded")
+        throw new Error("refused: order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded")
       }
       return command(cmd, a)
     }
@@ -385,3 +385,36 @@ for (const refusals of [1, 10]) {
     if (refusals > 1) assert.equal(s.coins[0].state, 'live')
   })
 }
+
+
+for (const message of ["unrelated filled or refunded", "order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded"]) {
+  test('unverified order error stays uncertain: ' + message, async () => {
+    const s = standIn(), command = s.lib.command.bind(s.lib)
+    let attempts = 0
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'order_fill_resting') { attempts++; throw new Error(message) }
+      return command(cmd, a)
+    }
+    const eng = engineOf(s)
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    const r = await eng.confirm(q.choice, q.ticket)
+    assert.equal(r.uncertain, true)
+    assert.equal(r.state, 'confirming')
+    await eng.confirm(q.choice, q.ticket, r)
+    assert.equal(attempts, 1)
+    assert.equal(eng.records().length, 1)
+  })
+}
+
+test('a non-order source cannot reprice on the order-spent refusal', async () => {
+  const s = standIn(), command = s.lib.command.bind(s.lib)
+  s.lib.command = (cmd, a) => {
+    if (cmd === 'coins') throw new Error("refused: order abc:0 is spent, in a block or in the node's mempool: it was filled or refunded")
+    return command(cmd, a)
+  }
+  const eng = engineOf(s)
+  const choice = { source: 'leaf-maker', entry: { maker: 'https://m' }, offer: { swap: 's' },
+    terms: { gets: { value: '1', asset: Y } } }
+  await assert.rejects(eng.confirm(choice, { payAsset: X, receiveAsset: Y, amountIn: '1', amountOut: '1' }), /refused/)
+  assert.equal(eng.records()[0].state, 'failed')
+})

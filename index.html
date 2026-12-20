@@ -2103,8 +2103,9 @@ function parseAtoms(str, d){ str=(str||'').trim();
   const dec = parts.find(x => x.type === 'decimal')?.value || '.';
   let group = parts.find(x => x.type === 'group')?.value;
   if (group && /\s/u.test(group)) { str = str.replace(/[ \u00a0\u202f]/g, ' '); group = ' '; }
-  // A lone dot always means decimals, including 1.000. Dot grouping requires
-  // the explicit locale decimal mark (1.000,0); never guess from asset precision.
+  // A lone three-digit dot suffix can mean thousands in these locales.
+  if (dec === ',' && group === '.' && /^[1-9]\d{0,2}\.\d{3}$/.test(str))
+    throw new Error('ambiguous amount: enter 1000 for one thousand or use , for decimals');
   const mark = dec !== '.' && str.includes(dec) ? dec : '.';
   let [i, f = '', ...extra] = str.split(mark);
   if (extra.length || (str.includes(mark) && !f)) throw new Error('enter a valid amount');
