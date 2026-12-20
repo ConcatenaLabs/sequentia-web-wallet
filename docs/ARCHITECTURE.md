@@ -111,6 +111,7 @@ OpenAMP identity and enclave-signing key is `m/5/0` inside the wasm `Signer`.
 | `/sbtc` | sbtc.js | SBTC custody bridge: peg-in / peg-out address allocation for offline-resting BTC limit orders |
 | the operator's server, the node's JSON-RPC | leaves/worker.js | the URLs the user enters when joining an operator in developer mode, then whenever this wallet's leaf wallet syncs, in either mode. Each is fetched with a synchronous XHR from the worker, so a server on another origin must answer CORS |
 | `/pools/pools.json` | index.html | the staking pool board's feed (pools to delegate to) |
+| `/delegation/<controller>` | index.html (`stake-records.js`) | GET (derived from the `ESPLORA` origin), the pool signer holding `controller`'s confirmed delegation record at the chain tip (`{controller, signer, tip: {height, hash}, age_s}`), verified on-chain at the bare delegation script with `tip.hash` corroborated via `/block-height/<tip.height>` before any `null`/post-leave scan; `404`/`405` falls back to Esplora lookups (page-anchor and tip-hash corroborated across pages, rejecting on 50+ unconfirmed txs when no live record is found), while any other error status or network failure propagates; `reviewLeave` checks `waitingRecords` best-effort and discloses when waiting joins could not be checked |
 | `/arca` | leaves.js (its worker) | the operator's server, which user mode joins by itself (`window.SEQ_ARCA`) |
 | `/node-rpc` | leaves.js (its worker) | a node's JSON-RPC, read calls and broadcasts only, through which the leaf wallet follows the chain |
 | `/node-rpc/hold` | leaves/worker.js, leaves/hold.js | the node route's hold (`window.SEQ_PAUSE_URL`): the worker's wait for each of the library's pauses between two tries, a synchronous request held open for the pause (25 s at most a request; a longer pause is asked in parts), so a pause costs no processor; a site without it (a 404), or whose hold answers 204 in under half the time asked, is waited on the clock from then on |
@@ -154,7 +155,7 @@ deployment; everything else defaults to same-origin paths):
 | `SEQ_USER_MODE_PAIRS` | `user-mode/pairs.json` | the list of pairs user mode offers (a URL) |
 | `SEQ_LEAVES_TICK_MS` | `60000` | how often the page reads the leaf wallet's schedule (it syncs when the schedule is due, when the time the schedule gave after the last sync arrives, whatever it reads later, and every 30 s at most while something is in flight) |
 | `SEQ_LSP_DEV_KEY_ASSET/_BTC`, `SEQ_LSP_DEV_SEED_ASSET/_BTC` | unset | dev overrides pinning device keys against a fixed harness |
-| `SEQ_DEV_CHAIN` | unset | a private regtest chain for the drives in `tooling/`: `{policyAsset, genesis, recordsV2Height}` makes the wallet's network `Network.regtestWithGenesis(policyAsset, genesis)` and signs stake records for that chain; the explorer is still `origin + '/api'`, which `tooling/leaves-dev-server.mjs --esplora` points at `tooling/esplora-shim.mjs` |
+| `SEQ_DEV_CHAIN` | unset | a private regtest chain for the drives in `tooling/`: `{policyAsset, genesis, recordsV2Height, unbondDepth}` makes the wallet's network `Network.regtestWithGenesis(policyAsset, genesis)`, signs stake records for that chain and waits that chain's Bitcoin depth (`unbondDepth`, default 2016) before claiming an unbonded stake; the explorer is still `origin + '/api'`, which `tooling/leaves-dev-server.mjs --esplora` points at `tooling/esplora-shim.mjs` |
 
 A Lightning leg is **enabled** only when both its WS URL and host pubkey are set; with neither
 node enabled the module never loads the WASM and the UI shows no Lightning surface at all.
@@ -390,7 +391,8 @@ witnesses, and boundary refusals stay identical to Go:
 | `swk.sequentia.mnemonic` | the recovery phrase, plaintext (see README security notes) |
 | `swk.sequentia.assets` | user asset labels `{assetHex: {name,ticker,precision}}`; a reissuance token's label also names its asset, `token_of` |
 | `swk.sequentia.stakes` | tracked stake outputs (re-verified against the chain each sync, unbond and claim read from it) |
-| `swk.sequentia.pendingDelegation` | a pool join in flight: both signed transactions, kept until the record confirms |
+| `swk.sequentia.stakeNotes.<staking key>` | the notes of the pool steps this wallet sent, newest first, in one value: each step's id, the coin it spends, its last block, a join's payment and every coin that payment spends. Kept until a block ends them, pruned 10,080 blocks after; nothing in them can be signed or sent. Removed with the wallet |
+| `swk.sequentia.stakeNotice.<staking key>` (and `.given`), `swk.sequentia.stakeWithdrawn.<staking key>`, `swk.sequentia.stakeAnswer.<staking key>` | what the pool card says once (a join whose coins went to another payment, a join an earlier version kept), which of those a reading withdrew, and the sentence a send's answer adds until the next block. Removed with the wallet |
 | `seqRefCcy` | chosen reference currency |
 | `seqobMakerKey` | per-browser maker/session secp256k1 key (not a fund key) |
 | `swk.sequentia.xswap` / `swk.sequentia.xrswap` | in-flight cross-chain taker state |
@@ -421,7 +423,7 @@ witnesses, and boundary refusals stay identical to Go:
 | `swk.lnKept:<descriptor>` | the wallet's own Lightning channels as the service's last `/status` gave them (state, asset, balance), per wallet. The balance counts them only until the service answers again, so a reload opens on the last known Lightning part; what can be sent or received always waits for the service. Safe to clear |
 | `swk.feeRatesCache`, `swk.pricesCache`, `swk.registryCache` | display caches, safe to clear |
 
-The fund-bearing keys are the mnemonic, the pool join in flight, a channel funding not yet broadcast, and the in-flight swap, walk, peg, bridge and user-mode trade records;
+The fund-bearing keys are the mnemonic, a channel funding not yet broadcast, and the in-flight swap, walk, peg, bridge and user-mode trade records;
 the rest can be cleared without loss. The leaf wallet's store is not in `localStorage`: it is a SQLite file in the
 origin's private file system (OPFS), one per mnemonic, and it holds what the mnemonic cannot rebuild (which leaves
 were spent off-chain, forfeits signed, the operator's record heads). Clearing the site's data loses it.

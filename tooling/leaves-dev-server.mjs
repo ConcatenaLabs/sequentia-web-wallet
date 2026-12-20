@@ -85,6 +85,7 @@ const srv = createServer(async (req, res) => {
     if (lsp && p.startsWith('/lsp/')) return proxy(req, res, lsp.replace(/\/$/, '') + p.slice('/lsp'.length) + url.search)
     if (maker && p.startsWith('/leafmaker/')) return proxy(req, res, maker.replace(/\/$/, '') + p.slice('/leafmaker'.length) + url.search)
     if (esplora && p.startsWith('/api/')) return proxy(req, res, esplora.replace(/\/$/, '') + p.slice('/api'.length) + url.search)
+    if (esplora && p.startsWith('/delegation/')) return proxy(req, res, esplora.replace(/\/+$/, '').replace(/\/api$/, '') + p + url.search)
     if (prices && p === '/prices') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(readFileSync(prices)); return }
     // The node's fee exchange rates, as the testnet's /feerates serves them: the assets it takes
     // fees in, which the page's on-chain transactions pay their fee in.

@@ -155,7 +155,13 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   recommendation is the producer's `estimatesmartfee` (through the explorer's `/estimatefee`) or
   Bitcoin testnet4's fee estimates; a testnet4 estimate above 50 sat/vB is someone flooding
   testnet4 and is not followed. **Max** fills
-  an amount with everything that can be sent after the fee. Every send shows a review dialog
+  an amount with everything that can be sent after the fee. The row's figure counts the coins in a
+  block and the wallet's own change (a transaction every input of which is the wallet's, down to a
+  block), never a payment from someone else or a swap that is not in a block yet; Max of tSEQ, its
+  fee paid in tSEQ, the only row, to an address in the clear, spends exactly those coins and sends
+  all of them, less the fee, with no change, and the fee line shows that payment's own fee. If the
+  coins or the fee change before Review, the review fills the amount again and says so.
+  Every send shows a review dialog
   before broadcast. In default mode one BTC recipient is paid from the Bitcoin ark when it holds
   enough: an invoice over Lightning, a receive code at its Ark part inside the ark in seconds, an address out
   of the ark to the chain; with too little there, an address is paid from the chain as before.
@@ -199,18 +205,24 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   go to the wallet's own addresses as explicit outputs, as a send does. Metadata precedence: your local
   labels, then the Asset Registry, then built-in defaults for the public testnet demo assets.
 - **Stake**: bond tSEQ to a CSV-time-locked staking output. Minimum stake 40,000 tSEQ;
-  the wallet always uses the network-minimum lock, a height-based CSV of 43,200 blocks: about
-  30 days at one block a minute (consensus counts a height lock in 30-second slots, so no
+  the wallet always uses the network-minimum lock, a time lock of 2,532 units of 512 seconds:
+  about 15 days, as Ambra bonds (consensus judges a lock as 43,200 slots of 30 seconds, so no
   shorter one stakes), because stake weight equals the amount staked and a longer lock earns
-  nothing extra. The review before signing says it is a stake, its lock and the staker key. The
-  tab lists every stake of the wallet's staking key that the chain holds, whichever Sequentia
-  wallet of the same phrase bonded it: under this lock, or under the time-based lock of 2,532
-  units of 512 seconds (about 15 days) that Ambra bonds with, which can be unbonded once the
-  chain's median time has passed it. Once a stake's lock has passed, **Unbond** takes it
-  out of staking at once, and **Claim** returns it to the wallet 2,016 Bitcoin blocks (about
-  two weeks) after the unbond's anchor. The same tab delegates to a **staking pool**: a
+  nothing extra. The review before signing says it is a stake and its lock. The tab lists every
+  stake of the wallet's staking key that the chain holds, whichever Sequentia wallet of the same
+  phrase bonded it, each with its own lock: this one, or the height lock of 43,200 blocks
+  (about 30 days at one block a minute) that the wallet used before. Once a stake's lock has
+  passed, **Take back** takes it out of staking at once, and **Return to wallet** puts it back in
+  the wallet 2,016 Bitcoin blocks (about two weeks) after the take-back's anchor. The same tab delegates to a **staking pool**: a
   small on-chain delegation record lends your weight to a pool signer, the coins stay where
-  they are, and "Leave this pool" reclaims the record at any time. Joining is two
+  they are, and "Leave this pool" returns what the membership holds, less a network fee. Coins
+  paid to the wallet's staking address (a pool's payout, a mature block reward, what a join that
+  did not finish left there) are in the balance and spendable like any other; a join spends one
+  only when it is confirmed and holds a full join, and otherwise pays the join from tSEQ coins
+  that are in a block and not confidential, moving no other asset. Pools
+  are listed producing their share first, then the smallest; one that would hold a third or more
+  of all stake with your stake in it is listed last and says so, and so does the review of a
+  join or a move to it. Joining is two
   transactions mined together: the wallet pays its own staking key the record's value, and
   the record's transaction spends that coin, which is what authorises it. Every spend of a
   stake record is signed for the height of the block it enters, so the wallet refuses to
@@ -222,7 +234,8 @@ fixed to the bottom of the screen, icon over label, which steps aside while the 
   transactions: on Sequentia RBF fee bump, CPFP, and replace, each with the same any-asset fee
   selection as a send, and on Bitcoin CPFP (**Speed up**). They appear once a payment has missed a
   block. Default mode offers none of them and speeds up a payment that has waited two blocks by
-  itself (`speed-up.js`). Each dialog says what the
+  itself (`speed-up.js`). A staking pool step's own transactions are never replaced from here, and
+  their row says where the step stands; only a waiting leave can be sped up. Each dialog says what the
   stuck transaction pays, as a multiple of the network's minimum rate, suggests a rate in the
   chosen asset's own units, and says what the rescue comes to; it checks again before signing
   that the transaction is still unconfirmed. Each row's details say why an unconfirmed

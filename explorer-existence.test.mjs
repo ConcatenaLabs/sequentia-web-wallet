@@ -104,6 +104,7 @@ test('refreshStakes checks /api/tx/<id> for existence: respects grace window, dr
         stakeState: async (_ctx, s) => ({ state: 'bonded', txid: s.txid }),
       },
       renderStake () {},
+      async askIfIdle () {},
       renderBalance () {},
     }
     vm.createContext(sb)
@@ -163,6 +164,7 @@ test('refreshStakes preserves a previously confirmed stake on a single 404 and o
         stakeState: async (_ctx, s) => ({ state: 'bonded', txid: s.txid }),
       },
       renderStake () {},
+      async askIfIdle () {},
       renderBalance () {},
     }
     vm.createContext(sb)
