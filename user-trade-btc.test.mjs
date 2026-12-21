@@ -449,7 +449,7 @@ test('selling for BTC: what the payment spends changed since the ticket was show
   assert.ok(q.ok, q.why)
   const released = s.posts.filter(([p]) => p === 'release').length
   await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
-  assert.equal(eng.records()[0].state, 'failed')
+  assert.deepEqual(eng.records(), [], 'nothing was tried, so no trade is listed')
   assert.ok(s.posts.filter(([p]) => p === 'release').length > released, 'the maker\'s offer is let go')
 })
 
@@ -582,4 +582,97 @@ test('dust refusal settles first with the exact live held balance', async () => 
     assert.deepEqual(await eng.quote({ payAsset: X, receiveAsset: 'BTC', amount: '200680' }),
       { ok: false, why: 'settle-first', payAsset: X, coins: [], held: '1000000' })
   } finally { await unlink(url) }
+})
+
+// A price that lapses before anything is signed leaves no trace of a trade: the maker's offer and
+// the wallet's invoice are let go, and no "Returned: nothing traded." row is made.
+async function btcQuote (dir) {
+  const s = standIn()
+  const cancelled = []
+  s.btc.cancelInvoice = async (h) => { cancelled.push(h) }
+  if (dir === 'buy') s.makerSats = '100000'
+  const pair = dir === 'sell' ? [X, 'BTC'] : ['BTC', X]
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(...pair), store: s.store, btc: s.btc })
+  const q = await eng.quote({ payAsset: pair[0], receiveAsset: pair[1], amount: dir === 'sell' ? '200680' : '100000' })
+  assert.ok(q.ok, q.why)
+  const releases = () => s.posts.filter(([p]) => p === 'release').length
+  return { s, eng, q, cancelled, releases }
+}
+const changedSince = (s) => {
+  const inner = s.lib.command
+  s.lib.command = (cmd, a) => { if (cmd === 'lightning_pay') throw new Error('refused: the payment\'s spends changed since it was shown: it is now 200700; nothing is signed'); return inner(cmd, a) }
+}
+
+for (const dir of ['sell', 'buy']) {
+  test(`a firm BTC offer that ran out before a fresh confirm (${dir}) leaves no record`, async () => {
+    const { s, eng, q, cancelled, releases } = await btcQuote(dir)
+    q.choice.btc.offer.expires_at = 1
+    const before = releases()
+    cancelled.length = 0   // the quote's own, sizing down
+    await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+    assert.deepEqual(eng.records(), [])
+    assert.equal(releases(), before + 1, 'the maker\'s offer is let go, once')
+    assert.deepEqual(cancelled, dir === 'sell' ? [H] : [])
+    assert.ok(!s.calls.includes('lightning_pay') && !s.calls.includes('lightning_receive'))
+  })
+}
+
+test('selling for BTC: a payment that changed since it was shown releases the offer and the invoice, once each', async () => {
+  const { s, eng, q, cancelled, releases } = await btcQuote('sell')
+  changedSince(s)
+  const before = releases()
+  cancelled.length = 0   // the quote's own, sizing down
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.deepEqual(eng.records(), [])
+  assert.equal(releases(), before + 1)
+  assert.deepEqual(cancelled, [H])
+})
+
+for (const how of ['expired', 'changed since it was shown']) {
+  test(`a trade confirmed before is left as it was when its new BTC price is ${how}`, async () => {
+    const { s, eng, q } = await btcQuote('sell')
+    const prior = { id: 'p1', at: Date.now(), source: 'btc-gateway', state: 'repricing', repriceSince: Date.now(), ticket: q.ticket, accepted: q.ticket }
+    const key = 'swk.usertrade.default'
+    s.store.setItem(key, JSON.stringify([prior]))
+    assert.deepEqual(eng.records(), [prior], 'the store under test is the engine\'s')
+    if (how === 'expired') q.choice.btc.offer.expires_at = 1; else changedSince(s)
+    await assert.rejects(eng.confirm(q.choice, q.ticket, structuredClone(prior)), (e) => e.code === 'lapsed')
+    assert.deepEqual(eng.records(), [prior])
+  })
+}
+
+test('buying with BTC: a receive that changed since it was shown is a price no longer held', async () => {
+  for (const how of ['another fee', 'refused']) {
+    const { s, eng, q, releases } = await btcQuote('buy')
+    const inner = s.lib.command
+    s.lib.command = (cmd, a) => {
+      if (cmd !== 'lightning_receive') return inner(cmd, a)
+      if (how === 'refused') throw new Error('refused: the receive changed since it was shown')
+      return { ...inner(cmd, a), fee: '201' }
+    }
+    const before = releases()
+    await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed', how)
+    assert.deepEqual(eng.records(), [], how)
+    assert.equal(releases(), before + 1, how)
+    assert.equal(s.btcPaid.length, 0)
+  }
+})
+
+test('selling for BTC: a wallet switched while the payment waits cancels the invoice where it was made', async () => {
+  const s = standIn()
+  let tag = 'a'
+  const cancelled = { a: [], b: [] }
+  const adapter = (w) => ({ ...s.btc, cancelInvoice: async (h) => { cancelled[w].push(h) } })
+  const adapters = { a: adapter('a'), b: adapter('b') }
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(X, 'BTC'), store: s.store,
+    tag: () => tag, get btc () { return adapters[tag] } })
+  const q = await eng.quote({ payAsset: X, receiveAsset: 'BTC', amount: '200680' })
+  assert.ok(q.ok, q.why)
+  cancelled.a.length = 0
+  const inner = s.lib.command
+  s.lib.command = (cmd, a) => { if (cmd === 'lightning_pay') { tag = 'b'; throw new Error('refused: the payment\'s spends changed since it was shown') } return inner(cmd, a) }
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.deepEqual(cancelled, { a: [H], b: [] })
+  assert.deepEqual(JSON.parse(s.store.getItem('swk.usertrade.a')), [])
+  assert.equal(s.store.getItem('swk.usertrade.b'), null)
 })

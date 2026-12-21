@@ -522,3 +522,16 @@ test('a coin spent by something other than the trade\'s own tries still ends hol
   const r = composed(eng)
   assert.equal(r.state, 'settled'); assert.equal(r.ended, 'via'); assert.equal(r.endWhy, 'spent')
 })
+
+test('a first step whose price ran out before the confirm leaves neither its record nor the trade\'s', async () => {
+  const s = standIn(); const h = restrictedHost()
+  const eng = engine(s, h)
+  const q = await eng.quote({ payAsset: 'BTC', receiveAsset: RA, amount: '50000' })
+  assert.equal(q.ticket.source, 'composed', q.why)
+  q.choice.first.btc.offer.expires_at = 1
+  const before = s.posts.filter(([p]) => p === 'release').length
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.deepEqual(eng.records(), [])
+  assert.equal(s.posts.filter(([p]) => p === 'release').length, before + 1, 'the offer is let go once')
+  assert.ok(!s.asked.some(([c]) => c === 'lightning_receive'))
+})

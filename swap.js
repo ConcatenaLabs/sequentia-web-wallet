@@ -6873,10 +6873,18 @@ function savePlaced(){
   if (!_placedLoaded || !readPlaced().ok) return false;
   try { localStorage.setItem(PLACED_KEY, JSON.stringify(PLACED)); return true; } catch { return false; }
 }
-function nextMakerIndex(){
+// -> the archived records, after both stores were read. Throws while either cannot be: a new order
+// could not be saved, and the payout keys already used are unknown.
+function requireOrderStores(){
   ensurePlaced();
+  const archive = readArchived();
+  if (!_placedLoaded || !archive.ok) throw new Error('This wallet’s saved orders cannot be read, so a new order could not be saved. Nothing was sent: reload the page and try again.');
+  return archive.list;
+}
+function nextMakerIndex(){
   // Archived orders count too: an order filled or taken back keeps its key, and a payout is never shared.
-  let mx = -1; for (const r of PLACED.concat(loadArchived())){ if (typeof r.makerIndex === 'number' && r.makerIndex > mx) mx = r.makerIndex; }
+  const archived = requireOrderStores();
+  let mx = -1; for (const r of PLACED.concat(archived)){ if (typeof r.makerIndex === 'number' && r.makerIndex > mx) mx = r.makerIndex; }
   return mx + 1;   // a fresh taproot payout per order, so credits never collide
 }
 // Whether the wallet kit writes a data output (SWK TxBuilder.addDataOutput). A page served with an
@@ -6983,10 +6991,8 @@ async function placeCovenant(pay, receive, payAtoms, recvAtoms, onStatus, opts){
   // rest and only the expiry refund gets it back. Refuse while it still costs nothing.
   if (!leafProductFits(payAtoms, rateNum, rateDen))
     throw new Error('This amount and price cannot be expressed as a covenant order — the on-chain fill arithmetic would overflow. Adjust the amount slightly (a rounder number needs a smaller rate) and try again.');
-  // The record below is the only copy of the order's terms: with the stored records unreadable it
-  // cannot be saved, and the next payout key is unknown.
-  ensurePlaced();
-  if (!_placedLoaded) throw new Error('This wallet’s saved orders cannot be read, so a new order could not be saved. Nothing was sent: reload the page and try again.');
+  // The record below is the only copy of the order's terms, and its payout key must be a new one:
+  // nextMakerIndex refuses while the stored or the archived records cannot be read.
   const idx = nextMakerIndex();
   const payout = makerPayout(C.signer, C.network, idx);   // { program, spkHex, address, internalKey, descriptor }
   ensureCompanion();                                      // so this wallet SEES the credit it is paid
@@ -7118,6 +7124,7 @@ async function placePeggedBtcCovenant(assetHex, btcSats, assetAtoms, onStatus){
   if (BigInt(btcSats) <= 0n || BigInt(assetAtoms) <= 0n) throw new Error('Enter both the BTC you pay and the amount you want.');
   const haveBtc = balAtoms('BTC');
   if (BigInt(btcSats) > haveBtc) throw new Error(`You only hold ${C.fmtAtoms(haveBtc, 8)} BTC.`);
+  requireOrderStores();   // before any Bitcoin leaves: the order could not rest
 
   // A fresh TRANSPARENT Sequentia address of THIS wallet to receive the minted SBTC (principle #6).
   const seqAddrRaw = C.wollet.address(C.addrIndex == null ? undefined : C.addrIndex).address();
@@ -7518,8 +7525,33 @@ async function listUnpostedPlaced(){
 // own history shows no payment to the script), twice, ten minutes apart. Even then it is archived
 // (ARCHIVE_KEY), never deleted: the record is the only copy of the order's terms (#708).
 const ARCHIVE_KEY = 'seqobCovenantOrders.archived.v1';
-function loadArchived(){ try { return JSON.parse(localStorage.getItem(ARCHIVE_KEY) || '[]') || []; } catch { return []; } }
-function saveArchived(list){ try { localStorage.setItem(ARCHIVE_KEY, JSON.stringify(list.slice(-200))); } catch {} }
+// -> { ok: true, list }, or { ok: false } when storage cannot be read or holds something that is
+// not a list (as readPlaced).
+function readArchived(){
+  try {
+    const text = localStorage.getItem(ARCHIVE_KEY);
+    if (!text) return { ok: true, list: [] };
+    const list = JSON.parse(text);
+    return Array.isArray(list) ? { ok: true, list } : { ok: false };
+  } catch { return { ok: false }; }
+}
+function loadArchived(){ const read = readArchived(); return read.ok ? read.list : []; }
+// Changes the archive: it is read, changed and written with nothing awaited in between, so a record
+// added since an earlier read is kept. Every record is kept, however many: each is the only copy of
+// its order's terms. -> whether it was written; never over an archive that could not be read.
+function mutateArchived(change){
+  const read = readArchived();
+  if (!read.ok) return false;
+  try { localStorage.setItem(ARCHIVE_KEY, JSON.stringify(change(read.list))); return true; } catch { return false; }
+}
+const archivedKey = (r) => r.offerId || [r.spkHex, r.covTxid, r.covVout].join(':');
+// Adds `records`, each in place of an older copy of the same order.
+function addArchived(records){
+  return mutateArchived((list) => {
+    const added = new Set(records.map(archivedKey));
+    return list.filter(r => !added.has(archivedKey(r))).concat(records);
+  });
+}
 // The explorer's answer, parsed; null for its 404; anything else throws (a read that decides nothing).
 async function explorerGet(path){
   const res = await esplora(path);
@@ -7556,10 +7588,12 @@ async function reconcileUnfundedPlaced(){
   }
   if (!changed) return;
   const away = PLACED.filter(r => r._orphan);
-  if (away.length) saveArchived(loadArchived().concat(away.map(r => ({ ...r, archivedAt: Date.now() }))));
+  // Not archived, a record stays where it is: it is the only copy of the order's terms.
+  const kept = away.length && !addArchived(away.map(r => ({ ...r, archivedAt: Date.now() })));
+  if (kept) for (const r of away) delete r._orphan;
   PLACED = PLACED.filter(r => !r._orphan);
   savePlaced();
-  if (away.length){ try { C.toast && C.toast('Cleared an order that never reached the chain. Nothing left this wallet.'); } catch {} }
+  if (away.length && !kept){ try { C.toast && C.toast('Cleared an order that never reached the chain. Nothing left this wallet.'); } catch {} }
 }
 
 // ===========================================================================
@@ -10846,24 +10880,30 @@ const RECLAIM_SEEN_MS = 5 * 60_000;
 async function restoreArchived(now = Date.now()){
   const gen = _signerGen;
   ensurePlaced();
-  const archived = loadArchived();
-  let restored = 0;
+  const archived = loadArchived(), found = [];
   for (let i = archived.length - 1; i >= 0; i--){
     const r = archived[i];
     if (!r.spkHex) continue;
     if (r.archivedWhy === 'reclaimed' && now - Number(r.archivedAt || 0) < RECLAIM_SEEN_MS) continue;
     let res; try { res = await restingCoin(r, { get: explorerGet }); } catch { res = null; }
     if (gen !== _signerGen) return 0;
-    if (!res || !res.coin || PLACED.some(x => String(x.spkHex).toLowerCase() === String(r.spkHex).toLowerCase())) continue;
-    const rec = { ...r, covTxid: res.coin.txid, covVout: res.coin.vout, restAtoms: String(res.coin.value) };
-    delete rec._orphan; delete rec.archivedAt; delete rec.absentAt; delete rec.archivedWhy; delete rec.refundTxid;
-    PLACED.push(rec); archived.splice(i, 1); restored++;
+    if (res && res.coin) found.push({ r, coin: res.coin });
   }
-  if (restored){
-    if (savePlaced()) saveArchived(archived);   // unsaved, the archive keeps the only stored copy
+  // Put back only now, with nothing awaited until both stores are written: a record in PLACED
+  // during a read could be archived again, and then taken out of the archive here.
+  const took = new Map();   // key -> the archivedAt of the entry put back
+  for (const { r, coin } of found){
+    if (PLACED.some(x => String(x.spkHex).toLowerCase() === String(r.spkHex).toLowerCase())) continue;
+    const rec = { ...r, covTxid: coin.txid, covVout: coin.vout, restAtoms: String(coin.value) };
+    delete rec._orphan; delete rec.archivedAt; delete rec.absentAt; delete rec.archivedWhy; delete rec.refundTxid;
+    PLACED.push(rec); took.set(archivedKey(r), r.archivedAt);
+  }
+  if (took.size){
+    // Unsaved, the archive keeps the only stored copy. Only the entries put back are taken out.
+    if (savePlaced()) mutateArchived((list) => list.filter(r => !(took.has(archivedKey(r)) && took.get(archivedKey(r)) === r.archivedAt)));
     ensureCovenantRelay();
   }
-  return restored;
+  return took.size;
 }
 // In every mode: the orders the wallet's notes rebuild (order-note.js), exactly, from the chain. An
 // order whose coin still rests goes back in Your resting orders; one filled whole or taken back is
@@ -10874,15 +10914,18 @@ async function restoreFromNotes(){
   const key = await orderNoteKey();
   if (!key || gen !== _signerGen) return 0;
   ensurePlaced();
-  const archived = loadArchived(), known = new Set();
-  for (const r of PLACED.concat(archived)) if (r.spkHex) known.add(String(r.spkHex).toLowerCase());
+  const arch = readArchived();
+  if (!_placedLoaded || !arch.ok) return 0;
+  const known = new Set();
+  for (const r of PLACED.concat(arch.list)) if (r.spkHex) known.add(String(r.spkHex).toLowerCase());
   const seen = new Set(readList(NOTE_CHECKED_KEY));
   const recs = await ordersFromNotes({ get: explorerGet, ownSpends: async () => ownSpendTxids() }, {
     open: (n) => openNote(key, n), known, checked: { has: (t) => seen.has(t), add: (t) => seen.add(t) },
     makerAt: (i) => { const p = makerPayout(C.signer, C.network, i); return { index: i, program: p.program, internalKey: p.internalKey }; },
   });
   if (gen !== _signerGen) return 0;
-  let restored = 0, put = 0;
+  let restored = 0;
+  const done = [];
   for (const rec of recs){
     let res = null; try { res = await restingCoin(rec, { get: explorerGet }); } catch {}
     if (gen !== _signerGen) return 0;
@@ -10890,11 +10933,14 @@ async function restoreFromNotes(){
     if (res && res.coin){
       rec.covTxid = res.coin.txid; rec.covVout = res.coin.vout; rec.restAtoms = String(res.coin.value);
       PLACED.push(rec); restored++;
-    } else if (res && res.done && res.settled){ archived.push({ ...rec, archivedAt: Date.now(), archivedWhy: 'done' }); put++; }
+    } else if (res && res.done && res.settled) done.push({ ...rec, archivedAt: Date.now(), archivedWhy: 'done' });
   }
-  if (restored){ savePlaced(); ensureCovenantRelay(); }
-  if (put) saveArchived(archived);
-  writeList(NOTE_CHECKED_KEY, [...seen], 5000);
+  // Saved even with nothing restored now: an order an earlier pass could not save is still only in memory.
+  const saved = savePlaced();
+  if (restored) ensureCovenantRelay();
+  const archivedDone = !done.length || addArchived(done);
+  // An order that could not be saved or archived is read again, not marked as looked at.
+  if (saved && archivedDone) writeList(NOTE_CHECKED_KEY, [...seen], 5000);
   return restored;
 }
 export async function scanLostOrders(force){
@@ -11071,10 +11117,12 @@ async function followPlaced(rec){
   if (res.done) return res.settled ? 'done' : 'spending';
   return 'unknown';
 }
+// -> whether the record was put away; one the archive cannot take stays.
 function archivePlaced(rec, why, live = rec){
-  saveArchived(loadArchived().concat([{ ...rec, archivedAt: Date.now(), archivedWhy: why }]));
+  if (!addArchived([{ ...rec, archivedAt: Date.now(), archivedWhy: why }])) return false;
   PLACED = PLACED.filter(r => r !== live); savePlaced();
   _lastListed = _lastListed.filter(o => (o.offer_id || o.offerId) !== rec.offerId);   // its listing is over too
+  return true;
 }
 // -> whether any record changed.
 async function followPlacedCoins(){
@@ -11087,7 +11135,7 @@ async function followPlacedCoins(){
     let st; try { st = await followPlaced(rec); } catch { st = 'unknown'; }
     if (gen !== _signerGen) return false;
     if (st === 'resting') changed = true;
-    if (st === 'done'){ archivePlaced(rec, 'done'); changed = true; }
+    if (st === 'done' && archivePlaced(rec, 'done')) changed = true;
   }
   if (changed) savePlaced();
   return changed;
@@ -11213,7 +11261,7 @@ function stripBip32(b64){
 // from a headless harness, no DOM. Adds composerRoute for the reframe's mapping.
 export const __test__ = {
   // #708: a resting order's record and the way back for one whose record is gone.
-  askLostOrders: () => { _lostAsked = true; }, renderMyOrders, fundingFeeAtoms, composeFeeAtoms, placeCovenantReview, reconcileUnfundedPlaced, scanLostOrders, restoreArchived, restoreFromNotes, recoverLostOrder, autoRecoverLostOrder, reclaimPlaced, followPlacedCoins, refundFee, orderFromPlaced, refundHooksFor, placeCovenant,
+  askLostOrders: () => { _lostAsked = true; }, renderMyOrders, fundingFeeAtoms, composeFeeAtoms, placeCovenantReview, placePeggedBtcCovenant, nextMakerIndex, reconcileUnfundedPlaced, scanLostOrders, restoreArchived, restoreFromNotes, recoverLostOrder, autoRecoverLostOrder, reclaimPlaced, followPlacedCoins, refundFee, orderFromPlaced, refundHooksFor, placeCovenant,
   lostLocks: () => _lostLocks, placed: () => PLACED, loadPlaced, savePlaced, lastListed: () => _lastListed, setRelayWait: (ms) => { relayWaitMs = ms; }, archived: () => loadArchived(),
   crossableDepthAtoms, ratioRecvPerPay, stripBip32, feeAssetPolicy, feeAssetOptions, acceptedFee, defaultFeeAsset, setFeeState: (o) => Object.assign(S, o),
   // Walk orchestration, exposed so the SEQUENCING can be tested without a courier,

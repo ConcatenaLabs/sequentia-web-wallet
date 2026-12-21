@@ -85,6 +85,7 @@ test('an order that moved is filled at its new coin only on the same terms', asy
   const e2 = engineOf(s2)
   const q2 = await e2.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
   await assert.rejects(e2.confirm(q2.choice, q2.ticket), (e) => e.code === 'lapsed', 'a new price is shown again, never taken')
+  assert.deepEqual(e2.records(), [], 'nothing was filled, so no trade is listed')
   assert.equal(s2.coins[0].state, 'live')
 })
 
@@ -417,4 +418,131 @@ test('a non-order source cannot reprice on the order-spent refusal', async () =>
     terms: { gets: { value: '1', asset: Y } } }
   await assert.rejects(eng.confirm(choice, { payAsset: X, receiveAsset: Y, amountIn: '1', amountOut: '1' }), /refused/)
   assert.equal(eng.records()[0].state, 'failed')
+})
+
+for (const late of [false, true]) {
+  test(late ? 'a trade priced again whose price keeps lapsing past its time is returned with words'
+    : 'a trade priced again whose order moved to worse terms keeps its record and goes at the next price', async () => {
+    const s = standIn()
+    const DEAD = 'e1'.repeat(32)
+    s.coins[0].leaf_id = DEAD
+    const lib = s.lib.command.bind(s.lib)
+    let fills = 0, clock = Date.now()
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'order_fill_resting') {
+        fills++
+        if (fills === 1) {
+          s.coins[0].state = 'spent'
+          s.coins.push({ leaf_id: 'r1', asset: X, value: '2000000', state: 'live', expiry: 1800000000 })
+          const e = new Error(`refused: the server refused order_fill (409 double_spend): leaf ${DEAD} is already spent: the server co-signs one spend of a leaf`)
+          e.kind = 'server_refused'; throw e
+        }
+        if (fills === 2) {
+          // The order moved, and its new terms charge more.
+          s.worse = true
+          if (late) clock += 3600_000
+          const e = new Error('refused: order_moved'); e.code = 'order_moved'; throw e
+        }
+        return { order: ORDER, answer: { transfer_id: 'tr2', coins: [] } }
+      }
+      const v = lib(cmd, a)
+      if (cmd === 'order_fill_resting_quote') {
+        v.gives = s.coins.filter((c) => c.state === 'live' && c.asset === X).map((c) => c.leaf_id)
+        if (s.worse) { s.worse = false; v.fee = { ...v.fee, amount: '301' } }
+      }
+      return v
+    }
+    const eng = createEngine({ leaves: s.lib, fetchJson: async () => ({}), makers: () => [], relayBook: s.relayBook, relayFills: s.relayFills, admitted, store: s.store, now: () => clock })
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    let r = await eng.confirm(q.choice, q.ticket)
+    assert.equal(r.state, 'repricing')
+    const kept = eng.records()[0]
+    r = await eng.advance(kept)
+    assert.equal(fills, 2)
+    assert.equal(eng.records().length, 1)
+    if (late) {
+      assert.equal(r.state, 'returned'); assert.equal(r.whyKind, 'late')
+      return
+    }
+    assert.deepEqual(eng.records()[0], kept, 'as it was: still to be priced again')
+    r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'sent', JSON.stringify(r)); assert.equal(r.transfer, 'tr2'); assert.equal(r.id, kept.id)
+  })
+}
+
+// A stand-in whose order moves again before every fill, at unchanged terms.
+function alwaysMoving (s, onFill = () => {}) {
+  const inner = s.lib.command.bind(s.lib)
+  s.fillsAsked = 0
+  s.lib.command = (cmd, a) => {
+    if (cmd !== 'order_fill_resting') return inner(cmd, a)
+    onFill(++s.fillsAsked)
+    const e = new Error('refused: order_moved'); e.code = 'order_moved'; throw e
+  }
+  return inner
+}
+
+test('an order that moved twice is a price no longer held: the confirm leaves no record', async () => {
+  const s = standIn()
+  alwaysMoving(s)
+  const eng = engineOf(s)
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.equal(s.fillsAsked, 2)
+  assert.deepEqual(eng.records(), [])
+  assert.equal(s.coins[0].state, 'live')
+})
+
+const KEY = 'swk.usertrade.'
+
+test('repeated lapses count what was paid already once, and keep the first deadline until the trade comes back', async () => {
+  const s = standIn()
+  const inner = s.lib.command
+  let clock = 1_700_000_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson: async () => ({}), makers: () => [], relayBook: s.relayBook, relayFills: s.relayFills, admitted, store: s.store, now: () => clock })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+  alwaysMoving(s)
+  const since = clock
+  const prior = { id: 'p1', at: since - 5, source: 'leaf-resting', state: 'repricing', repriceSince: since, cancelFees: '40', shapeFees: '60',
+    ticket: q.ticket, accepted: { ...q.ticket, amountIn: String(BigInt(q.ticket.amountIn) + 100n) } }
+  s.store.setItem(KEY + 'default', JSON.stringify([prior]))
+  for (const at of [0, 25_000, 50_000]) {
+    clock = since + at
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'repricing', 'at ' + at)
+    assert.deepEqual(eng.records(), [prior], 'the record, its deadline and its fees are as they were')
+  }
+  assert.equal(s.fillsAsked, 6, 'each of the three was tried, at both coins')
+  clock = since + 61_000
+  const back = await eng.advance(eng.records()[0])
+  assert.equal(back.state, 'returned'); assert.equal(back.whyKind, 'late'); assert.equal(back.repriceSince, since)
+  assert.deepEqual(back.feesPaid, [{ asset: X, atoms: '100' }])
+
+  // The same record priced again after two lapses: the fees are in what is paid and in its fees once.
+  s.lib.command = inner
+  s.store.setItem(KEY + 'default', JSON.stringify([prior]))
+  alwaysMoving(s)
+  for (let i = 0; i < 2; i++) await assert.rejects(eng.confirm(q.choice, q.ticket, structuredClone(eng.records()[0])), (e) => e.code === 'lapsed')
+  s.lib.command = inner
+  const sent = await eng.confirm(q.choice, q.ticket, structuredClone(eng.records()[0]))
+  assert.equal(sent.state, 'sent')
+  assert.equal(sent.ticket.amountIn, String(BigInt(q.ticket.amountIn) + 100n))
+  assert.deepEqual(sent.ticket.fees, [...q.ticket.fees, { asset: X, atoms: '100' }])
+})
+
+test('a wallet switched while a confirm waits: its lapse rolls back in the wallet it started in', async () => {
+  for (const before of [false, true]) {
+    const s = standIn()
+    let tag = 'a'
+    const eng = createEngine({ leaves: s.lib, fetchJson: async () => ({}), makers: () => [], relayBook: s.relayBook, relayFills: s.relayFills, admitted, store: s.store, tag: () => tag })
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    const mine = { id: 'p1', at: 1, source: 'leaf-resting', state: 'repricing', repriceSince: 1, ticket: q.ticket, accepted: q.ticket }
+    const other = JSON.stringify([{ id: 'b1', state: 'settled' }])
+    s.store.setItem(KEY + 'a', JSON.stringify(before ? [mine] : []))
+    s.store.setItem(KEY + 'b', other)
+    alwaysMoving(s, () => { tag = 'b' })
+    await assert.rejects(eng.confirm(q.choice, q.ticket, before ? structuredClone(mine) : null), (e) => e.code === 'lapsed')
+    assert.equal(s.store.getItem(KEY + 'b'), other, 'nothing of wallet A in wallet B')
+    assert.deepEqual(JSON.parse(s.store.getItem(KEY + 'a')), before ? [mine] : [])
+  }
 })

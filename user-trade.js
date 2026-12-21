@@ -763,19 +763,20 @@ export function createEngine (deps) {
   // transaction as final, whatever the wallet's node says): not offered again for a while.
   const NOT_FINAL_MS = 15 * 60 * 1000
   const nfKey = () => key() + '.notfinal'
-  function notFinal () { try { const m = JSON.parse(deps.store.getItem(nfKey()) || '{}'); for (const k of Object.keys(m)) if (m[k] <= now()) delete m[k]; return m } catch { return {} } }
-  function markNotFinal (id) { const m = notFinal(); m[id] = now() + NOT_FINAL_MS; try { deps.store.setItem(nfKey(), JSON.stringify(m)) } catch {} }
+  function notFinal (k = nfKey()) { try { const m = JSON.parse(deps.store.getItem(k) || '{}'); for (const k of Object.keys(m)) if (m[k] <= now()) delete m[k]; return m } catch { return {} } }
+  function markNotFinal (id, k = nfKey()) { const m = notFinal(k); m[id] = now() + NOT_FINAL_MS; try { deps.store.setItem(k, JSON.stringify(m)) } catch {} }
 
-  function records () { try { return JSON.parse(deps.store.getItem(key()) || '[]') } catch { return [] } }
+  function recordsAt (k) { try { return JSON.parse(deps.store.getItem(k) || '[]') } catch { return [] } }
+  function records () { return recordsAt(key()) }
   // Writes the records, bounded (`boundedRecords`). A store that refuses the write (a full
   // localStorage) is tried again with fewer ended trades kept, then with none; one that refuses
   // even that refuses the trade: `confirm` writes the record before anything is signed, so a trade
   // whose record cannot be kept is never signed.
-  function save (list) {
+  function saveAt (at, list) {
     const keep = deps.keepEnded ?? KEEP_ENDED, bytes = deps.keepBytes ?? KEEP_BYTES
     let refused
-    for (const [k, b] of [[keep, bytes], [Math.floor(keep / 4), Math.floor(bytes / 4)], [0, 0]]) {
-      try { deps.store.setItem(key(), JSON.stringify(boundedRecords(list, k, b))); return } catch (e) { refused = e }
+    for (const [n, b] of [[keep, bytes], [Math.floor(keep / 4), Math.floor(bytes / 4)], [0, 0]]) {
+      try { deps.store.setItem(at, JSON.stringify(boundedRecords(list, n, b))); return } catch (e) { refused = e }
     }
     log('[user trade] the trade records could not be written:', refused && refused.message)
     const e = new Error(STORAGE_FULL); e.code = 'storage-full'; throw e
@@ -783,8 +784,11 @@ export function createEngine (deps) {
   // A record's first write in an ended state stamps when it ended (`endedAt`), whichever way it
   // ended: the Trade tab keeps an ended trade while the page that saw it end is open, and one with
   // no time of its end left the list at once.
-  function put (rec) { if (ENDED_STATES.includes(rec && rec.state) && !rec.endedAt) rec.endedAt = now(); const l = records(); const i = l.findIndex((r) => r.id === rec.id); if (i >= 0) l[i] = rec; else l.push(rec); save(l); return rec }
-  const btcT = btcTrades({ run, deps, put, log, now, settleStep: (rec) => settleStep(rec), maxFeePpm: MAX_FEE_PPM, firmMarginMs: FIRM_MARGIN_MS })
+  function putAt (k, rec) { if (ENDED_STATES.includes(rec && rec.state) && !rec.endedAt) rec.endedAt = now(); const l = recordsAt(k); const i = l.findIndex((r) => r.id === rec.id); if (i >= 0) l[i] = rec; else l.push(rec); saveAt(k, l); return rec }
+  function put (rec) { return putAt(key(), rec) }
+  // A price no longer held when it is confirmed: the page prices again and shows the new one.
+  const lapsedError = () => Object.assign(new Error('the price is no longer held'), { code: 'lapsed' })
+  const btcT = btcTrades({ run, deps, put, log, now, settleStep: (rec) => settleStep(rec), maxFeePpm: MAX_FEE_PPM })
 
   // A wallet that holds no leaves (it joined no operator) can pay nothing from them.
   async function spendable () {
@@ -1280,13 +1284,13 @@ export function createEngine (deps) {
 
   // Lets go of a priced choice that is not taken: the maker's held offer, and the wallet's own
   // Bitcoin invoice for it.
-  function drop (c) {
+  function drop (c, btc = deps.btc) {
     if (!c) return
-    if (c.source === 'composed') { drop(c.first); return }
+    if (c.source === 'composed') { drop(c.first, btc); return }
     if (c.offer) release(c.entry.maker, c.offer.swap)
     if (c.btc) {
       btcT.release(c.entry.maker, c.btc.offer && c.btc.offer.swap)
-      if (c.btc.invoice && deps.btc) Promise.resolve(deps.btc.cancelInvoice(c.btc.invoice.payment_hash)).catch(() => {})
+      if (c.btc.invoice && btc) Promise.resolve(btc.cancelInvoice(c.btc.invoice.payment_hash)).catch(() => {})
     }
   }
 
@@ -1882,8 +1886,17 @@ export function createEngine (deps) {
   // 'settling'): the same record goes on with the new price, so it is never made twice. `extra`:
   // fields the record carries from the start (a composed trade's step: `partOf`, and `id` for the
   // one record its trade on the chain keeps whatever its tries).
+  // A price that lapses before anything is signed (code 'lapsed') leaves the store as it was: no
+  // record of a new trade, and `prior`, or the record a composed step had, unchanged.
   async function confirm (choice, ticket, prior = null, extra = {}) {
     if (prior && (prior.uncertain || prior.state === 'confirming')) return prior
+    // The wallet may be switched while a step is awaited: every write of this confirm goes to the
+    // records of the wallet it started in, and its Bitcoin invoice is cancelled there.
+    const at = key(), btc = deps.btc
+    const records = () => recordsAt(at)
+    const put = (r) => putAt(at, r)
+    // Takes out the record of a confirm that lapsed before anything was signed: no trade was tried.
+    const forget = (id) => saveAt(at, records().filter((r) => r.id !== id))
     // What the wallet can pay changes with this trade: the next quote reads it afresh.
     holdings = null
     const id = prior ? prior.id : extra.id || `${now()}-${Math.random().toString(16).slice(2, 10)}`
@@ -1921,6 +1934,14 @@ export function createEngine (deps) {
       settleAsk(rec).catch(() => {})
       return rec
     }
+    // A firm offer that has run out is refused before anything is written.
+    const offer = choice.source === 'leaf-maker' ? choice.offer : choice.source === 'btc-gateway' ? choice.btc.offer : null
+    if (offer && offer.expires_at && Number(offer.expires_at) * 1000 - now() < FIRM_MARGIN_MS) {
+      drop(choice, btc)
+      throw lapsedError()
+    }
+    // What the store holds under this id, put back if the price lapses below.
+    const was = prior || records().find((r) => r.id === id) || null
     const rec = put({ id, at: prior ? prior.at : now(), source: choice.source, state: 'confirming', ticket,
       ...(prior ? { accepted: prior.accepted || prior.ticket, settledFirst: prior.state === 'settling' || !!prior.settledFirst, settleSince: prior.settleSince,
         ...(prior.gave ? { gave: prior.gave } : {}), ...(prior.cancelFees ? { cancelFees: prior.cancelFees } : {}),
@@ -1952,18 +1973,13 @@ export function createEngine (deps) {
         put(rec)
         let r
         try { r = await run('take', { order: rec.orderJson, amount: choice.quote.filled, max_fee_ppm: MAX_FEE_PPM, shown: choice.quote }) } catch (e) {
-          if (/order_not_final/.test(String(e && e.message))) markNotFinal(rec.order)
+          if (/order_not_final/.test(String(e && e.message))) markNotFinal(rec.order, at + '.notfinal')
           throw e
         }
         rec.take = r.take; rec.state = 'sent'; rec.sentAt = now()
         return put(rec)
       }
       if (choice.source === 'leaf-maker') {
-        if (choice.offer.expires_at && Number(choice.offer.expires_at) * 1000 - now() < FIRM_MARGIN_MS) {
-          rec.state = 'failed'; rec.error = 'the firm offer lapsed before it was confirmed'; put(rec)
-          release(choice.entry.maker, choice.offer.swap)
-          const e = new Error('the price is no longer held'); e.code = 'lapsed'; throw e
-        }
         rec.maker = choice.entry.maker; rec.swap = choice.offer.swap; rec.give = choice.terms.gets.value
         rec.receiveAsset = choice.terms.gets.asset
         rec.settleTargets = !choice.settle ? [] : [{ asset: choice.settle.received.asset, value: choice.settle.received.value, fee: choice.settle.received.fee },
@@ -1989,7 +2005,7 @@ export function createEngine (deps) {
         }
         return put(rec)
       }
-      if (choice.source === 'btc-gateway') return await btcT.confirm(choice, rec)
+      if (choice.source === 'btc-gateway') return await btcT.confirm(choice, rec, put)
       if (choice.source === 'restricted') return await restrictedConfirm(deps.restricted, choice, rec, put)
       if (choice.source === 'onchain-fill') {
         rec.order = choice.entry.id
@@ -2008,16 +2024,18 @@ export function createEngine (deps) {
         put(rec)
         const args = { order: rec.order, amount: choice.quote.filled }
         let r
+        const moved = (e) => !!e && (e.code === 'order_moved' || /order_moved/.test(String(e.message)))
         try { r = await run('order_fill_resting', { ...args, shown: choice.quote }) } catch (e) {
-          if (!(e && (e.code === 'order_moved' || /order_moved/.test(String(e.message))))) throw e
+          if (!moved(e)) throw e
           // Another taker filled first and the order rests at a new coin: filled there only for the
           // same amount at the same price and no higher fee, as shown.
           const again = await run('order_fill_resting_quote', args)
           const same = again.filled === choice.quote.filled && again.paid === choice.quote.paid && again.fee && again.fee.asset === choice.quote.fee.asset &&
             big(again.fee.amount) <= big(choice.quote.fee.amount) && big(again.change) === big(choice.quote.change)
-          if (!same) { const x = new Error('the price is no longer held'); x.code = 'lapsed'; throw x }
+          if (!same) throw lapsedError()
           rec.movedFrom = choice.quote.coin
-          r = await run('order_fill_resting', { ...args, shown: again })
+          // Moved once more before that fill: priced again, as any price no longer held.
+          try { r = await run('order_fill_resting', { ...args, shown: again }) } catch (e2) { throw moved(e2) ? lapsedError() : e2 }
         }
         rec.transfer = r.answer && r.answer.transfer_id
         rec.state = 'sent'; rec.sentAt = now()
@@ -2025,6 +2043,12 @@ export function createEngine (deps) {
       }
       throw new Error('no such source')
     } catch (e) {
+      if (e && e.code === 'lapsed' && rec.state === 'confirming') {
+        // A composed trade's first step has let its own offer go.
+        if (choice.source !== 'composed') drop(choice, btc)
+        if (was) put(was); else forget(id)
+        throw e
+      }
       // A refusal (the library's or the operator's) leaves nothing moved. Any other error leaves
       // the outcome unknown: the library may still complete the step at its next sync, so the trade
       // stays open and is looked for (advance), and is called returned only if it never shows.
@@ -2037,7 +2061,7 @@ export function createEngine (deps) {
       // `depth_limit`, which a fill of a resting order meets only at the fill, #746): a round cures it.
       const deep = refused && (e.code === 'depth_limit' || /\(\d{3} depth_limit\)/.test(String(e.message)))
       if (rec.state === 'confirming' && e && (e.kind === 'settle_first' || deep)) {
-        drop(choice)
+        drop(choice, btc)
         rec.state = 'settling'
         rec.settleCoins = (e.kind === 'settle_first' && e.coins) || []
         rec.settleSince = rec.settleSince || now()
@@ -2052,7 +2076,7 @@ export function createEngine (deps) {
       // record under what was accepted, from that coin, and the margins are counted once, never
       // charged again (paidAlready). Twice over, it is returned with words naming them.
       if (rec.state === 'confirming' && e && e.kind === 'shaped' && choice.source === 'leaf-maker') {
-        drop(choice)
+        drop(choice, btc)
         rec.shapeFees = String(big(rec.shapeFees) + big(e.fee))
         rec.shaped = (rec.shaped || 0) + 1
         log('[user trade] refused after its coin was made; pricing again from it:', rec.id)
@@ -2074,7 +2098,7 @@ export function createEngine (deps) {
       const orderTaken = refused && ['leaf-resting', 'covenant-round'].includes(choice.source) &&
         /^(?:refused: )?order \S+ is spent, in a block or in the node's mempool: it was filled or refunded$/.test(String(e.message || ''))
       if (rec.state === 'confirming' && !rec.uncertain && (refused && spentElsewhere(e, rec.before) || orderTaken) && ['leaf-resting', 'covenant-round', 'leaf-maker'].includes(choice.source)) {
-        drop(choice)
+        drop(choice, btc)
         rec.gave = [...(rec.gave || []), { ...(rec.order ? { order: rec.order } : { swap: rec.swap }), why: String(e.message || '').slice(0, 300), whose: 'taker' }]
         log('[user trade] a coin it paid from was spent elsewhere; pricing again:', rec.id)
         if (rec.gave.length >= GONE_MOST) {
@@ -2351,7 +2375,14 @@ export function createEngine (deps) {
     log(state === 'settling' ? '[user trade] settled first; going ahead at the price accepted:' : '[user trade] priced again; going ahead at the price accepted:', rec.id)
     try { return await confirm(q.choice, q.ticket, cur) } catch (e) {
       log('[user trade] going ahead again:', e && e.message)
-      return records().find((r) => r.id === rec.id) || rec
+      const left = records().find((r) => r.id === rec.id)
+      // A price that lapsed left the trade as it was, to be priced again at the next advance, for
+      // no longer than it waits for a price at all.
+      if (e && e.code === 'lapsed' && left && left.state === state && now() - since > mostMs) {
+        rec = left; rec.state = 'returned'; rec.whyKind = 'late'; rec.error = 'no price held long enough to be taken'
+        return back()
+      }
+      return left || rec
     }
   }
 

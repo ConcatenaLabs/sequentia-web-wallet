@@ -863,3 +863,23 @@ test('a pair the maker offered while another was asked is asked again too, not c
   const e = await eng.estimate({ payAsset: Y, receiveAsset: X, pay: '400000' })
   assert.deepEqual([e.ok, e.why, e.again], [false, 'not-offered', true])
 })
+
+test('a firm maker offer that ran out before a fresh confirm leaves no record and is let go', async () => {
+  const s = standIn()
+  let t = 1000
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(['leaf-maker']), store: s.store, now: () => (t += 1000) })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  assert.ok(q.ok, q.why)
+  const releases = () => s.posts.filter(([p]) => p === 'release').length
+  const before = releases()
+  q.choice.offer.expires_at = 1
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.deepEqual(eng.records(), [])
+  assert.equal(releases(), before + 1)
+  assert.ok(!s.calls.includes('swap_accept'))
+
+  const prior = { id: 'p1', at: 1, source: 'leaf-maker', state: 'settling', settleSince: 1, ticket: q.ticket, accepted: q.ticket }
+  s.store.setItem('swk.usertrade.default', JSON.stringify([prior]))
+  await assert.rejects(eng.confirm(q.choice, q.ticket, structuredClone(prior)), (e) => e.code === 'lapsed')
+  assert.deepEqual(eng.records(), [prior], 'the trade confirmed before is not ended or removed')
+})
