@@ -284,6 +284,8 @@ export const USER_WORDS = Object.freeze({
   // A trade paid with money moved in first, whose move the network would not take (too little of
   // it to move once its fee is paid, or not taken at all): nothing traded.
   returnedRefused: 'Returned: nothing traded, and your money stays in your wallet. You can send it to an address.',
+  // The same, when what was to be moved in is no more than the network fee.
+  returnedTooSmall: 'Returned: nothing traded, and your money stays in your wallet. What was to be moved in is less than the fee to move it, so it is too small to move.',
   // Paid with money that arrived on the chain and cannot be moved to trade: too little of it to move
   // once its fee is paid (`dust`), or an asset traded only on the chain, where nobody offers it now.
   // It can be sent all the same.
@@ -432,7 +434,7 @@ export function tradeStateWord (r, now = Date.now()) {
   if (r.state === 'returned' && (r.feesPaid || []).length) return null
   if (r.state === 'returned' && r.whyKind === 'lapsed') return W.returnedLapsed
   if (r.state === 'returned' && r.whyKind === 'moved') return W.returnedMoved
-  if (r.state === 'returned' && r.whyKind === 'refused') return W.returnedRefused
+  if (r.state === 'returned' && r.whyKind === 'refused') return r.tooSmall ? W.returnedTooSmall : W.returnedRefused
   if (r.state === 'returned' && r.whyKind === 'late') return W.returnedLate
   if (r.state === 'returned' && r.whyKind === 'gone') return W.returnedGone
   // Confirmed, and what it pays being settled first (or moved in first): it goes ahead by itself once
@@ -1898,9 +1900,11 @@ export function createEngine (deps) {
     if (cf > 0n) {
       ticket = { ...ticket, amountIn: String(big(ticket.amountIn) + cf), fees: [...(ticket.fees || []), { asset: ticket.payAsset, atoms: String(cf) }] }
     }
-    // A trade paid with money moved in first: the move's fee (`moveFee`, repriceWithin) is part of
-    // what it cost, in what is paid and in its fees, so the record says what the wallet paid.
-    const mf = prior ? big(prior.moveFee) : 0n
+    // A trade paid with money moved in first: the move's fee (`boardFee`, repriceWithin) is part of
+    // what it cost, in what is paid and in its fees, so the record says what the wallet paid. A
+    // record written before the fee had its own name kept it as `moveFee`, which on any other
+    // trade is a composed trade's fee and is not read here.
+    const mf = prior && prior.bringIn ? big(prior.boardFee ?? prior.moveFee) : 0n
     if (mf > 0n) {
       ticket = { ...ticket, amountIn: String(big(ticket.amountIn) + mf), fees: [...(ticket.fees || []), { asset: ticket.payAsset, atoms: String(mf) }] }
     }
@@ -1917,7 +1921,7 @@ export function createEngine (deps) {
     const rec = put({ id, at: prior ? prior.at : now(), source: choice.source, state: 'confirming', ticket,
       ...(prior ? { accepted: prior.accepted || prior.ticket, settledFirst: prior.state === 'settling' || !!prior.settledFirst, settleSince: prior.settleSince,
         ...(prior.gave ? { gave: prior.gave } : {}), ...(prior.cancelFees ? { cancelFees: prior.cancelFees } : {}),
-        ...(prior.bringIn ? { bringIn: prior.bringIn, bringMinutes: prior.bringMinutes, settleMost: prior.settleMost, ...(prior.moveFee ? { moveFee: prior.moveFee } : {}) } : {}),
+        ...(prior.bringIn ? { bringIn: prior.bringIn, bringMinutes: prior.bringMinutes, settleMost: prior.settleMost, ...(mf > 0n ? { boardFee: String(mf) } : {}) } : {}),
         ...(prior.shapeFees ? { shapeFees: prior.shapeFees, shaped: prior.shaped } : {}) } : {}),
       ...extra })
     try {
@@ -2129,6 +2133,7 @@ export function createEngine (deps) {
       const cur = records().find((r) => r.id === rec.id)
       if (!cur || cur.state !== 'settling') return
       cur.state = 'returned'; cur.whyKind = 'refused'; cur.error = 'moving in refused: ' + v.refused
+      if (v.tooSmall) cur.tooSmall = true
       put(cur)
     }).catch((e) => log('[user trade] moving in:', e && e.message)).finally(() => bringing.delete(rec.id))
   }
@@ -2254,7 +2259,7 @@ export function createEngine (deps) {
       let mf = 0n
       try { mf = big(await Promise.resolve(deps.movedFees(rec.bringIn, rec.settleSince || rec.at))) } catch {}
       if (mf > 0n) {
-        rec.moveFee = String(mf)
+        rec.boardFee = String(mf)
         const cap = aIn - mf
         if (upTo > cap) upTo = cap > 0n ? cap : 0n
       }
@@ -2267,7 +2272,30 @@ export function createEngine (deps) {
     // `mostMs` since `since`.
     const stillOut = (x) => x && x.ok && x.choice && x.choice.source === 'bring-in'
     const lateOut = () => { rec.state = 'returned'; rec.whyKind = 'late'; rec.error = 'settling first took too long'; return put(rec) }
-    let q = await quoteOnce({ payAsset: t.payAsset, receiveAsset: t.receiveAsset, amount: String(upTo) })
+    const ask = (amount) => quoteOnce({ payAsset: t.payAsset, receiveAsset: t.receiveAsset, amount: String(amount) })
+    // Paid with money moved in first, the ticket's figure received is for what is paid less the
+    // margin kept for the fees (bringInTicket). That net is what is traded: the trade's own fees,
+    // as its quote names them, come out of the margin on top of it, so a better price gives more
+    // received and never spends the rest of the margin. Only when the net no longer gives the
+    // ticket's figure is the trade priced up to everything the ticket pays.
+    const margin = rec.bringIn
+      ? (accepted.fees || []).reduce((n, f) => (f.most && f.asset === t.payAsset ? n + big(f.atoms) : n), 0n) : 0n
+    let q = null
+    if (margin > 0n && aIn > margin) {
+      const net = aIn - margin < upTo ? aIn - margin : upTo
+      q = await ask(net)
+      if (q.ok && !stillOut(q)) {
+        // A quote for the net takes the trade's fees out of it: asked again with them added, those
+        // taken in what is received at their price in what is paid.
+        const feesIn = (asset) => (q.ticket.fees || []).reduce((n, f) => (f.asset === asset ? n + big(f.atoms) : n), 0n)
+        const out = big(q.ticket.amountOut)
+        const fees = feesIn(t.payAsset) + (out > 0n ? (feesIn(t.receiveAsset) * big(q.ticket.amountIn) + out - 1n) / out : 0n)
+        const all = net + fees < upTo ? net + fees : upTo
+        if (all > net) { drop(q.choice); q = await ask(all) }
+        if (q.ok && !stillOut(q) && !within(q)) { drop(q.choice); q = null }
+      } else if (!q.ok && q.why === 'too-small') q = null
+    }
+    if (!q) q = await ask(upTo)
     if (stillOut(q)) return now() - since <= mostMs ? rec : lateOut()
     // The maker's offer made in place of a gone one, if this price did not take it: let go of.
     const left = rec.maker && madeAgain.get(rec.maker)
@@ -2313,7 +2341,7 @@ export function createEngine (deps) {
     // The record as stored now: another follow may have moved it on meanwhile.
     const cur = records().find((r) => r.id === rec.id)
     if (!cur || cur.state !== state) { drop(q.choice); return cur || rec }
-    if (rec.moveFee) cur.moveFee = rec.moveFee
+    if (rec.boardFee) cur.boardFee = rec.boardFee
     log(state === 'settling' ? '[user trade] settled first; going ahead at the price accepted:' : '[user trade] priced again; going ahead at the price accepted:', rec.id)
     try { return await confirm(q.choice, q.ticket, cur) } catch (e) {
       log('[user trade] going ahead again:', e && e.message)

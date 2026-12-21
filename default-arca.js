@@ -185,6 +185,11 @@ export const DEFAULT_WORDS = Object.freeze({
   // The network would not take the money in for it (too little of it to move once its fee is paid,
   // or not taken at all): nothing was sent.
   bringRefused: 'Nothing was sent, and your money is still yours. It can go to an address: ask for one, or paste one.',
+  // The same, when what was to be moved in is no more than the network fee: it cannot go to an
+  // address either.
+  bringTooSmall: (ticker) => `Nothing was sent, and your money is still yours. The ${ticker} to be moved in is less than the fee to move it, so it is too small to move.`,
+  // Money the operator still did not take as ready to pay with, after `minutes` of asking.
+  notLiveGaveUp: (minutes) => `Your money was still not ready to pay with after ${minutes <= 1 ? 'a minute' : `${minutes} minutes`} of waiting, which is longer than usual. Nothing was sent, and your money is still yours.`,
   // What is held is less than the fee of sending it (the fee is paid in what is sent): nothing can go.
   belowFee: (ticker) => `This ${ticker} is less than the fee to send it, so it cannot be sent yet. Once more arrives, it can.`,
   // Money held on the chain that cannot be moved in (too little of it, or an asset taken in only on

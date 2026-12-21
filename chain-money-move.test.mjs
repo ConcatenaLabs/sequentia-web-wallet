@@ -41,7 +41,7 @@ function fakeWorker (answer) {
 // The stand-in library: `chain` atoms of X on the chain the library reads (in a block); a board takes
 // all of it less a fee of 39 into a pending coin. `refuse`: board_quote refuses with that message.
 function library () {
-  const L = { chain: 0n, pending: 0n, live: 0n, calls: [], refuse: null, sendFee: 10n, boards: 0 }
+  const L = { chain: 0n, pending: 0n, live: 0n, calls: [], refuse: null, boardFee: 39n, sendError: null, sendFee: 10n, boards: 0 }
   const answer = (cmd, a) => {
     switch (cmd) {
       case 'balance': return { arca: { [X]: { live: String(L.live), pending: String(L.pending), ...(L.offered ? { offered: String(L.offered) } : {}) } }, sequentia_onchain: L.chain > 0n ? { [X]: String(L.chain) } : {} }
@@ -52,7 +52,7 @@ function library () {
       case 'care': return { claims: [], planned: [], cancelled: [] }
       case 'board_quote':
         if (L.refuse) { const e = new Error(L.refuse); e.kind = 'refused'; throw e }
-        return { fee: { asset: X, amount: '39' } }
+        return { fee: { asset: X, amount: String(L.boardFee) } }
       case 'board': {
         const v = BigInt(a.amount)
         if (v + 39n > L.chain) { const e = new Error('refused: not that much on the chain'); e.kind = 'refused'; throw e }
@@ -61,7 +61,9 @@ function library () {
       }
       case 'settle_first': if (L.pending > 0n) { L.live += L.pending; L.pending = 0n } return { settling: [], waiting: [], done: [], left: [], ready: true }
       case 'send_quote': return { fee: String(L.sendFee) }
-      case 'send': L.live -= BigInt(a.amount) + L.sendFee; return { transfer: 't1' }
+      case 'send':
+        if (L.sendError) { const e = new Error(L.sendError); e.kind = 'refused'; throw e }
+        L.live -= BigInt(a.amount) + L.sendFee; return { transfer: 't1' }
       case 'sync': if (L.onSync) L.onSync(); return {}
       default: return []
     }
@@ -423,4 +425,67 @@ test('opening and join errors reflect readiness and stopped state', async (t) =>
   const unjoined=mountLeaves({store:memStore(),walletTag:()=> 'fresh',el:()=>({})},null,null)
   assert.equal(unjoined.opening(),false)
   unjoined.stop()
+})
+
+// ---- too small to move at all (#751) ----
+const UNDER_FEE = 'Nothing was sent, and your money is still yours. The XT to be moved in is less than the fee to move it, so it is too small to move.'
+
+test('an amount no more than the network fee is refused as too small to move; one that only leaves less than the smallest coin is not', async (t) => {
+  const cases = [
+    ['under the fee', { boardFee: 2000n }, true],
+    ['exactly the fee', { boardFee: 1500n }, true],
+    ['over the fee, under the smallest coin once it is paid', { boardFee: 600n }, false],
+    ['the library wants more coins than there are, the fee above what is there', { refuse: 'refused: the wallet holds 1500 of asset ' + X + ' on-chain that it can spend, and needs 3000' }, true],
+    ['the library wants more coins than there are, the fee below what is there', { refuse: 'refused: the wallet holds 1500 of asset ' + X + ' on-chain that it can spend, and needs 2100' }, false],
+    ['any other refusal', { refuse: 'refused: the operator does not serve this asset now' }, false],
+  ]
+  for (const [name, set, tooSmall] of cases) {
+    const { api, lib, C } = await mount(t)
+    lib.chain = 1500n; Object.assign(lib, set)
+    const v = await api.bringIn(X, { want: 1000n, until: C.t + 300_000 })
+    assert.ok(v && v.refused, name + ': ' + JSON.stringify(v))
+    assert.equal(!!v.tooSmall, tooSmall, name)
+    assert.equal(boarded(lib), 0, name)
+  }
+})
+
+test('a send whose money on the chain is under the fee says it is too small to move, and never that it can go to an address', async (t) => {
+  assert.equal(DEFAULT_WORDS.bringTooSmall('XT'), UNDER_FEE)
+  const { api, lib } = await mount(t)
+  lib.chain = 1500n; lib.boardFee = 2000n
+  const p = page(api, { chain: 3_000_000n, movable: 3_000_000n, margin: 2_000n, bound: 16_000n })
+  await p.treeSendReview({ asset: X, amtS: '0.01', addr: 'request', bringIn: true }, () => {})
+  // The board is asked once the coin read is enough for what the payment wants of it.
+  const bringIn = api.bringIn
+  api.bringIn = (asset, opts) => bringIn(asset, { ...opts, want: 1000n })
+  await p.modals[0].ok.onclick()
+  api.bringIn = bringIn
+  assert.equal(p.modals[0].st.textContent, UNDER_FEE)
+  assert.ok(!/address/i.test(p.modals[0].st.textContent))
+  assert.ok(!lib.calls.includes('send'))
+  // A payment to an address says it the same way.
+  assert.match(fn('offboardReview'), /if\(got\.refused\)\{ await stopped\(got\.tooSmall \? DEFAULT_WORDS\.bringTooSmall\(m0\.ticker\) : DEFAULT_WORDS\.bringRefused\); return; \}/)
+})
+
+// ---- the operator never calls the coin live (#753) ----
+test('after two minutes of not_live the payment ends in plain words with the wait, never the library\'s text', async (t) => {
+  const { api, lib, C } = await mount(t)
+  const raw = 'refused: leaf ' + 'ab'.repeat(32) + ' is pending, not live: a board is live once its transaction is final (not_live)'
+  lib.sendError = raw; lib.live = 3_000_000n
+  const t0 = C.t
+  const words = 'Your money was still not ready to pay with after 2 minutes of waiting, which is longer than usual. Nothing was sent, and your money is still yours.'
+  await assert.rejects(api.payCode('request', 1_000_000n, X), (e) => {
+    assert.equal(e.message, words)
+    assert.equal(e.code, 'not_live_gave_up')
+    return true
+  })
+  assert.ok(C.t - t0 >= 120_000, `waited ${C.t - t0} ms`)
+  assert.ok(lib.calls.filter((c) => c === 'send').length > 10, 'asked again meanwhile')
+  assert.ok(!/try again|not_live|leaf [0-9a-f]/i.test(words))
+  // The page shows these words as they are, not its catch-all.
+  const src = html.slice(html.indexOf('const PRETTY_MACHINERY='), html.indexOf('// A shortfall the wallet kit reports'))
+  const { PRETTY_MACHINERY, looksPlain } = new Function(src + '\nreturn { PRETTY_MACHINERY, looksPlain }')()
+  assert.ok(looksPlain(words) && !PRETTY_MACHINERY.test(words))
+  // So does a trade refused this way.
+  assert.match(readFileSync(new URL('./user-composer.js', import.meta.url), 'utf8'), /e\.code === 'not_live_gave_up'\) \? e\.message/)
 })

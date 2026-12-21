@@ -628,11 +628,21 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     if (!d || !d.ok || d.descriptionHash !== want) throw new Error('the ark made an invoice that does not commit to the description asked for')
     return r
   }
-  // Whether it was paid: the wallet's daemon claims a payment as soon as the server holds it.
+  // What a paid receive kept and what it cost, from the wallet's history: { net, receiveFee } in
+  // sats, or {} when the history does not say.
+  async function settledNet (hash, amount) {
+    const movements = await run('history').catch(() => [])
+    const m = (Array.isArray(movements) ? movements : []).find((m) => m.status === 'successful' && m.subsystem?.name === 'bark.lightning_receive' && m.metadata?.payment_hash?.toLowerCase() === String(hash).toLowerCase())
+    return m && amount != null && big(m.effective_balance) > 0n && big(amount) >= big(m.effective_balance)
+      ? { net: String(m.effective_balance), receiveFee: String(big(amount) - big(m.effective_balance)) } : {}
+  }
+  // Whether it was paid: the wallet's daemon claims a payment as soon as the server holds it. Once
+  // paid, `amount` is what was paid; `net` and `receiveFee` are added when the history says.
   async function received (hash) {
     const r = await run('receive_status', { hash, claim: true })
-    if (r.state === 'paid') refresh().catch(() => {})
-    return r
+    if (r.state !== 'paid') return r
+    refresh().catch(() => {})
+    return { ...r, ...await settledNet(hash, r.amount) }
   }
 
   // The composer's deps.btc (user-trade-btc.js), on the ark: its invoices, its payments.
@@ -651,11 +661,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       async decode (inv) { return read(inv) },
       async invoiceStatus (hash) {
         const r = await run('receive_status', { hash, claim: true })
-        if (r.state === 'paid') {
-          const movements = await run('history').catch(() => [])
-          const m = (Array.isArray(movements) ? movements : []).find((m) => m.status === 'successful' && m.subsystem?.name === 'bark.lightning_receive' && m.metadata?.payment_hash?.toLowerCase() === String(hash).toLowerCase())
-          return { status: 'paid', preimage: r.preimage, ...(m && r.amount != null && big(m.effective_balance) > 0n && big(r.amount) >= big(m.effective_balance) ? { net: String(m.effective_balance), receiveFee: String(big(r.amount) - big(m.effective_balance)) } : {}) }
-        }
+        if (r.state === 'paid') return { status: 'paid', preimage: r.preimage, ...await settledNet(hash, r.amount) }
         if (r.state === 'unknown') return { status: 'unknown' }
         return { status: 'unpaid' }
       },

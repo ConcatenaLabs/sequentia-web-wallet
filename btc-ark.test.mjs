@@ -1,6 +1,7 @@
 // btc-ark.js: routes, figures, the board's amount, and the composer's deps.btc on the ark,
 // against a stand-in worker that answers as the wallet does.
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { arkConfig, routeOf, destination, arkFigures, boardAmount, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept } from './btc-ark.js'
 import { decodeBolt11 } from './bolt11.js'
@@ -535,4 +536,29 @@ test('ark receive quote and settled movement expose net BTC and actual receive f
   assert.deepEqual(await ark.lightning().invoiceStatus('ABCD'), { status: 'paid', preimage: 'bb', net: '950', receiveFee: '50' })
   assert.deepEqual(await ark.lightning().invoiceStatus('other'), { status: 'paid', preimage: 'bb' })
   ark.close()
+})
+
+test('a paid receive names the net and fee beside the amount paid, and the page shows the net', async () => {
+  let state = 'paid'
+  let movements = [{ status: 'successful', subsystem: { name: 'bark.lightning_receive' }, metadata: { payment_hash: 'abcd' }, effective_balance: 950 }]
+  const { w, asked } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '950', total: '950' }),
+    receive_status: () => ({ state, amount: '1000' }),
+    history: () => movements,
+  })
+  const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await ark.open()
+  assert.deepEqual(await ark.received('ABCD'), { state: 'paid', amount: '1000', net: '950', receiveFee: '50' })
+  assert.deepEqual(await ark.received('other'), { state: 'paid', amount: '1000' })
+  // A figure above the amount paid is not a net of it.
+  movements = [{ ...movements[0], effective_balance: 1001 }]
+  assert.deepEqual(await ark.received('abcd'), { state: 'paid', amount: '1000' })
+  state = 'pending'
+  const before = asked.filter((x) => x.command === 'history').length
+  assert.deepEqual(await ark.received('abcd'), { state: 'pending', amount: '1000' })
+  assert.equal(asked.filter((x) => x.command === 'history').length, before, 'the history is read only once paid')
+  ark.close()
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  assert.match(html, /BTC_WORDS\.received\(fmtAtoms\(BigInt\(r\.net \|\| r\.amount \|\| sats\), 8\)\)/)
 })

@@ -50,7 +50,9 @@ export function createMoveLedger ({ store = null, tag = () => '', now = () => Da
 // `bringIn(asset, { until, final, want, need, since, stop })` resolves:
 //   - `{ boarded }` when this call boarded on-chain coins into the operator's tree,
 //   - `{ already: true }` when moves since `since` already cover `want` or the tree already holds `need`,
-//   - `{ refused }` when the library refused the board or nothing remained after the fee,
+//   - `{ refused }` when the library refused the board or nothing remained after the fee, with
+//     `tooSmall: true` when what is on the chain is no more than the fee itself (it cannot move at
+//     all, neither into the tree nor to an address),
 //   - `null` when `!S.open`, `dev()`, `stop()` became true, or nothing boarded before `until`.
 // With `final: true`, also waits until no board of `asset` is pending and `waitSettled({ asset })` resolves.
 export function createBringHost (ctx = {}) {
@@ -110,9 +112,12 @@ export function createBringHost (ctx = {}) {
       return stopped() ? null : v
     }
     const ABORTED = Symbol('bring-aborted')
+    // The network fee the last board quote named, in the asset moved.
+    let quotedFee = null
     const checkedRun = async (cmd, args) => {
       if (stopped() || expired()) { const e = new Error('bring cancelled'); e.code = ABORTED; throw e }
       const res = await run(cmd, args)
+      if (cmd === 'board_quote' && res && res.fee && res.fee.asset === args.asset) quotedFee = big(res.fee.amount)
       if (cmd !== 'board' && (stopped() || expired())) { const e = new Error('bring cancelled'); e.code = ABORTED; throw e }
       return res
     }
@@ -182,8 +187,16 @@ export function createBringHost (ctx = {}) {
               if (!c1 || c1.onchain < rest()) return null
               let room = null; try { room = ctx.boardRoom ? ctx.boardRoom(asset) : null } catch {}
               const c = room != null && room < c1.onchain ? { ...c1, onchain: room } : c1
-              const b = await boardAll(checkedRun, c)
-              if (!b) return { refused: 'nothing to board after the fee' }
+              quotedFee = null
+              let b
+              try { b = await boardAll(checkedRun, c) } catch (e) {
+                // The library's own refusal for want of coins: "holds H … and needs N", N being the
+                // amount quoted and its fee.
+                const m = /holds (\d+) of asset \S+ on-chain that it can spend, and needs (\d+)/.exec(String((e && e.message) || ''))
+                if (m && big(m[1]) <= big(m[2]) - c.min) return { refused: String(e.message), tooSmall: true }
+                throw e
+              }
+              if (!b) return { refused: 'nothing to board after the fee', ...(quotedFee != null && c1.onchain <= quotedFee ? { tooSmall: true } : {}) }
               S.lastBoard = { at: now(), asset, value: b }
               noteMove(asset, b)
               if (b.spent) keepBoard(asset, boardSpent(c.onchain, b.spent, now(), b.txid))
