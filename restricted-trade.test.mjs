@@ -238,7 +238,7 @@ function dvpRig (maker) {
   const host = {
     policy: () => ({ asset: async () => ({ policy_pub: '22'.repeat(32), enforcement: 'cosign' }), enclaveScript: async () => MENC,
       check: async () => ({ ok: true }), cosign: async (b) => { seen.cosigned++; seen.body = b; return { txid: m.readTx(b.tx).txid } } }),
-    aid: () => 'AID', enclave: async () => ({ script: ENC }), enclaveCoins: async () => [],
+    aid: () => 'AID', enclave: async () => ({ script: ENC, policyX: '22'.repeat(32) }), enclaveCoins: async () => [],
     walletCoins: async (asset) => mine.filter((c) => c.asset === asset), walletOwns: async () => new Set(mine.map((c) => `${c.txid}:0`)),
     coinsAt: async (ops) => ops.map((o) => (o.txid === mine[0].txid ? mine[0] : coin(1, a, 300, MENC))),
     newScript: async () => CH, scriptOf: async () => MREC, feeAtoms: async () => 20n, build: async (i, o) => { seen.built = m.buildTx(i, o); return seen.built },
@@ -522,4 +522,51 @@ test('readTx parses real node-decoded transactions identically to the node and o
   assert.deepEqual(p1.outputs.map((o) => [o.asset, o.value, o.script]), [[A, 2500n, CH], [F, 500n, '']])
   assert.deepEqual(txInputs(withWitHex), [`${h1}:3`, `${h2}:1`])
   assert.deepEqual(readTxBytes(withWitHex).outs, [{ asset: A, value: 2500n, script: CH }, { asset: F, value: 500n, script: '' }])
+})
+
+test('both takers refuse a split-brain enclave policy key before signing or contacting the maker', async () => {
+  const r = dvpRig(() => { throw Error('must not contact maker') })
+  r.host.enclave = async () => ({ script: ENC, policyX: '33'.repeat(32) })
+  await assert.rejects(m.takeDvP(r.host, r.entry, { feeAsset: F }), /enclave policy key disagrees/)
+  const raw = structuredClone(vectors[1]); seqob.normRelayOffer(raw)
+  const g = raw.gated_order
+  const a = Buffer.from(g.asset_a, 'hex').reverse().toString('hex')
+  r.host.coinsAt = async () => [{ asset: a, value: 300n, script: ENC }]
+  await assert.rejects(m.takeGated(r.host, { raw }, { feeAsset: F, receive: 100n }), /enclave policy key disagrees/)
+  assert.equal(r.seen.signed, 0); assert.equal(r.seen.cosigned, 0)
+})
+
+test('one and two leaf issuance-backed enclaves pass DvP and gated trading', async () => {
+  const { issuanceVectors, walletKey, response } = await import('./oamp-enclave-fixtures.mjs')
+  const { verifyAssetContract, verifyEnclave, oampDeriveEnclave } = await import('./oamp-enclave.js')
+  for (const v of issuanceVectors.slice(0, 2)) {
+    const metadata = await verifyAssetContract(v.asset.id, v.asset, async () => v.tx)
+    let address = response
+    if (!metadata.clawback) {
+      for (const parity of ['c4', 'c5']) {
+        const control = parity + response.transfer_control.slice(2, 66)
+        try { address = { ...response, transfer_control: control, script_pubkey: oampDeriveEnclave(response.transfer_leaf, control, walletKey).script }; break } catch {}
+      }
+    }
+    for (const kind of ['dvp', 'gated']) {
+      const r = dvpRig(makerSells(99999))
+      const policy = r.host.policy()
+      r.host.policy = () => ({ ...policy, asset: async () => metadata })
+      r.host.enclave = async () => verifyEnclave(address, walletKey, metadata)
+      const coinsAt = r.host.coinsAt
+      r.host.coinsAt = async ops => (await coinsAt(ops)).map(c => ({ ...c, asset: v.asset.id }))
+      if (kind === 'dvp') {
+        r.entry.raw.pair.base_asset = v.asset.id
+        r.entry.raw.restricted.policy_x = metadata.policy_pub
+        await m.takeDvP(r.host, r.entry, { feeAsset: F })
+      } else {
+        const raw = structuredClone(vectors[1]); seqob.normRelayOffer(raw)
+        raw.gated_order.asset_a = Buffer.from(v.asset.id, 'hex').reverse().toString('hex')
+        raw.gated_order.policy_x = metadata.policy_pub
+        await m.takeGated(r.host, { raw }, { feeAsset: F, receive: 100n })
+      }
+      assert.equal(r.seen.signed, 1)
+      assert.equal(r.seen.cosigned, 1)
+    }
+  }
 })

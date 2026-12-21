@@ -1,0 +1,224 @@
+[
+  {
+    "asset": {
+      "id": "1cffacbdf1a00862f38e50ef3818c0583ce73e14284fd615c58c6afdeda9bb07",
+      "contract": {
+        "issuer_pubkey": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+        "name": "Test <Bond> & notes",
+        "openamp": {
+          "clawback": false,
+          "policy_pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "type": "restricted",
+          "version": 1
+        },
+        "version": 0
+      },
+      "contract_hash": "c499fc039d67dd5dc95420053820eff85856776b3b1b6e5c40fd6eb844662b8a",
+      "issue_txid": "2222222222222222222222222222222222222222222222222222222222222222",
+      "policy_pub": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "issuer_pub": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "clawback": false
+    },
+    "tx": {
+      "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+      "vin": [
+        {
+          "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+          "vout": 3,
+          "issuance": {
+            "asset_id": "1cffacbdf1a00862f38e50ef3818c0583ce73e14284fd615c58c6afdeda9bb07",
+            "is_reissuance": false,
+            "contract_hash": "c499fc039d67dd5dc95420053820eff85856776b3b1b6e5c40fd6eb844662b8a",
+            "asset_entropy": "5158a7d2c3c2c6e793a97bf504746dc62212782bf79a83ab63cf9e4c457b29dd"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "asset": {
+      "id": "5e8fdcfdc445880df5f85db9e1c514a334f657e1fc49c6883b00e6a8b420d812",
+      "contract": {
+        "issuer_pubkey": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+        "name": "Test <Bond> & notes",
+        "openamp": {
+          "clawback": true,
+          "policy_pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "type": "restricted",
+          "version": 1
+        },
+        "version": 0
+      },
+      "contract_hash": "b2bdcd8e607acc3d6d4fa3b9b9e4837f75ef67821f17a38ce497f986ac50caa2",
+      "issue_txid": "2222222222222222222222222222222222222222222222222222222222222222",
+      "policy_pub": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "issuer_pub": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "clawback": true
+    },
+    "tx": {
+      "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+      "vin": [
+        {
+          "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+          "vout": 3,
+          "issuance": {
+            "asset_id": "5e8fdcfdc445880df5f85db9e1c514a334f657e1fc49c6883b00e6a8b420d812",
+            "is_reissuance": false,
+            "contract_hash": "b2bdcd8e607acc3d6d4fa3b9b9e4837f75ef67821f17a38ce497f986ac50caa2",
+            "asset_entropy": "b87d8e0c8664d5c0e0b6f3c98f784f22152085d13612fd41a3a924f5bb7ef808"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "asset": {
+      "id": "c3e4c01216565d0c9cec8d25cd80ada550aa6086c19476c413f7514d9b1583ac",
+      "contract": {
+        "issuer_pubkey": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+        "name": "Test <Bond> & notes",
+        "openamp": {
+          "policy_pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "type": "restricted",
+          "version": 1
+        },
+        "version": 0
+      },
+      "contract_hash": "c4247192bed2f6399d8829add5ef4acc588ff9133c6afd9f21d8c3b02524015f",
+      "issue_txid": "2222222222222222222222222222222222222222222222222222222222222222",
+      "policy_pub": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "issuer_pub": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "clawback": true
+    },
+    "tx": {
+      "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+      "vin": [
+        {
+          "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+          "vout": 3,
+          "issuance": {
+            "asset_id": "c3e4c01216565d0c9cec8d25cd80ada550aa6086c19476c413f7514d9b1583ac",
+            "is_reissuance": false,
+            "contract_hash": "c4247192bed2f6399d8829add5ef4acc588ff9133c6afd9f21d8c3b02524015f",
+            "asset_entropy": "3f69ddabec4bec04a49f576447245e69514e3dbfe8625612661093ecea5badd9"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "asset": {
+      "id": "8d1dbf45af45dd18eac10215efb86386695b9c4122ce6f4c18e03fea155e86c7",
+      "contract": {
+        "issuer_pubkey": "8fcde5f0300f3ed0343998b846070bfff8b16148f28f53b31ae5d7168c9889ca",
+        "name": "OpenAMP Demo Bond",
+        "openamp": {
+          "burn_allowed": true,
+          "clawback": true,
+          "policy_pubkey": "43c91906683e1a6f62f57796db6f1270b68fee0f193e840642a27a86b1100cb8",
+          "tier": "A",
+          "type": "restricted",
+          "version": 1
+        },
+        "precision": 8,
+        "ticker": "BONDX",
+        "version": 0
+      },
+      "contract_hash": "42f5d9e569c5cac20fa098c9526e0fe514de848abedc7150f79c69a93f02be2f",
+      "policy_pub": "43c91906683e1a6f62f57796db6f1270b68fee0f193e840642a27a86b1100cb8",
+      "issuer_pub": "8fcde5f0300f3ed0343998b846070bfff8b16148f28f53b31ae5d7168c9889ca",
+      "clawback": true,
+      "issue_txid": "19f4ded935ffd436b9aef83afee2b6b03e06331f0b2c0810bff3c9fbc949fdf7"
+    },
+    "tx": {
+      "txid": "19f4ded935ffd436b9aef83afee2b6b03e06331f0b2c0810bff3c9fbc949fdf7",
+      "version": 2,
+      "locktime": 0,
+      "vin": [
+        {
+          "txid": "2762701938fc27f6c5d9039ca42c584f0fa7eb8c378328d27e7210403c4d020f",
+          "vout": 0,
+          "prevout": {
+            "scriptpubkey": "0014732c525050b8d2d3df3f66b8fe6a0907d5c0cf3e",
+            "scriptpubkey_asm": "OP_0 OP_PUSHBYTES_20 732c525050b8d2d3df3f66b8fe6a0907d5c0cf3e",
+            "scriptpubkey_type": "v0_p2wpkh",
+            "scriptpubkey_address": "tb1qwvk9y5zshrfd8helv6u0u6sfql2upne7d7su6k",
+            "value": 200000000000,
+            "asset": "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40"
+          },
+          "scriptsig": "",
+          "scriptsig_asm": "",
+          "witness": [
+            "30440220581ae3e82f1c4f8b91fca6b4aa07b3c8c205a4ca93ceea193376203709d6336f02201f7c55b388ebf605f1c6fe2c1d314ed84b7f7bd98430583abfe49af4cf410e5101",
+            "0201ec0241cec04d7a495e41c8a978d4834203e0818c019189b93d65b7fd359524"
+          ],
+          "is_coinbase": false,
+          "sequence": 0,
+          "is_pegin": false,
+          "issuance": {
+            "asset_id": "8d1dbf45af45dd18eac10215efb86386695b9c4122ce6f4c18e03fea155e86c7",
+            "is_reissuance": false,
+            "contract_hash": "42f5d9e569c5cac20fa098c9526e0fe514de848abedc7150f79c69a93f02be2f",
+            "asset_entropy": "b715df6a63141724ce4cd695c8da9d15b4316b5faa3c8850fe96c62e1a5cb0aa",
+            "assetamount": 100000000000000,
+            "tokenamount": 100000000
+          }
+        }
+      ],
+      "vout": [
+        {
+          "scriptpubkey": "512066ecaef1dcb13dcfd32d4bd1668c610973dce0ccba715e09c4fa99db0424c9c0",
+          "scriptpubkey_asm": "OP_PUSHNUM_1 OP_PUSHBYTES_32 66ecaef1dcb13dcfd32d4bd1668c610973dce0ccba715e09c4fa99db0424c9c0",
+          "scriptpubkey_type": "v1_p2tr",
+          "scriptpubkey_address": "tb1pvmk2auwuky7ul5edf0gkdrrpp9eaecxvhfc4uzwyl2vakppye8qqas0hlu",
+          "value": 100000000000000,
+          "asset": "8d1dbf45af45dd18eac10215efb86386695b9c4122ce6f4c18e03fea155e86c7"
+        },
+        {
+          "scriptpubkey": "0014c298a5732e29836bea1c9ff90fe9ab96d270a7c6",
+          "scriptpubkey_asm": "OP_0 OP_PUSHBYTES_20 c298a5732e29836bea1c9ff90fe9ab96d270a7c6",
+          "scriptpubkey_type": "v0_p2wpkh",
+          "scriptpubkey_address": "tb1qc2v22uew9xpkh6sunlusl6dtjmf8pf7x4yej0x",
+          "value": 100000000,
+          "asset": "44fa0df091fad2fac912ce3585e2cedc98da6f528328a5c7fe3bb250ce485b6e"
+        },
+        {
+          "scriptpubkey": "0014b26b9c7186a37091a6f72b07c664c7174baa764a",
+          "scriptpubkey_asm": "OP_0 OP_PUSHBYTES_20 b26b9c7186a37091a6f72b07c664c7174baa764a",
+          "scriptpubkey_type": "v0_p2wpkh",
+          "scriptpubkey_address": "tb1qkf4ecuvx5dcfrfhh9vruvex8za965aj26v4m3a",
+          "value": 199999999000,
+          "asset": "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40"
+        },
+        {
+          "scriptpubkey": "",
+          "scriptpubkey_asm": "",
+          "scriptpubkey_type": "fee",
+          "value": 1000,
+          "asset": "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40"
+        }
+      ],
+      "size": 506,
+      "weight": 1670,
+      "fee": 1000,
+      "status": {
+        "confirmed": true,
+        "block_height": 7017,
+        "block_hash": "1100b23f5e3b705b9c2c6354f05e5e64f833997853bbd236050a529fb2a7f9ea",
+        "block_time": 1783540738,
+        "bitcoin_anchor": {
+          "height": 143430,
+          "hash": "0000000000ef145f9f580179538312c525167d6d28d2ba220d516457936568e4",
+          "depth": 24158
+        },
+        "certification": {
+          "certified": true,
+          "signers": 6
+        }
+      },
+      "fee_asset": "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40",
+      "discount_vsize": 418,
+      "discount_weight": 1670
+    }
+  }
+]

@@ -5,6 +5,7 @@
 // ctx: {
 //   policyBase(url) -> the base URL to reach a policy server at (the page's same-origin proxy for
 //                      its own policy server), or null when the page cannot reach it
+//   oampXonly()     -> the wallet's enclave x-only public key (required for own addresses)
 //   aid()           -> the wallet's account id at the policy server
 //   utxos()         -> the wallet's explicit coins on the chain: [{ txid, vout, asset, value,
 //                      scriptPubkey, chain, index }]
@@ -26,6 +27,7 @@
 //   now()           -> seconds
 // }
 
+import { verifyEnclave, makeVerifiedAssetCache } from './oamp-enclave.js'
 import { tradeChainStatus, cancelledByOutspend } from './trade-finality.js'
 import { buildTx, psetOf, readTx } from './restricted-trade.js'
 import { explorerScriptHash } from './explorer-script-hash.js'
@@ -46,11 +48,15 @@ export function makeRestrictedHost (ctx) {
     const get = (p) => ctx.fetchJson(base + p)
     const post = (p, body) => ctx.fetchJson(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     const enclaves = new Map()
+    const verifiedAsset = makeVerifiedAssetCache(id => get('/v1/assets/' + encodeURIComponent(id)), ctx.esplora)
     const p = {
-      asset: (id) => get('/v1/assets/' + encodeURIComponent(id)),
+      asset: (id) => verifiedAsset(id, base),
       address: (aid, asset) => {
         const k = aid + '|' + asset
-        if (!enclaves.has(k)) enclaves.set(k, get(`/v1/users/${encodeURIComponent(aid)}/address?asset=${encodeURIComponent(asset)}`).catch((e) => { enclaves.delete(k); throw e }))
+        if (!enclaves.has(k)) enclaves.set(k, get(`/v1/users/${encodeURIComponent(aid)}/address?asset=${encodeURIComponent(asset)}`).then(async (a) => {
+          verifyEnclave(a, aid === ctx.aid() ? ctx.oampXonly?.() : a.user_pubkey, await p.asset(asset))
+          return a
+        }).catch((e) => { enclaves.delete(k); throw e }))
         return enclaves.get(k)
       },
       enclaveScript: async (aid, asset) => String((await p.address(aid, asset)).script_pubkey).toLowerCase(),
@@ -80,7 +86,8 @@ export function makeRestrictedHost (ctx) {
     // At the policy server `url` (null: the page's own).
     async enclave (asset, url = null) {
       const a = await policy(url).address(ctx.aid(), asset)
-      return { script: String(a.script_pubkey).toLowerCase(), leaf: a.transfer_leaf, control: a.transfer_control }
+      const e = verifyEnclave(a, ctx.oampXonly?.(), await policy(url).asset(asset))
+      return { script: e.script, policyX: e.policyX, leaf: a.transfer_leaf, control: a.transfer_control }
     },
     // The coins at the wallet's enclave, from the chain (the policy server counts them only).
     async enclaveCoins (asset, url = null) {

@@ -1,0 +1,41 @@
+{
+  "asset": {
+    "id": "3a8e6c8685b78ec7b74858d128c0759205c987c509b49df665b5c8398b4a1d43",
+    "contract": {
+      "issuer_pubkey": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "name": "Test <Bond> & notes",
+      "openamp": {
+        "clawback": true,
+        "policy_pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+        "type": "restricted",
+        "version": 1
+      },
+      "version": 0
+    },
+    "contract_hash": "b2bdcd8e607acc3d6d4fa3b9b9e4837f75ef67821f17a38ce497f986ac50caa2",
+    "issue_txid": "2222222222222222222222222222222222222222222222222222222222222222",
+    "policy_pub": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+    "issuer_pub": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+    "clawback": true
+  },
+  "tx": {
+    "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+    "vin": [
+      {
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+        "vout": 3,
+        "issuance": {
+          "asset_id": "3a8e6c8685b78ec7b74858d128c0759205c987c509b49df665b5c8398b4a1d43",
+          "is_reissuance": false,
+          "contract_hash": "b2bdcd8e607acc3d6d4fa3b9b9e4837f75ef67821f17a38ce497f986ac50caa2",
+          "asset_entropy": "1afad55b7507e812371a548bd597ba46910fa3b9149460a0fb4ad43e59e0277e"
+        }
+      }
+    ],
+    "vout": [
+      {
+        "scriptpubkey": "065345515355507520431d4a8b39c8b565f69db409c587c9059275c028d15848b7c78eb785866c8e3a75430100001b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766756a"
+      }
+    ]
+  }
+}
