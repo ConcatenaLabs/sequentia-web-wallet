@@ -394,7 +394,7 @@ test('the engine: a restricted trade whose payment waits for a round is a ticket
   assert.equal(q.ticket.amountOut, '396')
   assert.deepEqual(asks, [], 'a price request gives nothing to a round')
   const rec = await eng.confirm(q.choice, q.ticket)
-  assert.deepEqual(asks, [{ asset: b }], 'accepted: what pays goes into the next round')
+  assert.deepEqual(asks, [{ asset: b, spread: true }], 'accepted: what pays goes into the next round')
   assert.equal(rec.state, 'settling')
   assert.equal(rec.accepted.amountOut, '396')
   assert.equal(W.goesThrough(2), 'Goes through within about 2 minutes')
