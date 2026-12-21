@@ -35,6 +35,7 @@ import { explorerScriptHash } from './explorer-script-hash.js'
 import { computeRate, covenantMinLot, covenantDerivationIds, orderExpiry, orderExpiryTime, leafProductFits, isTimeLock } from './covenant-flow.js'
 import { spkMatcher, leafHash, buildFillLeaf, buildRefundLeaf } from './covenant.js'
 import { noteOfScript } from './order-note.js'
+import { readTxBytes } from './own-txs.js'
 
 export const FUNDING_GRACE_MS = 10 * 60 * 1000      // a record younger than this may still be funding
 export const ABSENT_RECHECK_MS = 10 * 60 * 1000     // a funding seen absent is put away only when absent again this much later
@@ -150,12 +151,23 @@ export async function findUnrecordedLocks (io, { known, stable, checked } = {}) 
   return out
 }
 
+// The outputs of one of the wallet's own transactions, from the bytes the wallet library holds, in
+// the explorer's /tx shape: a value or an asset that is blinded is absent. (The library's own list
+// of a transaction's outputs has only the wallet's, so the bytes are read.) Null when the spend
+// gives no bytes, or they cannot be read.
+function heldTx (spend) {
+  let t = null
+  try { t = readTxBytes(spend.hex()) } catch {}
+  return t && { vout: t.outs.map((o) => ({ scriptpubkey: o.script, value: o.value, asset: o.asset })) }
+}
+
 // The orders the wallet's notes rebuild (order-note.js). For each transaction the wallet paid from
 // that carries a note, the note's terms are tried against every taproot output beside it; an order
 // is kept only when they derive that output's very script. A part-filled order rests at the same
 // script, so its funding output (spent by the fill) still rebuilds it: `sellAtoms` is what the
 // funding locked, and restingCoin says where its coin is now.
-//   io             as for findUnrecordedLocks
+//   io             as for findUnrecordedLocks; a spend may also carry hex() -> its transaction's
+//                  bytes in hex, and is then read from them instead of from the explorer
 //   open(noteHex)  -> terms | null: order-note.js openNote under the wallet's note key
 //   makerAt(index) -> { index, program, internalKey }: the wallet's maker key at that index
 //   known          Set of script hex the wallet's records (kept or archived) account for
@@ -167,10 +179,11 @@ export async function findUnrecordedLocks (io, { known, stable, checked } = {}) 
 // -> [rec], each with the funding's outpoint in covTxid/covVout and fundTxid
 export async function ordersFromNotes (io, { open, makerAt, known, checked } = {}) {
   const out = []
-  for (const { txid } of await io.ownSpends()) {
+  for (const spend of await io.ownSpends()) {
+    const { txid } = spend
     if (checked && checked.has(txid)) continue
     try {
-      const tx = await io.get(`/tx/${txid}`)
+      const tx = heldTx(spend) || await io.get(`/tx/${txid}`)
       if (!tx) continue
       const vout = Array.isArray(tx.vout) ? tx.vout : []
       const notes = vout.map((o) => noteOfScript(o.scriptpubkey)).filter(Boolean)

@@ -5,7 +5,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { HDKey, mnemonicToSeedSync } from './btc.js'
+import { HDKey, mnemonicToSeedSync, secp256k1 } from './btc.js'
+import { planPlaceOrder } from './covenant-order.js'
+import { computeRate, covenantMinLot, covenantDerivationIds } from './covenant-flow.js'
+import { explorerScriptHash } from './explorer-script-hash.js'
+import { noteKey, sealNote } from './order-note.js'
+import { elementsTxHex } from './test-fixtures/elements-tx.mjs'
 
 const REC = JSON.parse(readFileSync(new URL('./tooling/fixtures/explorer-scripthash-answer.json', import.meta.url), 'utf8'))
 const COIN = REC.utxo[REC.forward][0]
@@ -21,16 +26,22 @@ const { initSwap, __test__: SW } = await import('./swap.js')
 const answer = (v, status = 200) => ({ ok: status === 200, status, json: async () => v, text: async () => (typeof v === 'string' ? v : JSON.stringify(v)) })
 let spent = false, spends = []
 const ROOT = HDKey.fromMasterSeed(mnemonicToSeedSync('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'))   // public, test only
+const held = new Map(), coins = new Map(), asked = []   // txid -> the bytes the wallet holds; script hash -> coins
+const MAKER = Buffer.from(secp256k1.getPublicKey(new Uint8Array(32).fill(9), true)).subarray(1).toString('hex')
 initSwap({
   $: () => null, toast: () => {}, assetMeta: () => ({ ticker: 'X', precision: 8 }), fmtAtoms: String,
-  wasm: {}, signer: {}, network: {}, SEQOB: 'http://127.0.0.1:9', devMode: () => false,
-  wollet: { tip: () => ({ height: () => 100 }), transactions: () => spends.map((id) => ({ txid: () => id, balance: () => ({ toJSON: () => ({ a: -1 }) }) })) },
+  wasm: {}, network: {},
+  signer: { covenantMakerAddress: () => ({ program: MAKER, internalKey: MAKER, spkHex: '5120' + MAKER }), covenantMakerDescriptor: () => 'eltr()' },
+  SEQOB: 'http://127.0.0.1:9', devMode: () => false,
+  wollet: { tip: () => ({ height: () => 100 }), transactions: () => spends.map((id) => ({ txid: () => id, balance: () => ({ toJSON: () => ({ a: -1 }) }),
+    ...(held.has(id) ? { tx: () => ({ toString: () => held.get(id) }) } : {}) })) },
   keyRoot: () => ROOT,
   esploraFetch: async (path) => {
+    asked.push(path)
     const m = path.match(/^\/scripthash\/([0-9a-f]{64})\/(utxo|txs)$/)
     if (during) { const f = during; during = null; f() }
     if (path.startsWith('/tx/') && spends.includes(path.slice(4))) return answer({ txid: path.slice(4), vout: [] })
-    if (m) return answer(m[2] === 'utxo' && !spent ? (REC.utxo[m[1]] || []) : [])
+    if (m) return answer(m[2] === 'utxo' && !spent ? (coins.get(m[1]) || REC.utxo[m[1]] || []) : [])
     return answer('Transaction not found', 404)
   },
 })
@@ -112,6 +123,26 @@ test('notes read are not marked while the orders or the archive cannot be read o
   await SW.restoreFromNotes()
   assert.deepEqual(JSON.parse(store.get(NOTES_READ)), ['f2'])
   spends = []
+})
+
+test('a scan reads the fundings the wallet holds with no explorer read, noted ones every time', async () => {
+  const A = COIN.asset, B = 'bb'.repeat(32), expiry = 1794552000
+  const note = await sealNote(await noteKey(ROOT), { receive: B, recvAtoms: 7000n, expiry, makerIndex: 0, idsInternal: true })
+  const { rateNum, rateDen } = computeRate(500_000n, 7000n)
+  const { spkHex } = planPlaceOrder({ ...covenantDerivationIds(A, B, true), sellAtoms: 500_000n, rateNum, rateDen,
+    minLot: covenantMinLot(500_000n), expiryLocktime: expiry, makerProg: MAKER, makerX: MAKER })
+  held.set('aa', elementsTxHex([{ scriptpubkey: spkHex, value: 500_000, asset: A }, { scriptpubkey: '6a3b' + Buffer.from(note).toString('hex'), value: 0, asset: A }]))
+  held.set('bb', elementsTxHex([{ scriptpubkey: '0014' + '22'.repeat(20), value: 1, asset: A }]))
+  coins.set(await explorerScriptHash(spkHex), [{ txid: 'aa', vout: 0, value: 500_000, asset: A, status: { confirmed: true } }])
+  set([], '[]', false); spends = ['aa', 'bb']; store.delete(NOTES_READ); asked.length = 0
+  assert.equal(await SW.restoreFromNotes(), 1)
+  assert.deepEqual(SW.placed().map((r) => [r.spkHex, r.fundTxid]), [[spkHex, 'aa']])
+  assert.equal(await SW.restoreFromNotes(), 0)
+  set([], '[]', false)   // its record gone: the noted funding rebuilds it
+  assert.equal(await SW.restoreFromNotes(), 1)
+  assert.deepEqual(JSON.parse(store.get(NOTES_READ)), ['bb'])
+  assert.deepEqual(asked.filter((p) => p.startsWith('/tx/')), [])
+  held.clear(); coins.clear(); spends = []; set([], '[]', false)
 })
 
 test('the archive keeps every record, and the oldest still counts for the next payout key', async () => {

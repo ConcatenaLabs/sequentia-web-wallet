@@ -12,10 +12,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { locateFunding, applyLocate, findUnrecordedLocks, expiryCandidates, rebuildOrder, recvCandidates, searchOrder, restingCoin, amountsFromRatios, amountsInRange, SLICE_MS,
-  FUNDING_GRACE_MS, ABSENT_RECHECK_MS } from './covenant-recovery.js'
+  FUNDING_GRACE_MS, ABSENT_RECHECK_MS, ordersFromNotes } from './covenant-recovery.js'
 import { planPlaceOrder } from './covenant-order.js'
 import { computeRate, covenantMinLot, covenantDerivationIds, orderExpiryTime } from './covenant-flow.js'
 import { secp256k1 } from './btc.js'
+import { noteKey, sealNote, openNote } from './order-note.js'
+import { readTxBytes } from './own-txs.js'
+import { elementsTxHex } from './test-fixtures/elements-tx.mjs'
 
 const REC = JSON.parse(readFileSync(new URL('./tooling/fixtures/explorer-scripthash-answer.json', import.meta.url), 'utf8'))
 const COIN = REC.utxo[REC.forward][0]
@@ -270,4 +273,75 @@ test('the search yields by elapsed time, not by a count of candidates', async ()
     makers: makerKeys(1), expiries: [1794465001], budgetMs: 200, now: () => (t += 1), pause: async () => {} })
   assert.equal(out.complete, false)
   assert.ok(t <= 200 + 2 * SLICE_MS + 4, `stopped at its budget (clock at ${t} ms)`)
+})
+
+// web wallet #737: the note scan reads the wallet library's own transactions, not the explorer's.
+const noteRoot = { derive: () => ({ privateKey: new Uint8Array(32).fill(5) }) }
+const EXPIRY = 1794465000
+
+// Fundings in the explorer's /tx shape: two orders with their notes, one of them beside blinded
+// outputs, and a spend with no note.
+async function notedHistory () {
+  const key = await noteKey(noteRoot)
+  const note = async (recv, index) => '6a3b' + Buffer.from(await sealNote(key, { receive: B, recvAtoms: recv, expiry: EXPIRY, makerIndex: index, idsInternal: true })).toString('hex')
+  const p1 = placedOrder({ sell: 10_000_000_000n, recv: 9_000_000n, index: 1, expiry: EXPIRY })
+  const p2 = placedOrder({ sell: 500_000_000n, recv: 7000n, index: 2, expiry: EXPIRY })
+  const txs = {
+    f1: [{ scriptpubkey: '0014' + '11'.repeat(20), value: 5, asset: A }, { scriptpubkey: p1.spkHex, value: 10_000_000_000, asset: A },
+      { scriptpubkey: await note(9_000_000n, 1), value: 0, asset: B }, { scriptpubkey: '', value: 300, asset: B }],
+    plain: [{ scriptpubkey: '0014' + '22'.repeat(20), value: 1, asset: A }],
+    f2: [{ scriptpubkey: '0014' + '33'.repeat(20) }, { scriptpubkey: '5120' + '44'.repeat(32) }, { scriptpubkey: '5120' + '55'.repeat(32), asset: A },
+      { scriptpubkey: p2.spkHex, value: 500_000_000, asset: A }, { scriptpubkey: await note(7000n, 2), value: 0, asset: A }],
+  }
+  return { txs, p1, p2, open: (n) => openNote(key, n), makerAt: (i) => makerKeys(i + 1)[i] }
+}
+// io over `txs`: the spends named in `held` also carry their bytes.
+function noteIo (txs, held) {
+  const asked = [], bytesRead = []
+  return { asked, bytesRead,
+    ownSpends: async () => Object.keys(txs).map((txid) => (held.includes(txid)
+      ? { txid, hex: () => { bytesRead.push(txid); return elementsTxHex(txs[txid]) } } : { txid })),
+    get: async (path) => { asked.push(path); const id = path.slice(4); return id in txs ? { txid: id, vout: txs[id] } : null } }
+}
+const seenList = () => { const seen = new Set(); return { seen, has: (t) => seen.has(t), add: (t) => seen.add(t) } }
+
+test('spends the wallet holds are scanned for notes with no explorer read, at every scan', async () => {
+  const h = await notedHistory()
+  const io = noteIo(h.txs, ['f1', 'plain', 'f2']), checked = seenList()
+  const first = await ordersFromNotes(io, { ...h, known: new Set(), checked })
+  assert.deepEqual(first.map((r) => r.spkHex), [h.p1.spkHex, h.p2.spkHex])
+  assert.deepEqual([...checked.seen], ['plain'])
+  const known = new Set([h.p1.spkHex, h.p2.spkHex])
+  assert.deepEqual(await ordersFromNotes(io, { ...h, known, checked }), [])
+  // A record gone: its noted funding, read at every scan, rebuilds it.
+  const again = await ordersFromNotes(io, { ...h, known: new Set([h.p1.spkHex]), checked })
+  assert.deepEqual(again.map((r) => r.fundTxid), ['f2'])
+  assert.deepEqual(io.asked, [])
+  // Noted fundings are read every time, a spend without a note once.
+  assert.deepEqual(io.bytesRead, ['f1', 'plain', 'f2', 'f1', 'f2', 'f1', 'f2'])
+})
+
+test('a spend whose bytes are not given, or cannot be read, is read from the explorer', async () => {
+  const h = await notedHistory()
+  const io = noteIo(h.txs, ['f1'])
+  const bad = [() => { throw new Error('no transaction') }, () => 'zz', () => elementsTxHex(h.txs.f2).slice(0, -2)]
+  for (const hex of bad) {
+    const spends = [{ txid: 'f2', hex }, ...(await io.ownSpends()).filter((s) => s.txid !== 'f2')]
+    io.asked.length = 0
+    const recs = await ordersFromNotes({ get: io.get, ownSpends: async () => spends }, { ...h, known: new Set(), checked: seenList() })
+    assert.deepEqual(recs.map((r) => r.fundTxid), ['f2', 'f1'])
+    assert.deepEqual(io.asked, ['/tx/f2', '/tx/plain'])
+  }
+})
+
+test('the bytes of a funding rebuild the very record the explorer\'s answer does', async (t) => {
+  t.mock.method(Date, 'now', () => 1_790_000_000_000)   // a record says when it was rebuilt
+  const h = await notedHistory()
+  const fromExplorer = await ordersFromNotes(noteIo(h.txs, []), { ...h, known: new Set(), checked: seenList() })
+  const fromWallet = await ordersFromNotes(noteIo(h.txs, Object.keys(h.txs)), { ...h, known: new Set(), checked: seenList() })
+  assert.equal(fromExplorer.length, 2)
+  assert.deepEqual(fromWallet, fromExplorer)
+  // What is blinded is absent, as the explorer leaves it out.
+  const outs = readTxBytes(elementsTxHex(h.txs.f2)).outs
+  assert.deepEqual(outs.slice(0, 3).map((o) => [o.value, o.asset]), [[null, null], [null, null], [null, A]])
 })
