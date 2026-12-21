@@ -13831,8 +13831,9 @@ async function ensureOnChain(needs, say, purpose, have = onChainAtoms){
     // Still waiting for a round after a few minutes: the operator cannot pay that much on the
     // chain yet. Said plainly; the move goes ahead by itself once it can, and the coins stay the wallet's.
     still();
-    if(++n >= 18 && n % 3 === 0 && (await movesUnderWay()).some(o=>o.state==='waiting')) say(DEFAULT_WORDS.movingWaits(what, purpose));
+    if(++n >= 18 && n % 3 === 0){ const u = await movesUnderWay(); still(); if(u.some(o=>o.state==='waiting')) say(DEFAULT_WORDS.movingWaits(what, purpose)); }
     try{ await sync(); }catch{}
+    still();
     if(needs.every(n=> have(n.hex) >= n.atoms)){ _keepOnChainUntil = Date.now() + KEEP_ON_CHAIN_MS; return true; }
   }
   _keepOnChainUntil = Date.now() + KEEP_ON_CHAIN_MS;

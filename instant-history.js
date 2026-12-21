@@ -244,7 +244,7 @@ export function instantRows (log, records) {
     if (i < 0) return false
     claimed.add(i); return true
   }
-  const rows = [...(log || []).filter((r) => r && Array.isArray(r.legs) && !ofTrade(r)), ...trades]
+  const rows = [...(log || []).filter((r) => r && Array.isArray(r.legs) && r.legs.every((l) => l && typeof l === 'object') && !ofTrade(r)), ...trades]
   return rows.sort((a, b) => (b.at || 0) - (a.at || 0))
 }
 

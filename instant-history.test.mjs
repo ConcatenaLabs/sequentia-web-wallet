@@ -70,3 +70,12 @@ test('a full store gives up the older half of the ended rows, and says when the 
   assert.equal(noteEnded(s, 't', 'open', 'unknown'), false)
   assert.equal(instantLog(s, 't').length, 4, 'what was written stays')
 })
+
+test('a history row with null legs is skipped without hiding valid rows or trades', () => {
+  const rows = instantRows(
+    [{ kind: 'in', at: 1000, legs: [null] }, { kind: 'out', at: 2000, legs: [{ asset: U, atoms: '5' }] }],
+    [{ id: 'tr1', state: 'settled', at: 1000, ticket: { payAsset: 'aa'.repeat(32), receiveAsset: U, amountIn: '10', amountOut: '5', fees: [] } }],
+  )
+  assert.equal(rows.length, 2)
+  assert.deepEqual(rows.map((r) => r.kind), ['out', 'swap'])
+})
