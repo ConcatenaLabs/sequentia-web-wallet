@@ -38,7 +38,7 @@ test('resume excludes sends started during load and resumes each wallet',async()
  const source=html.slice(html.indexOf('const _sendsResumed ='),html.indexOf('// Follow',html.indexOf('const _sendsResumed =')))
  const end=source.indexOf('\n}\n')+3
  let tag='one',release,loads=0;const s=store(),live=new Map()
- const api=new Function('walletTag','loadPending','takePending','localStorage','renderHistory','renderBalance',source.slice(0,end)+'; return {resumeSends,live:_livePendingIds};')(()=>tag,async()=>{loads++;await new Promise(r=>release=r)},takePending,s,()=>{},()=>{})
+ const api=new Function('walletTag','loadPending','takePending','localStorage','renderHistory','renderBalance','followAddressPayments',source.slice(0,end)+'; return {resumeSends,live:_livePendingIds};')(()=>tag,async()=>{loads++;await new Promise(r=>release=r)},takePending,s,()=>{},()=>{},async()=>null)
  const p=api.resumeSends(); await tick();await putPending(s,tag,{id:'live',state:'asking',at:Date.now()});api.live.set(tag,new Set(['live']));release();await p
  assert.equal(pendingSends(s,tag).length,1);tag='two';const q=api.resumeSends();await tick();release();await q;assert.equal(loads,2)
 })

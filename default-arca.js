@@ -207,6 +207,8 @@ export const DEFAULT_WORDS = Object.freeze({
   // waits, its Activity row; how it ended, said once on Balance; and the review of the same payment
   // asked again while it waits.
   rowSending: 'Sending',
+  rowMaybeSent: 'May have been sent',
+  rowMaybeSentSub: 'Check your balance before sending it again.',
   pendingNotSent: (amount, ticker) => `${amount} ${ticker} was not sent: nothing left your wallet.`,
   pendingMaybeSent: (amount, ticker) => `A payment of ${amount} ${ticker} may have gone before the page closed: check Activity before sending it again.`,
   sameOnItsWay: 'The same payment is already on its way: sending this pays it twice.',

@@ -111,8 +111,8 @@ test('a payment made after the page reopened is shown while it waits, its end is
   // The page: a waiting payment is an Activity row ("Sending", pending), the ends are on Balance's
   // card with OK, and both reviews say when the same payment is on its way.
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
-  assert.match(html, /pendingSends\(localStorage, walletTag\(\)\)\.map\(p=> \(\{ kind:'out', at:p\.at, legs:\[\{ asset:p\.asset, atoms:String\(p\.atoms\) \}\], pending:true, waitingSend:true \}\)\)/)
-  assert.match(html, /r\.waitingSend \? DEFAULT_WORDS\.rowSending/)
+  assert.match(html, /pendingSends\(localStorage, walletTag\(\)\)\.filter\(p=> !logged\.has\(p\.id\)\)\.map\(p=> \(\{ kind:'out', at:p\.at, legs:\[\{ asset:p\.asset, atoms:String\(p\.atoms\) \}\], pending:true, waitingSend:true \}\)\)/)
+  assert.match(html, /r\.waitingSend \|\| r\.stage==='sending' \? DEFAULT_WORDS\.rowSending/)
   assert.match(html, /e\.why === 'unknown' \? DEFAULT_WORDS\.pendingMaybeSent\(amount, mm\.ticker\) : DEFAULT_WORDS\.pendingNotSent\(amount, mm\.ticker\)/)
   assert.match(html, /try\{ noteEnd\(localStorage, tag, rec, 'refused'\); \}catch\{\}/)
   assert.equal((html.match(/const same = sameOnItsWay\(/g) || []).length, 2, 'both reviews')

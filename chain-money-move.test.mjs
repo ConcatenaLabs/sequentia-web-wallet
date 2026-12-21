@@ -17,7 +17,8 @@ import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY } from './leaves.js'
 import { makeChainHooks } from './trade-chain.js'
 import { minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, boardMinutes, settleWords } from './default-arca.js'
-import { loadPending, putPending, dropPending, stageWriter, samePending, pendingSends, takePending } from './pending-sends.js'
+import { loadPending, putPending, dropPending, stageWriter, samePending, pendingSends, takePending, sentNothing, markEndTold } from './pending-sends.js'
+import { noteAsked, noteEnded, dropAsked, orphanSends, instantLog } from './instant-history.js'
 
 const X = '75'.repeat(32)
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
@@ -208,13 +209,13 @@ function page (leavesApi, at) {
       modals.push({ m, ok, st, rows })
       return { m, ok, st }
     },
-    noteSent: () => {}, walletTag: () => 't', localStorage: store, renderBalance: () => {},
+    noteSent: () => {}, noteAsked, noteEnded, dropAsked, sentNothing, renderHistory: () => {}, walletTag: () => 't', localStorage: store, renderBalance: () => {},
     performance: { now: () => Date.now() }, waitFor: () => 'about a minute',
     onItsWay: () => at.onItsWay || 0n, settlesFirst: () => false, shortWords: (e) => String(e?.message ?? e), afterClose: () => ({}),
     chainHeld: () => at.chain, chainSpendable: () => at.chain, chainMovable: () => at.movable, feeMarginAtoms: () => at.margin, bringMargin: () => at.bound,
     bringWant: (h, atoms) => atoms + at.bound, bringMinutes: () => 5,
   }
-  const names = ['_chainHooks', 'codeWay', 'treeSendReview', 'movedInWithin', 'bringWait', 'sendStage', 'sendEnded', 'sameOnItsWay']
+  const names = ['_chainHooks', 'codeWay', 'treeSendReview', 'movedInWithin', 'bringWait', 'sendRow', 'sendNotMade', 'offboardIds', 'sendStage', 'sendEnded', 'sameOnItsWay']
   const src = names.map(fn).join('\n') + '\nreturn { ' + names.join(', ') + ' };'
   const f = new Function(...Object.keys(deps), src)(...Object.values(deps))
   return { ...f, modals, store }
@@ -317,8 +318,8 @@ test('a page closed while a payment\'s money is moved in finds it again, moves i
   assert.equal(got.resume.length, 1, 'a moving payment signed nothing: it is resumable')
   assert.equal(got.dropped.length, 0)
   const ends = []
-  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed', '_livePendingIds',
-    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, new Set(), new Map())
+  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed', '_livePendingIds', 'followAddressPayments', 'instantLog', 'markEndTold', 'pendingSends', 'orphanSends', 'noteAsked', 'noteEnded', 'sentNothing',
+    ['sendRow', 'sendNotMade', 'offboardIds', 'resumeSends'].map(fn).join('\n') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, new Set(), new Map(), async () => null, instantLog, markEndTold, pendingSends, orphanSends, noteAsked, noteEnded, sentNothing)
   await resume()
   assert.deepEqual(ends, [], 'nothing refused')
   assert.equal(lib.calls.filter((c) => c === 'send').length, 1, 'paid once')
@@ -333,8 +334,8 @@ test('a payment found again after the page closed while its money moved in is no
   putPending(p.store, 't', { id: 'code-2', kind: 'code', asset: X, atoms: '1000000', to: 'request', at: Date.now(), state: 'moving', bound: '16000' })
   const got = takePending(p.store, 't')
   const ends = []
-  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed', '_livePendingIds',
-    fn('resumeSends') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, new Set(), new Map())
+  const resume = new Function('loadPending', 'leavesApi', 'takePending', 'noteEnd', 'noteSent', 'sendStage', 'sendEnded', 'movedInWithin', 'walletTag', 'localStorage', 'renderBalance', 'renderHistory', '_sendsResumed', '_livePendingIds', 'followAddressPayments', 'instantLog', 'markEndTold', 'pendingSends', 'orphanSends', 'noteAsked', 'noteEnded', 'sentNothing',
+    ['sendRow', 'sendNotMade', 'offboardIds', 'resumeSends'].map(fn).join('\n') + '\nreturn resumeSends;')(loadPending, api, () => got, (s, tag, rec, why) => ends.push(why), () => {}, p.sendStage, p.sendEnded, p.movedInWithin, () => 't', p.store, () => {}, () => {}, new Set(), new Map(), async () => null, instantLog, markEndTold, pendingSends, orphanSends, noteAsked, noteEnded, sentNothing)
   await resume()
   assert.deepEqual(ends, ['refused'], 'said once on Balance: not sent')
   assert.ok(!lib.calls.includes('send'))

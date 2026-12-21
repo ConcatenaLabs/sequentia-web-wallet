@@ -10,8 +10,8 @@
 //   - 'waiting' or 'moving': nothing of it was signed: asked again (resumable; one 'moving' is moved
 //     in first, and made only within its `bound`);
 //   - 'asking': the page closed while the library was being asked, and it may have paid: never
-//     asked again (dropped, and said in the console); what it became shows in Balance and Activity
-//     as any payment's does.
+//     asked again (dropped, and said in the console); its Activity row says it may have gone, until
+//     the library's own record says what it became (instant-history.js).
 // A record ends (is removed) once the payment is made or refused, and lapses after PENDING_MOST_MS.
 
 export const PENDING_SENDS_KEY = 'swk.leaves.pendingSends'
@@ -81,15 +81,21 @@ export function takePending (store, tag, nowMs = Date.now(), live = new Set()) {
   for (const r of pendingSends(store, tag)) {
     if (!r || !r.id) continue
     if (live.has(r.id)) { resume.push(r); continue }
-    if (nowMs - Number(r.at || 0) > PENDING_MOST_MS) dropped.push({ ...r, why: 'lapsed' })
-    else if (r.state === 'waiting' || r.state === 'moving') resume.push(r)
-    else dropped.push({ ...r, why: 'asking' })
+    // One being asked may have gone, however long ago: never said to have lapsed unsent.
+    if (r.state !== 'waiting' && r.state !== 'moving') dropped.push({ ...r, why: 'asking' })
+    else if (nowMs - Number(r.at || 0) > PENDING_MOST_MS) dropped.push({ ...r, why: 'lapsed' })
+    else resume.push(r)
   }
   save(store, tag, resume)
   const cleanup = Promise.all(dropped.map(d => dropPending(store, tag, d.id).catch(() => {})))
   for (const d of dropped) noteEnd(store, tag, d, d.why === 'asking' ? 'unknown' : 'lapsed', nowMs)
   return { resume: resume.filter(r => !live.has(r.id)), dropped, cleanup }
 }
+
+// Whether a refusal says nothing was paid: the library's or the operator's own no. Anything else (no
+// answer, a failed read or write) leaves it unknown.
+const NOTHING_PAID = new Set(['refused', 'parse', 'planned', 'in_channel', 'settle_first', 'shaped', 'server_refused'])
+export function sentNothing (e) { return !!e && NOTHING_PAID.has(e.kind) }
 
 // The same payment (asset, amount, recipient) written down and not ended: a second one asked
 // while it is open would pay it twice. -> the record, or null.
