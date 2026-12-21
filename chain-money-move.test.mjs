@@ -41,7 +41,7 @@ function fakeWorker (answer) {
 // The stand-in library: `chain` atoms of X on the chain the library reads (in a block); a board takes
 // all of it less a fee of 39 into a pending coin. `refuse`: board_quote refuses with that message.
 function library () {
-  const L = { chain: 0n, pending: 0n, live: 0n, calls: [], refuse: null, boardFee: 39n, sendError: null, sendFee: 10n, boards: 0 }
+  const L = { chain: 0n, pending: 0n, live: 0n, calls: [], refuse: null, boardRefuse: null, boardFee: 39n, sendError: null, sendFee: 10n, boards: 0 }
   const answer = (cmd, a) => {
     switch (cmd) {
       case 'balance': return { arca: { [X]: { live: String(L.live), pending: String(L.pending), ...(L.offered ? { offered: String(L.offered) } : {}) } }, sequentia_onchain: L.chain > 0n ? { [X]: String(L.chain) } : {} }
@@ -55,6 +55,7 @@ function library () {
         return { fee: { asset: X, amount: String(L.boardFee) } }
       case 'board': {
         const v = BigInt(a.amount)
+        if (L.boardRefuse) { const e = new Error(L.boardRefuse(v)); e.kind = 'refused'; throw e }
         if (v + 39n > L.chain) { const e = new Error('refused: not that much on the chain'); e.kind = 'refused'; throw e }
         L.chain -= v + 39n; L.pending += v; L.boards++
         return { board: 'b' + L.boards, txid: 'ab'.repeat(32), value: String(v) }
@@ -446,6 +447,26 @@ test('an amount no more than the network fee is refused as too small to move; on
     assert.ok(v && v.refused, name + ': ' + JSON.stringify(v))
     assert.equal(!!v.tooSmall, tooSmall, name)
     assert.equal(boarded(lib), 0, name)
+  }
+})
+
+test('a board refused for want of coins is measured against the amount boarded, not the smallest coin', async (t) => {
+  const refusal = (held, needs) => 'refused: the wallet holds ' + held + ' of asset ' + X + ' on-chain that it can spend, and needs ' + needs
+  const cases = [
+    // The balance fell between the quote and the board: 100 held, the board's fee is 39.
+    ['the balance fell, more than the fee left', (v) => refusal(100n, v + 39n), false],
+    ['the balance fell to the fee or less', (v) => refusal(39n, v + 39n), true],
+    ['no fee in the figures', (v) => refusal(0n, v), false],
+    ['less needed than was asked', (v) => refusal(0n, v - 1n), false],
+    ['holding what it needs', (v) => refusal(v + 39n, v + 39n), false],
+  ]
+  for (const [name, boardRefuse, tooSmall] of cases) {
+    const { api, lib, C } = await mount(t)
+    lib.chain = 1500n; lib.boardRefuse = boardRefuse
+    const v = await api.bringIn(X, { want: 1000n, until: C.t + 300_000 })
+    assert.ok(v && v.refused, name + ': ' + JSON.stringify(v))
+    assert.equal(!!v.tooSmall, tooSmall, name)
+    assert.ok(lib.calls.includes('board'), name)
   }
 })
 

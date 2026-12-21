@@ -114,8 +114,11 @@ export function createBringHost (ctx = {}) {
     const ABORTED = Symbol('bring-aborted')
     // The network fee the last board quote named, in the asset moved.
     let quotedFee = null
+    // The amount the last board quote or board asked for: the one a refusal of it is about.
+    let askedAmount = null
     const checkedRun = async (cmd, args) => {
       if (stopped() || expired()) { const e = new Error('bring cancelled'); e.code = ABORTED; throw e }
+      if (cmd === 'board_quote' || cmd === 'board') askedAmount = big(args.amount)
       const res = await run(cmd, args)
       if (cmd === 'board_quote' && res && res.fee && res.fee.asset === args.asset) quotedFee = big(res.fee.amount)
       if (cmd !== 'board' && (stopped() || expired())) { const e = new Error('bring cancelled'); e.code = ABORTED; throw e }
@@ -188,12 +191,17 @@ export function createBringHost (ctx = {}) {
               let room = null; try { room = ctx.boardRoom ? ctx.boardRoom(asset) : null } catch {}
               const c = room != null && room < c1.onchain ? { ...c1, onchain: room } : c1
               quotedFee = null
+              askedAmount = null
               let b
               try { b = await boardAll(checkedRun, c) } catch (e) {
                 // The library's own refusal for want of coins: "holds H … and needs N", N being the
-                // amount quoted and its fee.
+                // amount the failing quote or board asked for and its fee.
                 const m = /holds (\d+) of asset \S+ on-chain that it can spend, and needs (\d+)/.exec(String((e && e.message) || ''))
-                if (m && big(m[1]) <= big(m[2]) - c.min) return { refused: String(e.message), tooSmall: true }
+                if (m && askedAmount != null && askedAmount > 0n) {
+                  const held = big(m[1]), needs = big(m[2]), fee = needs - askedAmount
+                  // No fee, or enough held after all: the figures do not fit, and say nothing of the size.
+                  if (fee > 0n && held < needs && held <= fee) return { refused: String(e.message), tooSmall: true }
+                }
                 throw e
               }
               if (!b) return { refused: 'nothing to board after the fee', ...(quotedFee != null && c1.onchain <= quotedFee ? { tooSmall: true } : {}) }

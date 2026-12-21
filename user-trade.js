@@ -1871,6 +1871,11 @@ export function createEngine (deps) {
     return { ok: true, ticket, choice: best, moving }
   }
 
+  // The move's fee a record carries: `boardFee`, or `moveFee` on a record written before the fee had
+  // its own name. On a trade not paid with money moved in, `moveFee` is a composed trade's fee and is
+  // not read. Pricing again and confirming both count this one figure.
+  const boardFeeOf = (r) => (r && r.bringIn ? big(r.boardFee || r.moveFee) : 0n)
+
   // Confirms a ticket's choice: writes the trade's record, then takes the one step. Answers the
   // record; `advance` follows it.
   // `prior`: a trade confirmed before, whose step waited for its coins to be settled first (state
@@ -1901,10 +1906,8 @@ export function createEngine (deps) {
       ticket = { ...ticket, amountIn: String(big(ticket.amountIn) + cf), fees: [...(ticket.fees || []), { asset: ticket.payAsset, atoms: String(cf) }] }
     }
     // A trade paid with money moved in first: the move's fee (`boardFee`, repriceWithin) is part of
-    // what it cost, in what is paid and in its fees, so the record says what the wallet paid. A
-    // record written before the fee had its own name kept it as `moveFee`, which on any other
-    // trade is a composed trade's fee and is not read here.
-    const mf = prior && prior.bringIn ? big(prior.boardFee ?? prior.moveFee) : 0n
+    // what it cost, in what is paid and in its fees, so the record says what the wallet paid.
+    const mf = boardFeeOf(prior)
     if (mf > 0n) {
       ticket = { ...ticket, amountIn: String(big(ticket.amountIn) + mf), fees: [...(ticket.fees || []), { asset: ticket.payAsset, atoms: String(mf) }] }
     }
@@ -2255,9 +2258,11 @@ export function createEngine (deps) {
     let upTo = accepted.asked && big(accepted.asked) < aIn + step ? (big(accepted.asked) > aIn ? big(accepted.asked) : aIn) : aIn + step
     // Paid with money moved in first: the move's fee was paid out of what the ticket pays, so the
     // trade itself pays at most the rest (the ticket is all-in), and the record counts it (confirm).
-    if (rec.bringIn && deps.movedFees) {
-      let mf = 0n
-      try { mf = big(await Promise.resolve(deps.movedFees(rec.bringIn, rec.settleSince || rec.at))) } catch {}
+    // A wallet that no longer says (a page reloaded) leaves the fee the record carries.
+    if (rec.bringIn) {
+      let moved = 0n
+      try { moved = big(await Promise.resolve(deps.movedFees?.(rec.bringIn, rec.settleSince || rec.at))) } catch {}
+      const mf = moved > 0n ? moved : boardFeeOf(rec)
       if (mf > 0n) {
         rec.boardFee = String(mf)
         const cap = aIn - mf
@@ -2288,8 +2293,9 @@ export function createEngine (deps) {
         // A quote for the net takes the trade's fees out of it: asked again with them added, those
         // taken in what is received at their price in what is paid.
         const feesIn = (asset) => (q.ticket.fees || []).reduce((n, f) => (f.asset === asset ? n + big(f.atoms) : n), 0n)
-        const out = big(q.ticket.amountOut)
-        const fees = feesIn(t.payAsset) + (out > 0n ? (feesIn(t.receiveAsset) * big(q.ticket.amountIn) + out - 1n) / out : 0n)
+        // The price is what is paid for what is received before those fees.
+        const inReceived = feesIn(t.receiveAsset), gross = big(q.ticket.amountOut) + inReceived
+        const fees = feesIn(t.payAsset) + (gross > 0n ? (inReceived * big(q.ticket.amountIn) + gross - 1n) / gross : 0n)
         const all = net + fees < upTo ? net + fees : upTo
         if (all > net) { drop(q.choice); q = await ask(all) }
         if (q.ok && !stillOut(q) && !within(q)) { drop(q.choice); q = null }
