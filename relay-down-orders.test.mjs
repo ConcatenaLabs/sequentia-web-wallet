@@ -16,7 +16,7 @@ let relay = async () => { throw new TypeError('fetch failed') }
 globalThis.fetch = async (url) => (String(url).includes('/v1/offers') ? relay() : answer('', 404))
 const { initSwap, __test__: SW } = await import('./swap.js')
 const host = { innerHTML: '', querySelectorAll: () => [] }
-initSwap({
+const ctx = {
   $: (id) => (id === 'swMyOrders' ? host : null), toast: () => {}, assetMeta: () => ({ ticker: 'X', precision: 0 }), fmtAtoms: String,
   wasm: {}, signer: { covenantMakerDescriptor: () => '' }, network: {}, SEQOB: 'http://127.0.0.1:9', devMode: () => false,
   wollet: { tip: () => ({ height: () => 100 }), transactions: () => [] },
@@ -26,7 +26,8 @@ initSwap({
     if (m) return answer(m[2] === 'utxo' ? (REC.utxo[m[1]] || []) : [])
     return answer('Transaction not found', 404)
   },
-})
+}
+initSwap(ctx)
 const record = { offerId: 'o1', spkHex: REC.script, pay: COIN.asset, receive: 'bb'.repeat(32), sellAtoms: String(COIN.value),
   recvAtoms: '9', makerIndex: 0, expiry: 1794552000, posted: true, idsInternal: true, covTxid: COIN.txid, covVout: COIN.vout }
 const settle = async (ok) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5)) }
@@ -73,4 +74,21 @@ test('a relay that never answers does not hold the list back', async (t) => {
   t.mock.timers.tick(10_000)
   await done
   assert.match(host.innerHTML, /listing not checked/)
+})
+
+// The first sync of a wallet open runs the lost-order scan before resumeCovenantOrders. A second
+// instance of the module stands for the page as that open finds it: no record read yet.
+test('a scan before the records are loaded keeps the stored ones', async () => {
+  const page = await import('./swap.js?opening')
+  page.initSwap(ctx)
+  const saved = { ...record, offerId: 'saved', spkHex: '5120' + 'cd'.repeat(32), covTxid: 'dd'.repeat(32) }
+  store.set('seqobCovenantOrders.v1', JSON.stringify([saved]))
+  store.set('seqobCovenantOrders.archived.v1', JSON.stringify([{ ...record, archivedAt: 0, archivedWhy: 'reclaimed' }]))
+  const stored = () => JSON.parse(store.get('seqobCovenantOrders.v1')).map((r) => r.offerId).sort()
+  await page.__test__.scanLostOrders(true)
+  assert.deepEqual(stored(), ['o1', 'saved'])
+  const held = page.__test__.placed().find((r) => r.offerId === 'saved')
+  page.resumeCovenantOrders()
+  assert.deepEqual(stored(), ['o1', 'saved'])
+  assert.equal(page.__test__.placed().find((r) => r.offerId === 'saved'), held, 'resume keeps the objects already in use')
 })

@@ -663,7 +663,7 @@ function normMarket(m){
 // init / render
 // ---------------------------------------------------------------------------
 export function initSwap(ctx){
-  if (!C || C.signer !== ctx.signer){ _lostHadSpends = false; _lostScanAt = 0; _lastListed = []; }
+  if (!C || C.signer !== ctx.signer){ _lostHadSpends = false; _lostScanAt = 0; _lastListed = []; PLACED = []; _placedLoaded = false; }
   C = ctx;
   X = ctx.xroute || null;     // cross-chain bridge wired in index.html (see initSwapTab)
   L = ctx.ln || null;         // Lightning (LSP) bridge wired in index.html (see initSwapTab)
@@ -6826,9 +6826,22 @@ let COVRELAY = null;       // the persistent openRelay handle (matched / order_s
 let PLACED = [];           // this wallet's covenant orders (persisted for cancel + resume)
 const PLACED_KEY = 'seqobCovenantOrders.v1';
 
-function loadPlaced(){ try { PLACED = JSON.parse(localStorage.getItem(PLACED_KEY) || '[]') || []; } catch { PLACED = []; } }
-function savePlaced(){ try { localStorage.setItem(PLACED_KEY, JSON.stringify(PLACED)); } catch {} }
+let _placedLoaded = false;
+function readPlaced(){ try { return JSON.parse(localStorage.getItem(PLACED_KEY) || '[]') || []; } catch { return []; } }
+function loadPlaced(){ PLACED = readPlaced(); _placedLoaded = true; }
+// The stored records, read once, before anything reads or writes PLACED: the first sync of a wallet
+// open looks for lost orders before resumeCovenantOrders runs, and a save of an unread list would
+// drop every record it does not hold. Records already in memory are kept, and the objects are never
+// replaced afterwards: a placement or a restore in flight holds them.
+function ensurePlaced(){
+  if (_placedLoaded) return;
+  const stored = readPlaced(), have = new Set(stored.map(r => r.offerId));
+  PLACED = stored.concat(PLACED.filter(r => !have.has(r.offerId)));
+  _placedLoaded = true;
+}
+function savePlaced(){ ensurePlaced(); try { localStorage.setItem(PLACED_KEY, JSON.stringify(PLACED)); } catch {} }
 function nextMakerIndex(){
+  ensurePlaced();
   // Archived orders count too: an order filled or taken back keeps its key, and a payout is never shared.
   let mx = -1; for (const r of PLACED.concat(loadArchived())){ if (typeof r.makerIndex === 'number' && r.makerIndex > mx) mx = r.makerIndex; }
   return mx + 1;   // a fresh taproot payout per order, so credits never collide
@@ -7444,7 +7457,7 @@ async function onCovOrderStatus(s){
 // sync, which openWallet awaits just before calling this, so it is not scanned again
 // here. Then re-arm the watcher.
 export function resumeCovenantOrders(){
-  loadPlaced();
+  ensurePlaced();
   ensureCompanion();
   reconcileUnfundedPlaced().then(listUnpostedPlaced).catch(()=>{});   // recover any record that died mid-broadcast, then list what never was
   if (PLACED.length){ ensureCovenantRelay(); }
@@ -10577,6 +10590,7 @@ function withTimeout(promise, ms){
 async function renderMyOrders(){
   const host = C.$('swMyOrders'); if (!host) return;
   if (XMAKE) return renderXMake();   // a live wallet cross offer owns this panel
+  ensurePlaced();
 
   const credits = creditsHtml();     // maker proceeds from filled resting orders
   notifyNewCredits();                // E3: toast any newly-filled resting order (incl. filled-while-away)
@@ -10759,6 +10773,7 @@ function ownSpendTxids(){
   return out;
 }
 function makerIndexCeiling(){
+  ensurePlaced();
   let mx = -1; for (const r of PLACED.concat(loadArchived())) if (typeof r.makerIndex === 'number' && r.makerIndex > mx) mx = r.makerIndex;
   return Math.max(mx + 5, 39);   // a wallet whose records are all gone still looks through its first forty order keys
 }
@@ -10772,6 +10787,7 @@ let _lostAsked = false;   // the person asked to look for an order missing from 
 // A refund just sent is given RECLAIM_SEEN_MS for the explorer to see it spend the coin.
 const RECLAIM_SEEN_MS = 5 * 60_000;
 async function restoreArchived(now = Date.now()){
+  ensurePlaced();
   const archived = loadArchived();
   let restored = 0;
   for (let i = archived.length - 1; i >= 0; i--){
@@ -10794,6 +10810,7 @@ const NOTE_CHECKED_KEY = 'seqobCovenantNoteScan.v1';     // spends read that car
 async function restoreFromNotes(){
   const key = await orderNoteKey();
   if (!key) return 0;
+  ensurePlaced();
   const archived = loadArchived(), known = new Set();
   for (const r of PLACED.concat(archived)) if (r.spkHex) known.add(String(r.spkHex).toLowerCase());
   const seen = new Set(readList(NOTE_CHECKED_KEY));
