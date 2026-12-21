@@ -1162,7 +1162,10 @@ the page keeps a wallet in user mode (`tooling/wallet-upkeep.mjs`): it syncs eve
 refreshes at once a coin the operator names as all that holds a lowest node back (the change of
 the wallet's own payment among them), and gives up what it received out of round in the
 operator's next round every two minutes, each between trades, so the operator's fronted value
-comes back. `GET /upkeep` says when each last ran and what it answered. `"upkeep": false` in its
+comes back. It also cancels a swap it accepted that no maker completed, and an offer nobody took,
+five minutes after this run first saw it (`tooling/swap-sweep.mjs`), so the coins held for it come
+back; the leaf maker does the same with offers its own list no longer holds, as after a restart.
+`GET /upkeep` says when each last ran and what it answered. `"upkeep": false` in its
 configuration turns this off, as the drill and the drive do: they count every coin a trade moves.
 
 `node tooling/btc-lock-drive.mjs <evidence-dir>`, on the same harness with `ARCA_OPERATOR_LIGHTNING=1`

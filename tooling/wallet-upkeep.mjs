@@ -6,14 +6,20 @@
 // lowest node until they are refreshed: until then the operator's fronted value for that node
 // stays out. The page refreshes them; a wallet that only trades never would.
 //
+// Each tick also cancels the swaps left unfinished (swap-sweep.mjs): coins held for an acceptance
+// no maker completed, or an offer nobody took, `offerTtlMs` after this run first saw it.
+//
 //   const u = createUpkeep({ command: (name, args) => w.command(name, args), log })
 //   setInterval(() => serial(u.tick), 15_000)   // each tick runs between the wallet's trades
 //   u.state                                      // { sync, refresh }: when each last ran, and what it answered
+import { createSwapSweep, OFFER_TTL_MS } from './swap-sweep.mjs'
+
 export const UPKEEP_SYNC_MS = 60_000
 export const UPKEEP_REFRESH_MS = 120_000
 
-export function createUpkeep ({ command, now = () => Date.now(), log = () => {} }) {
+export function createUpkeep ({ command, now = () => Date.now(), log = () => {}, offerTtlMs = OFFER_TTL_MS }) {
   const state = { sync: null, refresh: null }
+  const sweep = createSwapSweep({ command, now, log, ttlMs: offerTtlMs })
   async function tick () {
     const t = now()
     if (!state.sync || t - state.sync.at >= UPKEEP_SYNC_MS) {
@@ -32,6 +38,7 @@ export function createUpkeep ({ command, now = () => Date.now(), log = () => {} 
         if (n) log(`[upkeep] ${n} coin(s) received out of round given up in the next round`)
       } catch (e) { state.refresh = { at: t, error: String(e && e.message) }; log('[upkeep] refresh_received:', e && e.message) }
     }
+    try { await sweep.pass() } catch (e) { log('[upkeep] swaps:', e && e.message) }
   }
   return { tick, state }
 }
