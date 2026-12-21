@@ -10914,8 +10914,10 @@ async function restoreFromNotes(){
   const key = await orderNoteKey();
   if (!key || gen !== _signerGen) return 0;
   ensurePlaced();
-  const archived = loadArchived(), known = new Set();
-  for (const r of PLACED.concat(archived)) if (r.spkHex) known.add(String(r.spkHex).toLowerCase());
+  const arch = readArchived();
+  if (!_placedLoaded || !arch.ok) return 0;
+  const known = new Set();
+  for (const r of PLACED.concat(arch.list)) if (r.spkHex) known.add(String(r.spkHex).toLowerCase());
   const seen = new Set(readList(NOTE_CHECKED_KEY));
   const recs = await ordersFromNotes({ get: explorerGet, ownSpends: async () => ownSpendTxids() }, {
     open: (n) => openNote(key, n), known, checked: { has: (t) => seen.has(t), add: (t) => seen.add(t) },

@@ -96,7 +96,7 @@ test('a restore that could not read the archive at first, or at its write, takes
   assert.equal(store.get(ARCHIVE), text)
 })
 
-test('notes read are not marked while the orders or the archive cannot be written', async () => {
+test('notes read are not marked while the orders or the archive cannot be read or written', async () => {
   set([], '[]', false); spends = ['f1']; store.delete(NOTES_READ)
   full = PLACED
   await SW.restoreFromNotes()
@@ -104,6 +104,13 @@ test('notes read are not marked while the orders or the archive cannot be writte
   full = null
   await SW.restoreFromNotes()
   assert.deepEqual(JSON.parse(store.get(NOTES_READ)), ['f1'])
+
+  set([], '[{"offerId":"old"}]', true); spends = ['f2']; store.delete(NOTES_READ)
+  assert.equal(await SW.restoreFromNotes(), 0)
+  assert.equal(store.has(NOTES_READ), false)
+  unreadable = false
+  await SW.restoreFromNotes()
+  assert.deepEqual(JSON.parse(store.get(NOTES_READ)), ['f2'])
   spends = []
 })
 
