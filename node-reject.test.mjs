@@ -61,7 +61,7 @@ test('a message without a reject code is left to the caller', () => {
 test('the page asks here before anything else', () => {
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   assert.match(html, /import \{ nodeRejectText, shortfallText \} from '\.\/node-reject\.js';/);
-  const body = html.slice(html.indexOf('function prettyErr(e){'));
+  const body = html.slice(html.indexOf('function prettyErr(e, spend){'));
   const first = body.indexOf('nodeRejectText(m)'), other = body.indexOf('if(/');
   assert.ok(first > 0 && first < other, 'prettyErr must consult nodeRejectText before its own rules');
 });
@@ -77,4 +77,12 @@ test('coins at blinded outputs that an order cannot take are named, with the way
   const t = shortfallText('insufficient transparent 2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de: need 999998663, have 0 (a further 49999999999065 is held in confidential outputs, which an on-chain covenant fill cannot spend; send it to yourself at a transparent address first)', META);
   assert.match(t, /you hold 0 USDX that way; the other 499999.99999065 USDX is at blinded outputs\. Send it to yourself/);
   assert.equal(shortfallText('something else', META), null);
+});
+
+test('a supervised fee asset refused beside blinded coins says why, and what to do', () => {
+  const t = nodeRejectText('sendrawtransaction RPC error: {"code":-26,"message":"bad-txns-supervised-blinded"}');
+  assert.match(t, /supervised asset cannot pay the fee/);
+  assert.match(t, /coins held at a blinded address/);
+  assert.match(t, /Nothing was sent: pay the fee in another asset/);
+  assert.ok(!/bad-txns/.test(t));
 });

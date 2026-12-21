@@ -8167,7 +8167,7 @@ function initSwapTab(){
     esploraFetch: (path, opts) => fetch(ESPLORA + path, opts),
     el, $, assetMeta, balObj, fmtAtoms, fmtAmount, parseAtoms,
     assetVerified, assetRegistered, assetDomain, trustBadge,   // E1: asset trust signals in the picker
-    refValueStr, refValue, attachRefHint, assetAmountOf, feeRateFor, prettyErr,   // refValue: numeric native->ref (for USD-mode field derivation)
+    refValueStr, refValue, attachRefHint, assetAmountOf, feeRateFor, prettyErr, assetSupervised,   // refValue: numeric native->ref (for USD-mode field derivation)
     DEFAULT_FEERATE, EXCHANGE_RATE_SCALE, applyFee,   // open-fee-market fee estimate + real any-asset covenant funding fee
     get feeRates(){ return feeRates; },   // reassigned by fetchFeeRates — read fresh
     modalRows, toast, sync,
@@ -9683,16 +9683,16 @@ function looksPlain(m){
 // Until the first scan after opening, the live balance is empty and every spend comes up short:
 // say that the wallet is still reading the chain, not that the coins are missing.
 const SYNCING_SPEND_TEXT='Your wallet is still reading the chain since you opened it. Try again once it finishes; Balance shows your last known balance meanwhile.';
-function balanceShortText(m){
-  const t=shortfallText(m, (h)=>{ const a=assetMeta(h); return { ticker:a.ticker, precision:a.precision ?? 8 }; });
+function balanceShortText(m, spend){
+  const t=shortfallText(m, (h)=>{ const a=assetMeta(h); return { ticker:a.ticker, precision:a.precision ?? 8 }; }, spend);
   return t && !_scannedOnce ? SYNCING_SPEND_TEXT : t;
 }
 // The sentence for an error shown where the wallet used to print the raw message (Send, issuance,
 // staking): a shortfall or a node's refusal in words, anything else as it was.
 function plainErr(e){ const m=(e?.message??String(e)); return balanceShortText(m) || nodeRejectText(m) || m; }
-function prettyErr(e){
+function prettyErr(e, spend){
   const m=(e?.message??String(e));
-  { const short=balanceShortText(m); if(short) return short; }
+  { const short=balanceShortText(m, spend); if(short) return short; }
   // A node's refusal of a transaction, by its reject code (node-reject.js).
   const refused=nodeRejectText(m);
   if(refused){ try{ console.warn('[prettyErr] node refused:', m); }catch{} return refused; }
@@ -9773,6 +9773,9 @@ function feeUnitOf(hex){ return (hex && hex!==POLICY_HEX) ? assetMeta(hex).ticke
 // not tSEQ. A manual pick in the fee picker sticks (feeAssetManual) until the send is reset.
 let feeAssetManual=false;
 function sentAssetHex(){ const box=$('recipients'); const sel=box && box.querySelector('.rasset'); return sel ? sel.value : ''; }
+function holdsBlinded(hex){
+  try{ return spendableCoins().some(u=>{ const s=u.unblinded(); return !!hex && s.asset().toString()===hex && !!s.isExplicit && !s.isExplicit(); }); }catch{ return false; }
+}
 function defaultFeeAssetToSent(){
   const sel=$('feeAsset'); if(!sel || feeAssetManual) return;
   const sent=sentAssetHex();
@@ -9780,7 +9783,13 @@ function defaultFeeAssetToSent(){
   // Default to the asset being sent when it's an offered fee asset; else tSEQ ONLY if it too is
   // offered (feed-priced); else the first offered asset. No privileged tSEQ fallback — if the feed
   // doesn't price SEQ, tSEQ isn't in the list and isn't chosen.
-  if(has(sent)) sel.value=sent;
+  // A supervised asset cannot pay the fee of a transaction that spends a blinded coin: where one
+  // would be spent, the default is another asset that can pay.
+  const refused=(v)=>assetSupervised(v) && (holdsBlinded(sent) || holdsBlinded(v));
+  const offered=[...sel.options].filter(o=>!o.disabled).map(o=>o.value);
+  const pick=[sent, POLICY_HEX, ...offered].find(v=>has(v) && !refused(v));
+  if(pick) sel.value=pick;
+  else if(has(sent)) sel.value=sent;
   else if(has(POLICY_HEX)) sel.value=POLICY_HEX;
   else if(sel.options.length) sel.value=sel.options[0].value;
   updateFeeAssetHint();

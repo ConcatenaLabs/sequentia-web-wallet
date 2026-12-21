@@ -7,7 +7,7 @@ test('empty pre-sync pass permits immediate history scan, then enforces cooldown
   let spends = [], scans = 0, rebuilt = 0, now = 1000000;
   const ctx = vm.createContext({ Date: { now: () => now }, ownSpendTxids: () => spends,
     restoreArchived: async () => 0, restoreFromNotes: async () => { scans++; if (spends.length) rebuilt++; return spends.length; },
-    devModeNow: () => false, renderMyOrders: () => {}, console });
+    devModeNow: () => false, renderMyOrders: () => {}, console, _signerGen: 0 });
   vm.runInContext('const LOST_SCAN_MS = 600000; let _lostLocks=[], _lostScanAt=0, _lostScanning=false, _lostHadSpends=false;\n' +
     src.slice(src.indexOf('export async function scanLostOrders('), src.indexOf('function lostRowsHtml(')).replace('export ', ''), ctx);
   await ctx.scanLostOrders();
@@ -21,7 +21,7 @@ test('empty pre-sync pass permits immediate history scan, then enforces cooldown
 test('unlisted restored row shows price, listing action and wired cancellation', () => {
   const start = src.indexOf('if (!r.posted && !r.delisted && locked) return');
   const template = src.slice(src.indexOf('`', start), src.indexOf('`;', start) + 1);
-  const row = vm.runInNewContext(template, { wantText: ' · want 9 B', r: { offerId: 'restored', recvAtoms: '9' }, rest: 10n,
+  const row = vm.runInNewContext(template, { relayDown: false, wantText: ' · want 9 B', r: { offerId: 'restored', recvAtoms: '9' }, rest: 10n,
     give: { ticker: 'A' }, want: { ticker: 'B' }, esc: String, C: { fmtAtoms: String } });
   assert.match(row, /want 9 B/); assert.match(row, /List it/); assert.match(row, /swcancel.*data-id="restored">Cancel/);
   assert.match(src, /host.querySelectorAll\('\.swcancel'\)/);
@@ -33,7 +33,7 @@ test('Cancel on a rebuilt locked order confirms, delists and preserves the refun
   const start = src.indexOf("host.querySelectorAll('.swcancel').forEach");
   const end = src.indexOf('\n}\n', start);
   vm.runInNewContext(src.slice(start, end), {
-    host: { querySelectorAll: () => [button] }, PLACED: [rec],
+    host: { querySelectorAll: () => [button] }, PLACED: [rec], gen: 0, _signerGen: 0,
     covTipNow: async () => ({ height: 1 }), lockState: () => ({ known: true, open: false, until: 'expiry' }),
     confirmDelist: async () => true, seqob: { signAndCancel: async id => { cancelled = id; } },
     makerPriv: () => 'key', savePlaced: () => saved++, renderSwap: () => rendered++, esc: String,
@@ -75,9 +75,9 @@ test('mismatched book terms cannot replace local identity', () => {
 });
 test('wallet change resets the post-sync scan latch and cooldown', () => {
   const start = src.indexOf('  if (!C || C.signer !== ctx.signer)');
-  const ctx = vm.createContext({C:{signer:{}}, ctx:{signer:{}}, _lostHadSpends:true, _lostScanAt:123});
+  const ctx = vm.createContext({C:{signer:{}}, ctx:{signer:{}}, _lostHadSpends:true, _lostScanAt:123, _signerGen:0});
   vm.runInContext(src.slice(start, src.indexOf('  C = ctx;', start)), ctx);
-  assert.equal(ctx._lostHadSpends,false); assert.equal(ctx._lostScanAt,0);
+  assert.equal(ctx._lostHadSpends,false); assert.equal(ctx._lostScanAt,0); assert.equal(ctx._signerGen,1);
 });
 test('relay failure leaves the record listed and retryable', async () => {
   const rec = { offerId: 'restored', posted: true, covTxid: 'funding', covVout: 0, pay: 'asset', expiry: 999 };
@@ -86,7 +86,7 @@ test('relay failure leaves the record listed and retryable', async () => {
   const start = src.indexOf("host.querySelectorAll('.swcancel').forEach");
   const end = src.indexOf('\n}\n', start);
   vm.runInNewContext(src.slice(start, end), {
-    host: { querySelectorAll: () => [button] }, PLACED: [rec],
+    host: { querySelectorAll: () => [button] }, PLACED: [rec], gen: 0, _signerGen: 0,
     covTipNow: async () => ({ height: 1 }), lockState: () => ({ known: true, open: false, until: 'expiry' }),
     confirmDelist: async () => true, seqob: { signAndCancel: async id => { cancelled = id; throw new Error('relay unavailable'); } },
     makerPriv: () => 'key', savePlaced: () => saved++, renderSwap: () => rendered++, esc: String,
