@@ -125,7 +125,7 @@ test('engine: a quote whose coins wait for a round is a ticket to accept now; th
   assert.deepEqual(s.settleAsks, [], 'a price request gives nothing to a round')
   assert.ok(s.posts.some(([p]) => p === 'release'), 'the maker\'s firm offer is let go of')
   const rec = await eng.confirm(q.choice, q.ticket)
-  assert.deepEqual(s.settleAsks, [{ coins: ['c1'] }], 'accepted: the coins the library named go into the next round')
+  assert.deepEqual(s.settleAsks, [{ coins: ['c1'], spread: true }], 'accepted: the coins the library named go into the next round')
   assert.equal(rec.state, 'settling')
   let r = rec
   for (let i = 0; i < 8 && r.state !== 'settled'; i++) r = await eng.advance(eng.records()[0])
@@ -144,7 +144,7 @@ test('engine: part of what the balance shows waiting for a round is a ticket to 
   assert.equal(q.ticket.indicative, true)
   assert.deepEqual(s.settleAsks, [], 'a price request gives nothing to a round')
   await eng.confirm(q.choice, q.ticket)
-  assert.deepEqual(s.settleAsks, [{ asset: X }], 'the engine names no coins: the library settles what of the asset waits')
+  assert.deepEqual(s.settleAsks, [{ asset: X, spread: true }], 'the engine names no coins: the library settles what of the asset waits')
 })
 
 async function confirmedWhileDeep (s, eng) {

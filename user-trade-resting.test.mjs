@@ -267,7 +267,7 @@ test('a fill refused for coins too many payments from a round waits for a round 
     if (cmd === 'order_fill_resting') fills++
     if (cmd === 'settle_first') {
       s.calls.push(cmd)
-      assert.deepEqual(a, { asset: X }, 'the coins of the asset paid that wait for a round')
+      assert.deepEqual(a, { asset: X, spread: true }, 'the coins of the asset paid that wait for a round')
       if (!given) { given = true; s.coins[0].state = 'given'; return { settling: ['c1'], waiting: [], done: [], left: [], ready: false, final_in_seconds: 300, usual_in_seconds: 120, waiting_for: 'round' } }
       if (!through) return { settling: [], waiting: ['c1'], done: [], left: [], ready: false, final_in_seconds: 300, usual_in_seconds: 120, waiting_for: 'round' }
       return { settling: [], waiting: [], done: ['c1'], left: [], ready: true }

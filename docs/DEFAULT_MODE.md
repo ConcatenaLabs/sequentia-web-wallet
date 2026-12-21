@@ -874,8 +874,12 @@ part of BTC's one figure. Its address there is part of the receive code. The wor
   "Returned: nothing traded. Your wallet no longer holds what it was to pay." A site's order says
   the same words to the site.
   Payments wait for that settlement the same way and then go. Coins too deep for
-  part of them to be traded are settled by the wallet once it has been left alone two minutes,
-  at a settlement's fee each, so the next trade from them goes at once.
+  part of them to be traded are settled when the wallet's upkeep asks, within the fee bound
+  it gives; a free settlement can run while other coins remain available to trade. The wallet
+  keeps a spendable coin back from background settlements unless it needs urgent renewal.
+  A settlement before a payment or trade asks for several smaller coins, so later trades can
+  use one while another settles. This reduces waiting; it does not promise that every trade
+  can go ahead without a settlement.
 - **Money held on the chain** (a payment received at the wallet's address a moment ago) is traded
   the way that completes soonest. When a book offers an order on the chain for the pair and the
   whole amount, it is taken at once from the wallet's coins there. Otherwise the ticket is shown at

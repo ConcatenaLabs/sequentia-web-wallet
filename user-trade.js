@@ -1480,7 +1480,7 @@ export function createEngine (deps) {
 
   // What the library's `settle_first` is asked for a trade's coins: the ones it named, else every
   // coin of the asset paid that waits for a round. The one place the engine words that ask.
-  const settleArgs = (payAsset, coins) => (coins && coins.length ? { coins } : { asset: payAsset })
+  const settleArgs = (payAsset, coins) => (coins && coins.length ? { coins, spread: true } : { asset: payAsset, spread: true })
 
   // A purchase of the wallet's own paid with BTC that has not paid its BTC yet (#774): the BTC desk
   // holds what it gives for that one until it is paid, which can leave it nothing to offer meanwhile.
