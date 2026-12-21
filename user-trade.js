@@ -926,6 +926,22 @@ export function createEngine (deps) {
     return a && a.fundable != null ? big(a.fundable) : null
   }
 
+  // A BTC desk's quotes read again, once for each desk in a price (`desks`: those already read) and
+  // only within its time (`until`): a desk that does not answer by then is given up on, so its offer
+  // is let go of at once. The levels are held to the price feed as any are. -> entries, or null.
+  async function readDeskAgain (maker, payAsset, receiveAsset, until, desks) {
+    const left = until - Date.now()
+    if (!(left > 0) || desks.has(maker)) return null
+    desks.add(maker)
+    let timer
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, left, null) })
+    try {
+      const q = await Promise.race([deps.fetchJson(maker + '/v1/quotes'), late])
+      if (!q || Date.now() >= until) return null
+      return makerEntries(maker, q.quotes, { payAsset, receiveAsset }).filter((e) => nearFeed(e, payAsset, receiveAsset))
+    } finally { clearTimeout(timer) }
+  }
+
   // The step of the price being made, for the person's progress (tradeSteps), set by quote.
   let quoteStep = null
   // Firm terms of one entry for `pay` atoms, priced by the library. -> a candidate or null.
@@ -945,13 +961,11 @@ export function createEngine (deps) {
     // not hold.
     const size = sizeEntry(entry, pay < have ? pay : have)
     if (!size) return null
-    if (entry.source === 'btc-gateway') return btcT.firm(entry, payAsset, receiveAsset, pay, have, size, quoteStep, (e, at) => { if (refusalSeen) refusalSeen(e, at) }, async () => {
-      if (Date.now() >= until || refreshedDesks.has(entry.maker)) return null
-      refreshedDesks.add(entry.maker)
-      const q = await deps.fetchJson(entry.maker + '/v1/quotes')
-      if (Date.now() >= until) return null
-      return makerEntries(entry.maker, q.quotes, { payAsset, receiveAsset })
-    })
+    if (entry.source === 'btc-gateway') {
+      const desks = refreshedDesks
+      return btcT.firm(entry, payAsset, receiveAsset, pay, have, size, quoteStep, (e, at) => { if (refusalSeen) refusalSeen(e, at) },
+        () => readDeskAgain(entry.maker, payAsset, receiveAsset, until, desks))
+    }
     if (entry.source === 'leaf-resting') return firmResting(entry, payAsset, receiveAsset, pay, have, size, hard)
     if (entry.source === 'onchain-fill') return firmOnchain(entry, payAsset, receiveAsset, pay, have)
     if (entry.source === 'covenant-round') {
