@@ -18,6 +18,9 @@
 // the wallet's own words.
 
 import init, { BtcArk, setLogLevel } from './pkg/bark_wasm.js'
+import { installClaimLogging } from './claim-logging.js'
+
+installClaimLogging(console)
 
 let wallet = null
 let ready = null

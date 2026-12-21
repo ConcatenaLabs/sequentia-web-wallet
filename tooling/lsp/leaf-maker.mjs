@@ -144,6 +144,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { leafLibraryThread } from '../leaf-node.mjs'
 import { spendableFrom } from '../../user-trade.js'
+import { requestSource } from './network-source.mjs'
 import { btcDesk } from './leaf-maker-btc.mjs'
 import { restDesk } from './leaf-maker-rest.mjs'
 import { tradeReporter, makerRelayKey } from './trade-report.mjs'
@@ -2007,7 +2008,7 @@ async function main () {
         if (b.want_asset && capped.has(b.want_asset)) return send(res, 409, { error: cappedRefusal(tickerOf(b.want_asset)), capped: true })
       }
       if (desk && p.startsWith('/v1/btc/')) {
-        const r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0)
+        const r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0, requestSource(req))
         if (r) { if (p === '/v1/btc/paid') tick(); return send(res, r[0], r[1]) }
       }
       if (p === '/v1/firm') {
