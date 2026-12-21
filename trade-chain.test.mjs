@@ -194,3 +194,43 @@ test('tooling/chain-money-harness page() runs all extracted index.html chain hel
   assert.equal(p.bringMinutes(), 5)
   assert.equal(p.bringWait(X), 5)
 })
+
+test('bringIn cancelled or expired during board_quote never dispatches board and releases lock', async () => {
+  for (const mode of ['cancel', 'expire']) {
+    const store = memStore()
+    let nowMs = 500_000
+    let stopped = false
+    const calls = []
+    const state = {
+      open: true,
+      stopped: false,
+      busy: false,
+      info: { server_info: { assets: [{ asset: X, min_leaf: '1000', max_leaf: '10000000' }] } },
+      balance: null,
+    }
+    const host = createBringHost({
+      state,
+      store,
+      tag: () => 'c1',
+      now: () => nowMs,
+      sleep: async (ms) => { nowMs += ms },
+      run: async (cmd) => {
+        calls.push(cmd)
+        if (cmd === 'balance') return { sequentia_onchain: { [X]: '50000' }, arca: { [X]: { live: '0', pending: '0' } } }
+        if (cmd === 'board_quote') {
+          if (mode === 'cancel') stopped = true
+          else nowMs += 120_000
+          return { fee: { asset: X, amount: '50' } }
+        }
+        if (cmd === 'board') throw new Error('board must not be dispatched after ' + mode)
+        return {}
+      },
+    })
+    const res = await host.bringIn(X, { want: 10_000n, since: nowMs, until: nowMs + 60_000, stop: () => stopped })
+    assert.equal(res, null, `${mode}: resolves null`)
+    assert.equal(calls.filter((c) => c === 'board').length, 0, `${mode}: no board dispatched`)
+    assert.equal(calls.filter((c) => c === 'board_quote').length, 1, `${mode}: stops after first quote`)
+    assert.equal(host.bringing(), false, `${mode}: bringWaits decremented`)
+    assert.equal(state.bringLocks.size, 0, `${mode}: lock released`)
+  }
+})
