@@ -53,6 +53,9 @@ export function arkShape ({ payAsset, receiveAsset, payRail, recvRail, mode }) {
   return { kind: 'trade', side: btcLeg === 'pay' ? 'buy' : 'sell' }
 }
 
+// How long after no firm price (or a busy wallet) the price is asked again by itself.
+const ASK_AGAIN_MS = 20_000
+
 // Why the engine priced nothing, in the words the user composer says it in.
 export function refusalWords (q, name, amt) {
   const W = USER_WORDS, p = name(q.payAsset), g = name(q.receiveAsset)
@@ -68,6 +71,7 @@ export function refusalWords (q, name, amt) {
     case 'restoring': return W.restoring
     case 'too-small': return W.tooSmall
     case 'no-firm-offer': return W.noFirmOffer
+    case 'wallet-busy': return W.walletBusy
     case 'not-listed': return W.notListed(g, p)
     default: return q.again ? W.offeredAgain(g, p) : W.notOffered(g, p)
   }
@@ -141,16 +145,17 @@ export function mountArkRail (ctx) {
     paintButtons(ctx.composer())
     const c = ctx.composer()
     const shape = arkShape(c)
-    if (shape.kind !== S.shape.kind || c.payAsset !== S.pay || c.receiveAsset !== S.recv) { drop(); S.error = null; S.note = null }
-    S.shape = shape; S.pay = c.payAsset; S.recv = c.receiveAsset
+    if (shape.kind !== S.shape.kind || c.payAsset !== S.pay || c.receiveAsset !== S.recv || c.payText !== S.payText) { drop(); S.error = null; S.note = null }
+    S.shape = shape; S.pay = c.payAsset; S.recv = c.receiveAsset; S.payText = c.payText
     const b = box(); if (!b) return
     const on = shape.kind !== 'none'
     b.classList.toggle('hide', !on)
     regular(!on)
-    if (on) { render(); follow() }
+    if (on) { render(); resumeRetry(); follow() }
   }
 
   function drop () {
+    clearTimeout(S.again); S.again = null; S.retry = null
     if (S.choice) { try { ctx.engine().drop(S.choice) } catch {} }
     S.ticket = null; S.choice = null
   }
@@ -203,8 +208,22 @@ export function mountArkRail (ctx) {
     b.appendChild(row)
   }
 
+  function resumeRetry () {
+    if (!S.retry || S.again != null || !box()?.isConnected || box().closest('.hide')) return
+    const asked = S.retry
+    S.again = setTimeout(() => {
+      S.again = null
+      const n = ctx.composer()
+      if (S.retry !== asked) return
+      if (`${n.payAsset}|${n.receiveAsset}|${n.payText}` !== asked) { S.retry = null; return }
+      if (!box()?.isConnected || box().closest('.hide')) return
+      if (!S.busy && !S.ticket && S.error) { S.retry = null; return review() }
+    }, ASK_AGAIN_MS)
+  }
+
   async function review () {
     const c = ctx.composer()
+    clearTimeout(S.again); S.again = null; S.retry = null
     S.error = null; S.note = null
     let atoms = 0n
     try { atoms = big(ctx.parseAtoms(String(c.payText || '').trim(), prec(c.payAsset))) } catch {}
@@ -212,7 +231,15 @@ export function mountArkRail (ctx) {
     S.busy = true; render()
     try {
       const q = await ctx.engine().quote({ payAsset: c.payAsset, receiveAsset: c.receiveAsset, amount: String(atoms) })
-      if (!q.ok) S.error = refusalWords({ ...q, payAsset: c.payAsset, receiveAsset: c.receiveAsset }, tick, fmt)
+      if (!q.ok) {
+        S.error = refusalWords({ ...q, payAsset: c.payAsset, receiveAsset: c.receiveAsset }, tick, fmt)
+        // No maker confirmed in time, or the wallet was busy: asked again by itself while nothing
+        // typed changed, as the words say.
+        if (q.why === 'no-firm-offer' || q.why === 'wallet-busy' || q.why === 'readying' || q.again) {
+          S.retry = `${c.payAsset}|${c.receiveAsset}|${c.payText}`
+          resumeRetry()
+        }
+      }
       else if (q.ticket.source !== 'btc-gateway') { ctx.engine().drop(q.choice); S.error = ARK_WORDS.notArk }
       else { S.ticket = q.ticket; S.choice = q.choice }
     } catch (e) { S.error = (e && e.message) || String(e) } finally { S.busy = false; render() }

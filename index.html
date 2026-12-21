@@ -4292,7 +4292,8 @@ function tab(name){
   if(name==='sign' && !keySignStarted){ keySignStarted=true; $('keySignIndex').value = addrIndex ?? 0; renderKeySign(); }
   if(name==='history') renderHistory();
   if(name==='stake'){ refreshStakes(); refreshDelegation(); refreshRewards().catch(()=>{}); }
-  if(name==='swap') renderActiveSwap();
+  if(name!=='swap') { try{ userComposer?.suspend(); }catch{} }
+  if(name==='swap') { renderActiveSwap(); try{ userComposer?.resume(); }catch{} }
   // Default mode's composer is drawn again on opening the tab, so what arrived since it was last
   // drawn (a restore, a payment) is in You pay; never while a trade is being priced or reviewed.
   if(name==='swap'){ try{ if(userComposer && !devMode() && userTradeOn() && !userComposer.state.ticket && !userComposer.state.busy) userComposer.render(); }catch(e){ console.warn('[user composer] render:', e?.message??e); } }
@@ -5265,6 +5266,7 @@ function applyTradeMode({ follow = true } = {}){
   const sec = document.querySelector('section[data-panel="swap"]'); if(!sec) return;
   const user = !devMode() && userTradeOn();
   for(const c of sec.children){ if(c.id === 'userComposerRoot') c.classList.toggle('hide', !user); else c.classList.toggle('uc-dev-hidden', user); }
+  if(!user && userComposer) userComposer.suspend();
   if(user && userComposer) userComposer.render();
   // Open trades move on in either mode: a site's trade, or one made before the mode changed, ends
   // whichever composer is shown.
@@ -5959,6 +5961,7 @@ function initUserComposer(){
     log: (...a)=> console.log(...a),
   });
   userComposer = mountUserComposer({
+    isOpen: ()=> !$('userComposerRoot').closest('.hide') && $('userComposerRoot').isConnected,
     root: $('userComposerRoot'), engine: userTrade, assetMeta, fmtAtoms: fmtInput, fmtShow: fmtAmount, parseAtoms,
     session: (()=>{ try{ return sessionStorage; }catch{ return null; } })(), tag: walletTag,
     knownAssets: userKnownAssets, held: userHeld, vestingAtoms: vestingFor, onItsWay: (a)=> onItsWay(a),
@@ -5974,6 +5977,7 @@ function initUserComposer(){
     // explorer. A trade that pays and is paid off the chains has none to link.
     links: (r)=> r && /^[0-9a-f]{64}$/i.test(String(r.txid||'')) ? [{ chain:'Sequentia', href:'/explorer/tx/'+r.txid, text: r.txid.slice(0,12)+'…'+r.txid.slice(-8) }] : [],
     notify: (text, o)=> toast(text, o && o.link ? { href:o.link.href, label:o.link.text } : null, { sticky: !!(o && o.sticky) }),
+    openTrade: ()=> tab('swap'),
     openHistory: ()=> tab('history'),
   });
   // The pairs and the chain are read once; the composer draws when they are in.
