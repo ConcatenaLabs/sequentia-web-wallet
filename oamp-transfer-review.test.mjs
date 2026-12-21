@@ -6,8 +6,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
+import { oampDeriveEnclave as deriveEnclave, oampBuildEnclaveScript as buildEnclaveScript, verifyEnclave } from './oamp-enclave.js'
+import { asset, issuance, issuanceVectors } from './oamp-enclave-fixtures.mjs'
+import { verifyAssetContract } from './oamp-enclave.js'
 import { schnorr, sha256 } from './btc.js'
 
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
@@ -21,7 +24,7 @@ function computeAidJs (pubkeys) {
 }
 
 // Golden OpenAMP enclave keys & scripts (pinned against openampd taproot vectors).
-const ASSET = 'aa'.repeat(32)
+const ASSET = asset.id
 const POLICY = 'bb'.repeat(32)
 const MY_XONLY = '1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f'
 const POLICY_X = '4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766'
@@ -59,12 +62,8 @@ const ATTACKER_SCRIPT = '5120' + '99'.repeat(32)
 
 function extractOampReviewSrc () {
   const parts = [
-    html.includes('const OAMP_NUMS_XONLY') ? 'const OAMP_NUMS_XONLY = ' + JSON.stringify(NUMS_HEX) + ';' : '',
     optFn('function oampParseAtoms('),
     optFn('function oampExpectedConvertAtoms('),
-    optFn('function oampTaggedHash('),
-    optFn('function oampBigBE('),
-    optFn('function oampDeriveEnclave('),
     optFn('function oampBuildEnclaveScript('),
     optFn('function oampTransferProblem('),
     fn1('async function oampReviewBroadcast('),
@@ -77,8 +76,9 @@ function runReview ({
   draft, effects, atoms = 300n, recipientAid = RECIP_AID,
   myAddrResp, recipAddrResp, recipUserResp,
   prevouts, feeConvertAtoms = 10,
-  realLwk = null, genesis = '77'.repeat(32),
+  realLwk = null, genesis = '77'.repeat(32), metadata = asset, issuanceTx = issuance,
 }) {
+  const ASSET = metadata.id
   const errEl = { textContent: '' }
   const modals = []
   const signed = []
@@ -91,7 +91,8 @@ function runReview ({
   const sb = {
     BigInt, String, Number, Boolean, Array, Set, JSON, Error, Uint8Array, TextEncoder,
     encodeURIComponent,
-    schnorr, sha256,
+    restrictedHost: () => ({ policy: () => ({ asset: async () => verifyAssetContract(ASSET, metadata, async () => issuanceTx) }) }),
+    schnorr, sha256, deriveEnclave, buildEnclaveScript, verifyEnclave,
     hexToBytes: (hex) => { hex = (hex || '').replace(/^0x/, ''); if (hex.length % 2) throw new Error('bad hex length'); const out = new Uint8Array(hex.length / 2); for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16); return out },
     bytesToHex: (b) => { let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s },
     openampComputeAid: realLwk ? realLwk.openampComputeAid : computeAidJs,
@@ -104,6 +105,7 @@ function runReview ({
     fmtAtoms: (a, p) => (Number(a) / 10 ** (p || 0)).toFixed(p || 0),
     $: (id) => (id === 'sendErr' ? errEl : { textContent: '' }),
     oampFetch: async (path, opts) => {
+      if (path.startsWith('/v1/assets/')) return { policy_pub: POLICY_X, issuer_pub: ISSUER_X, clawback: true };
       if (path === '/v1/transfers') return draft
       if (path === `/v1/users/${encodeURIComponent(MY_AID)}/address?asset=${encodeURIComponent(ASSET)}`) return myAddrResp || defaultMyAddr
       if (path === `/v1/users/${encodeURIComponent(recipientAid)}/address?asset=${encodeURIComponent(ASSET)}`) return recipAddrResp || defaultRecipAddr
@@ -569,11 +571,11 @@ test('oampExpectedConvertAtoms preserves explicit 0 as 0n and defaults to 1n onl
   assert.equal(zeroOk.modals[0].cfg.kv.filter(([k]) => k === 'Warning').length, 0, 'zero-convert transfer has no third-party warning')
 })
 
-const pkgDir = fileURLToPath(new URL('./pkg', import.meta.url))
+const pkgDir = process.env.OPENAMP_WASM_DIR || fileURLToPath(new URL('./pkg', import.meta.url))
 test('real lwk_wasm decodeEnclaveSpend + enclaveSighash end-to-end review (#882)', {
   skip: !existsSync(pkgDir + '/lwk_wasm.js') && 'pkg/ not built (see README.md)',
 }, async () => {
-  const lwk = await import('./pkg/lwk_wasm.js')
+  const lwk = await import(pathToFileURL(pkgDir + '/lwk_wasm.js'))
   await lwk.default(readFileSync(pkgDir + '/lwk_wasm_bg.wasm'))
   // Real serialized explicit Elements transaction from openampd golden vectors:
   // Input 0: 10,000,000,000 ASSET at MY_SCRIPT; Input 1: 100,000,000 POLICY at server P2WPKH.
@@ -581,6 +583,7 @@ test('real lwk_wasm decodeEnclaveSpend + enclaveSighash end-to-end review (#882)
   // Output 2: 99,995,000 POLICY change; Output 3: 5,000 POLICY explicit fee output.
   // Note: Output 1 in the golden vector pays the 1-leaf script of MY_XONLY, so build a fresh explicit tx
   // paying RECIP_SCRIPT (4,000,000,000) + MY_SCRIPT change (5,999,999,990) + ISSUER_SCRIPT convert (10) + fee (5,000).
+  const assetWire = Buffer.from(ASSET, 'hex').reverse().toString('hex')
   const txHex =
     '0200000000' + // version 2, flag 0
     '02' + // 2 inputs
@@ -588,11 +591,11 @@ test('real lwk_wasm decodeEnclaveSpend + enclaveSighash end-to-end review (#882)
     '22'.repeat(32) + '03000000' + '00' + '00000000' +
     '05' + // 5 outputs
     // out 0: 4,000,000,000 (0xee6b2800) ASSET to RECIP_SCRIPT
-    '01' + ASSET + '0100000000ee6b2800' + '00' + '22' + RECIP_SCRIPT +
+    '01' + assetWire + '0100000000ee6b2800' + '00' + '22' + RECIP_SCRIPT +
     // out 1: 5,999,999,990 (0x0165a0bbf6) ASSET change to MY_SCRIPT
-    '01' + ASSET + '010000000165a0bbf6' + '00' + '22' + MY_SCRIPT +
+    '01' + assetWire + '010000000165a0bbf6' + '00' + '22' + MY_SCRIPT +
     // out 2: 10 (0x0a) ASSET convert fee to ISSUER_SCRIPT
-    '01' + ASSET + '01000000000000000a' + '00' + '22' + ISSUER_SCRIPT +
+    '01' + assetWire + '01000000000000000a' + '00' + '22' + ISSUER_SCRIPT +
     // out 3: 99,995,000 (0x05f5cd78) POLICY change
     '01' + POLICY + '010000000005f5cd78' + '00' + '160014' + '33'.repeat(20) +
     // out 4: 5,000 (0x1388) POLICY explicit fee (empty script)
@@ -619,4 +622,35 @@ test('real lwk_wasm decodeEnclaveSpend + enclaveSighash end-to-end review (#882)
   })
   assert.equal(forged.modals.length, 0)
   assert.match(forged.err, /script_pubkey|derived/i)
+})
+
+
+test('issuance-backed transfer-only asset passes review and signing', async () => {
+  const v = issuanceVectors[0]
+  let myAddrResp
+  for (const parity of ['c4', 'c5']) {
+    const control = parity + MY_CONTROL.slice(2, 66)
+    try { myAddrResp = { transfer_leaf: MY_LEAF, transfer_control: control, script_pubkey: deriveEnclave(MY_LEAF, control, MY_XONLY).script }; break } catch {}
+  }
+  const res = await runReview({
+    metadata: v.asset, issuanceTx: v.tx, myAddrResp, recipientAid: MY_AID,
+    draft: { ...baseDraft, convert_atoms: 0 }, feeConvertAtoms: 0,
+    prevouts: [{ asset: v.asset.id, value: 1000n, script: myAddrResp.script_pubkey }],
+    effects: { any_confidential: false, my_inputs_spent: [0],
+      inputs: [{ index: 0, asset: v.asset.id, value: 1000, mine: true }],
+      outputs: [{ index: 0, asset: v.asset.id, value: 1000, script: myAddrResp.script_pubkey, mine: true, is_fee: false },
+        { index: 1, asset: POLICY, value: 500, script: '', mine: false, is_fee: true }] },
+  })
+  assert.equal(res.err, '')
+  assert.equal(res.modals.length, 1)
+  await res.modals[0].ok.onclick()
+  assert.deepEqual(res.signed, [DIGEST])
+})
+
+
+test('transfer review refuses metadata contradicting the issuance before signing', async () => {
+  const res = await runReview({ draft: baseDraft, metadata: { ...asset, issuer_pub: RECIP_XONLY } })
+  assert.match(res.err, /contradicts committed issuer_pub/)
+  assert.equal(res.modals.length, 0)
+  assert.equal(res.signed.length, 0)
 })

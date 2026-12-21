@@ -1,3 +1,4 @@
+import { walletKey, asset, response, issuance } from './oamp-enclave-fixtures.mjs'
 // restricted-host.js: what the page's host asks the chain's explorer.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -17,15 +18,16 @@ test('a script\'s explorer id is its SHA-256 as computed, never reversed', async
 
 test('the coins at the wallet\'s enclave are read where the explorer lists them (a sale finds what it sells)', async () => {
   const asked = []
-  const RSTB = 'aa'.repeat(32)
+  const RSTB = asset.id
   const ctx = {
-    aid: () => 'AID', policyBase: () => 'http://policy',
-    fetchJson: async (url) => { if (/\/address\?asset=/.test(url)) return { script_pubkey: ENCLAVE }; throw new Error('no ' + url) },
+    oampXonly: () => walletKey, aid: () => 'AID', policyBase: () => 'http://policy',
+    fetchJson: async (url) => { if (/\/address\?asset=/.test(url)) return response; if (url.includes('/v1/assets/')) return asset; throw new Error('no ' + url) },
     esplora: async (path) => {
       asked.push(path)
-      if (path === `/scripthash/${ESPLORA_ID}/utxo`) return [{ txid: '01'.repeat(32), vout: 0 }]
+      if (path === `/tx/${asset.issue_txid}`) return issuance
+      if (path === `/scripthash/${await explorerScriptHash(response.script_pubkey)}/utxo`) return [{ txid: '01'.repeat(32), vout: 0 }]
       if (path.startsWith('/scripthash/')) return []
-      if (path === `/tx/${'01'.repeat(32)}`) return { vout: [{ value: 100, asset: RSTB, scriptpubkey: ENCLAVE }] }
+      if (path === `/tx/${'01'.repeat(32)}`) return { vout: [{ value: 100, asset: RSTB, scriptpubkey: response.script_pubkey }] }
       if (path.includes('/outspend/')) return { spent: false }
       throw new Error('no ' + path)
     },

@@ -348,7 +348,7 @@ export function btcRoute (ticker, buyers, btcBuys, name = (a) => a, sell = false
 //   policy(base)           -> { asset(id), enclaveScript(aid, asset), eligibility({ asset, aid, atoms, from }),
 //                               check(body), cosign(body) }
 //   aid()                  -> the wallet's account id at the policy server
-//   enclave(asset)         -> { script, leaf, control } of the wallet's enclave for the asset
+//   enclave(asset)         -> { script, leaf, control, policyX } of the wallet's enclave for the asset
 //   enclaveCoins(asset)    -> the wallet's unspent explicit coins of the asset at its enclave
 //   walletCoins(asset, atoms) -> its own coins of an asset covering atoms (throws when it cannot)
 //   walletOwns()           -> Set('txid:vout') of every coin the wallet would sign
@@ -382,6 +382,7 @@ export async function takeDvP (host, entry, { feeAsset, onTxid }) {
   const makerAid = r.maker_aid || r.makerAid
   const policyUrl = r.policy_server || r.policyServer
   const mine = await host.enclave(asset, policyUrl)
+  if (mine.policyX !== px) throw refusal('the enclave policy key disagrees with the verified asset')
   const makerEnclave = await policy.enclaveScript(makerAid, asset)
   const fee = big(await host.feeAtoms(feeAsset, TRADE_VBYTES))
   const owns = await host.walletOwns()
@@ -505,6 +506,7 @@ export async function takeGated (host, entry, { receive, feeAsset, onTxid }) {
   }
   const f = gatedFill(g, order.value, receive)
   const mine = await host.enclave(asset, g.policy_server || g.policyServer)
+  if (mine.policyX !== px) throw refusal('the enclave policy key disagrees with the verified asset')
   const fee = big(await host.feeAtoms(feeAsset, TRADE_VBYTES))
   const owns = await host.walletOwns()
   const same = feeAsset === assetB

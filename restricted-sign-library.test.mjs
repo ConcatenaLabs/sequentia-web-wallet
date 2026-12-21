@@ -1,3 +1,5 @@
+import { walletKey, asset, response, issuance } from './oamp-enclave-fixtures.mjs'
+import { oampDeriveEnclave } from './oamp-enclave.js'
 // The page selling a restricted asset into a maker's buy quote (takeDvP, maker-buys branch), signed
 // the way index.html signs it: makeRestrictedHost.signWallet -> psetOf -> the wallet library (Pset,
 // addDetails, Signer.sign, Wollet.finalize). Needs ./pkg (the SWK wasm build); skips without it,
@@ -31,8 +33,20 @@ async function wallet () {
   }
 }
 
-const R = 'aa'.repeat(32); const B = 'bb'.repeat(31) + '01'; const F = 'cc'.repeat(31) + '02'
-const PX = '9f'.repeat(32); const MINE = '5120' + 'e1'.repeat(32); const MAKER = '5120' + 'e2'.repeat(32)
+const R = asset.id; const B = 'bb'.repeat(31) + '01'; const F = 'cc'.repeat(31) + '02'
+const PX = asset.policy_pub; const MINE = response.script_pubkey
+const MAKER_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+const makerResp = (() => {
+  const leaf = '20' + MAKER_KEY + 'ad20' + PX + 'ac'
+  const body = response.transfer_control.slice(2)
+  for (const parity of ['c4', 'c5']) {
+    try {
+      const control = parity + body
+      return { transfer_leaf: leaf, transfer_control: control, script_pubkey: oampDeriveEnclave(leaf, control, MAKER_KEY).script, user_pubkey: MAKER_KEY }
+    } catch {}
+  }
+  throw new Error('could not build maker enclave')
+})()
 const MAKER_WIT = ['30' + '44'.repeat(70) + '01', '02' + '99'.repeat(32)]
 
 // The page's host over a scripted explorer and policy server; `late` coins are listed only from the
@@ -47,7 +61,7 @@ function setup (w, { makerCoin, late = [] }) {
   let reads = 0
   const cosigned = []
   const host = makeRestrictedHost({
-    policyBase: () => 'P', aid: () => 'aa11'.repeat(10),
+    oampXonly: () => walletKey, policyBase: () => 'P', aid: () => 'aa11'.repeat(10),
     utxos: () => { reads++; return Object.entries(coins).filter(([k, c]) => c.mine || (reads > 1 && late.includes(k))).map(([k, c]) => ({ txid: k.split(':')[0], vout: +k.split(':')[1], asset: c.asset, value: String(c.value), scriptPubkey: c.script, chain: 0, index: c.idx })) },
     keyOrigin: w.keyOrigin, sign: w.sign,
     enclaveSighash: () => '00'.repeat(32), signDigest: () => '11'.repeat(64),
@@ -56,14 +70,15 @@ function setup (w, { makerCoin, late = [] }) {
       let x
       if ((x = p.match(/\/outspend\//))) return { spent: false }
       if ((x = p.match(/^\/scripthash\/\w+\/utxo$/))) return Object.keys(coins).filter((k) => coins[k].script === MINE).map((k) => ({ txid: k.split(':')[0], vout: +k.split(':')[1] }))
+      if (p === `/tx/${asset.issue_txid}`) return issuance
       if ((x = p.match(/^\/tx\/(\w{64})$/))) { const vout = []; for (const [k, c] of Object.entries(coins)) if (k.startsWith(x[1])) vout[+k.split(':')[1]] = { value: Number(c.value), asset: c.asset, scriptpubkey: c.script }; return { vout } }
       throw new Error('no ' + p)
     },
     courier: async () => courier,
     fetchJson: async (url, init) => {
       const path = url.slice(1); const body = init && init.body ? JSON.parse(init.body) : null
-      if (path.startsWith('/v1/assets/')) return { enforcement: 'cosign', policy_pub: PX }
-      if (path.startsWith('/v1/users/')) return { script_pubkey: path.includes('aa11'.repeat(10)) ? MINE : MAKER, transfer_leaf: 'c0', transfer_control: 'c4' }
+      if (path.startsWith('/v1/assets/')) return { ...asset, enforcement: 'cosign' }
+      if (path.startsWith('/v1/users/')) return path.includes('aa11'.repeat(10)) ? { ...response, user_pubkey: walletKey } : makerResp
       if (path === '/v1/check') return { ok: true }
       if (path === '/v1/cosign') { cosigned.push(body); return { txid: m.readTx(body.tx).txid } }
       throw new Error('no ' + path)

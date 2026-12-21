@@ -1888,6 +1888,7 @@ import { initRewards, rewardSettings, setRewardSettings, scanRewards, runAutoCon
   conversions as rewardConversions, sliceForWholeHtlc, NATIVE_BTC as AC_BTC } from './rewards.js';
 import * as seqob from './seqob.js';
 import { restrictedEntries, approvalCard, takeDvP, takeGated, TRADE_VBYTES } from './restricted-trade.js';
+import { oampBuildEnclaveScript as buildEnclaveScript, verifyEnclave, verifyEnclaveAddress } from './oamp-enclave.js';
 import { makeRestrictedHost } from './restricted-host.js';
 import { nodeRejectText, shortfallText } from './node-reject.js';
 import { waitReasons } from './wait-reason.js';
@@ -5249,6 +5250,7 @@ function restrictedHost(){
     policyBase: restrictedPolicyBase,
     finality: userTradeFinality,
     aid: ()=> OAMP_AID,
+    oampXonly: ()=> OAMP_XONLY,
     utxos: ()=>{ const out = []; for(const u of wollet.utxos()){ try{ const sec = u.unblinded(); if(sec.isExplicit && !sec.isExplicit()) continue; const op = u.outpoint(), spk = u.scriptPubkey();
       out.push({ txid: op.txid().toString(), vout: op.vout(), asset: sec.asset().toString(), value: String(sec.value()), scriptPubkey: spk.toString(), chain: chainOf(u), index: u.wildcardIndex() }); }catch{} } return out; },
     keyOrigin: ()=>{
@@ -9705,10 +9707,14 @@ async function oampShowDepositAddr(){
   const out=$('recvOampAddr'); const id=$('recvOampAsset').value; if(!id){ out.textContent='—'; oampSetQr('recvOampAddrQr',''); return; }
   out.textContent='…'; oampSetQr('recvOampAddrQr','');
   try{ const j=await oampFetch('/v1/users/'+encodeURIComponent(OAMP_AID)+'/address?asset='+encodeURIComponent(id));
-    const addr=j.address||'(no address)'; out.textContent=addr;
+    const asset=await restrictedHost().policy().asset(id);
+    const e=verifyEnclave(j, OAMP_XONLY, asset);
+    verifyEnclaveAddress(j.address, e.script, a=>new Address(a).scriptPubkey().toString());
+    if($('recvOampAsset').value!==id) return;
+    const addr=j.address; out.textContent=addr;
     // WW-7: QR the bare deposit address (tb1 P2TR, or blech32 for an opt-in confidential asset).
     oampSetQr('recvOampAddrQr', j.address ? addr : ''); }
-  catch(e){ out.textContent='Unavailable: '+(e?.message??e); oampSetQr('recvOampAddrQr',''); }
+  catch(e){ if($('recvOampAsset').value!==id) return; out.textContent='Unavailable: '+(e?.message??e); oampSetQr('recvOampAddrQr',''); }
 }
 // Render a QR into an <img> from a bare string payload, or hide it when empty. stringToQr returns a
 // base64 data URI for a monochrome bitmap (image-rendering:pixelated scales it crisply).
@@ -10812,8 +10818,6 @@ async function oampResolvePrevouts(inputs){
   }));
   return prevouts;
 }
-// BIP341 NUMS internal key shared by every OpenAMP enclave taproot output (contract-v1 §4).
-const OAMP_NUMS_XONLY = '50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0';
 // Parse a non-negative integer amount (BigInt, safe JS integer, or base-10 digit string) strictly.
 function oampParseAtoms(v){
   if(typeof v==='bigint') return v>=0n ? v : null;
@@ -10831,70 +10835,8 @@ function oampExpectedConvertAtoms(assetId){
   }
   return 1n;
 }
-function oampTaggedHash(tag, ...chunks){
-  const th = sha256(new TextEncoder().encode(tag));
-  let len = th.length * 2; for(const c of chunks) len += c.length;
-  const buf = new Uint8Array(len);
-  buf.set(th, 0); buf.set(th, th.length);
-  let off = th.length * 2;
-  for(const c of chunks){ buf.set(c, off); off += c.length; }
-  return sha256(buf);
-}
-function oampBigBE(b){
-  let n = 0n; for(const x of b) n = (n << 8n) | BigInt(x); return n;
-}
-// Derive and authenticate an OpenAMP enclave output script locally from its transfer leaf,
-// control block, and expected holder x-only pubkey (NUMS internal key, leaf version 0xc4,
-// CheckSigPair(userX, policyX), optional 32-byte clawback sibling hash).
-function oampDeriveEnclave(leafHex, controlHex, expectedXonly){
-  const leaf = hexToBytes(String(leafHex || ''));
-  const cb = hexToBytes(String(controlHex || ''));
-  if(leaf.length!==68 || leaf[0]!==0x20 || leaf[33]!==0xad || leaf[34]!==0x20 || leaf[67]!==0xac)
-    throw new Error('enclave transfer leaf has an unexpected script layout');
-  const userX = bytesToHex(leaf.slice(1, 33));
-  if(userX!==String(expectedXonly || '').toLowerCase())
-    throw new Error('enclave transfer leaf does not commit to your enclave pubkey');
-  const policyX = bytesToHex(leaf.slice(35, 67));
-  if(cb.length!==33 && cb.length!==65) throw new Error('enclave control block has an unexpected length');
-  if((cb[0] & 0xfe)!==0xc4) throw new Error('enclave control block has an invalid leaf version');
-  const parity = cb[0] & 1;
-  const internal = cb.slice(1, 33);
-  if(bytesToHex(internal)!==OAMP_NUMS_XONLY) throw new Error('enclave control block does not use the NUMS internal key');
-  let root = oampTaggedHash('TapLeaf/elements', Uint8Array.of(0xc4, leaf.length), leaf);
-  let clawSibling = '';
-  if(cb.length===65){
-    const sib = cb.slice(33, 65);
-    clawSibling = bytesToHex(sib);
-    let cmp = 0; for(let i=0; i<32; i++){ if(root[i]!==sib[i]){ cmp = root[i] - sib[i]; break; } }
-    root = cmp<=0 ? oampTaggedHash('TapBranch/elements', root, sib) : oampTaggedHash('TapBranch/elements', sib, root);
-  }
-  const P = schnorr.utils.lift_x(oampBigBE(internal));
-  const tw = oampBigBE(oampTaggedHash('TapTweak/elements', internal, root));
-  if(tw<=0n || tw>=schnorr.Point.Fn.ORDER) throw new Error('enclave taproot tweak out of range');
-  const { x, y } = P.add(schnorr.Point.BASE.multiply(tw)).toAffine();
-  if(Number(y & 1n)!==parity) throw new Error('enclave control block parity disagrees with derived output key');
-  return { script: '5120' + x.toString(16).padStart(64, '0'), policyX, clawSibling };
-}
-// Derive a holder's enclave scriptPubKey locally from their x-only pubkey and the asset's
-// authenticated policy key and optional clawback sibling hash.
 function oampBuildEnclaveScript(userXonly, policyX, clawSibling){
-  const u = String(userXonly || '').toLowerCase();
-  const p = String(policyX || '').toLowerCase();
-  if(!/^[0-9a-f]{64}$/.test(u) || !/^[0-9a-f]{64}$/.test(p)) throw new Error('invalid enclave pubkey');
-  const leaf = hexToBytes('20' + u + 'ad20' + p + 'ac');
-  const internal = hexToBytes(OAMP_NUMS_XONLY);
-  let root = oampTaggedHash('TapLeaf/elements', Uint8Array.of(0xc4, leaf.length), leaf);
-  if(clawSibling){
-    const sib = hexToBytes(clawSibling);
-    if(sib.length!==32) throw new Error('invalid clawback sibling hash');
-    let cmp = 0; for(let i=0; i<32; i++){ if(root[i]!==sib[i]){ cmp = root[i] - sib[i]; break; } }
-    root = cmp<=0 ? oampTaggedHash('TapBranch/elements', root, sib) : oampTaggedHash('TapBranch/elements', sib, root);
-  }
-  const P = schnorr.utils.lift_x(oampBigBE(internal));
-  const tw = oampBigBE(oampTaggedHash('TapTweak/elements', internal, root));
-  if(tw<=0n || tw>=schnorr.Point.Fn.ORDER) throw new Error('enclave taproot tweak out of range');
-  const { x } = P.add(schnorr.Point.BASE.multiply(tw)).toAffine();
-  return '5120' + x.toString(16).padStart(64, '0');
+  return buildEnclaveScript(userXonly, policyX, clawSibling);
 }
 // Verify the decoded effects of an OpenAMP transfer draft before offering confirmation or signing:
 // every output must be explicit (no confidential or unreadable outputs), the restricted asset must
@@ -10974,10 +10916,7 @@ async function oampReviewBroadcast(assetId, recipientAid, atoms, onDone){
     // rather than trusting an unverified script_pubkey from the server.
     const addr=await oampFetch('/v1/users/'+encodeURIComponent(OAMP_AID)+'/address?asset='+encodeURIComponent(assetId));
     leaf=addr.transfer_leaf; control=addr.transfer_control;
-    if(!leaf || !control) throw new Error('enclave address is missing the transfer leaf/control');
-    myEnclave=oampDeriveEnclave(leaf, control, OAMP_XONLY);
-    if(addr.script_pubkey && String(addr.script_pubkey).toLowerCase()!==myEnclave.script)
-      throw new Error('enclave script_pubkey does not match locally derived enclave script');
+    myEnclave=verifyEnclave(addr, OAMP_XONLY, await restrictedHost().policy().asset(assetId));
     prevouts=await oampResolvePrevouts(probe.inputs||[]);
     const signIdx=new Set();
     for(const s of draft.to_sign){
