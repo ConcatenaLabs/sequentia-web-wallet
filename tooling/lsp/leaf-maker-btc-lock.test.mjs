@@ -10,7 +10,7 @@ import path from 'node:path'
 import { btcDesk } from './leaf-maker-btc.mjs'
 
 const HASH = 'ab'.repeat(32)
-function fakeNode () {
+function fakeNode (st = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'btcdesk-lock-'))
   const sock = path.join(dir, 'lightning-rpc')
   const srv = net.createServer((c) => {
@@ -19,6 +19,9 @@ function fakeNode () {
       buf += d
       let req; try { req = JSON.parse(buf) } catch { return }
       const result = req.method === 'listpeerchannels' ? { channels: [{ state: 'CHANNELD_NORMAL', spendable_msat: 400000000, receivable_msat: 300000000 }] }
+        : req.method === 'decode' ? { valid: true, amount_msat: 1000000, payment_hash: HASH, created_at: Math.floor(Date.now() / 1000), expiry: 7200 }
+        : req.method === 'getroute' ? { route: [{ amount_msat: 1000000, delay: 18 }] }
+        : req.method === 'listinvoices' ? { invoices: [{ payment_hash: HASH, status: st.paid ? 'paid' : 'unpaid', payment_preimage: st.paid ? 'cd'.repeat(32) : undefined }] }
         : req.method === 'invoice' ? { bolt11: 'lntb1fake', payment_hash: HASH, expires_at: Math.floor(Date.now() / 1000) + 3600 } : {}
       c.end(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }))
     })
@@ -66,3 +69,155 @@ test('a payment that never completes is offered again, and the next lock pays it
     assert.equal(desk.swaps.get(f.swap).state, 'locked')
   } finally { for (const no of hung) no(new Error('the test is over')); await first; n.close(); fs.rmSync(n.dir, { recursive: true, force: true }); fs.rmSync(store, { recursive: true, force: true }) }
 })
+
+async function limitedDesk (t, limits = {}) {
+  const st = {}, n = await fakeNode(st)
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'btcdesk-limits-'))
+  t.after(() => { n.close(); fs.rmSync(n.dir, { recursive: true, force: true }); fs.rmSync(store, { recursive: true, force: true }) })
+  const cfg = { store_dir: store, btc: { rpc: n.sock, ...limits, pairs: [{ give: X, want: 'BTC', rate_num: '1', rate_den: '1' }] } }
+  const cmd = async (name) => {
+    if (name === 'locks') { if (st.beforeRead) await st.beforeRead(); return [] }
+    if (name === 'lightning_payments') return st.paid ? { [HASH]: { state: 'paid' } } : {}
+    if (name === 'lightning_pay_quote') return { payment_hash: HASH, asset: X, amount: '1000' }
+    return {}
+  }
+  const options = { cfg, cmd, log: () => {}, liveRates: () => new Map() }
+  const d = await btcDesk(options)
+  const offer = (source = 'a', give = '1000', desk = d) => desk.route('POST', '/v1/btc/firm', { give_asset: X, want_asset: 'BTC', give }, async () => new Map([[X, st.spendable ?? 10000n]]), 0, source)
+  return { d, st, offer, options }
+}
+
+test('concurrent firm requests enforce source limits and persist their source', async (t) => {
+  const { d, offer, options } = await limitedDesk(t)
+  const replies = await Promise.all([offer(), offer(), offer()])
+  assert.deepEqual(replies.map((r) => r[0]), [200, 200, 429])
+  assert.match(replies[2][1].error, /source/)
+  assert.equal((await offer('b'))[0], 200)
+  const restored = await btcDesk(options)
+  assert.equal((await offer('a', '1000', restored))[0], 429)
+  await d.route('POST', '/v1/btc/release', { swap: replies[0][1].swap })
+  assert.equal((await offer())[0], 200)
+})
+
+test('total count and inventory share bound offers across sources', async (t) => {
+  const { offer } = await limitedDesk(t, { max_open_locks_total: 2 })
+  assert.equal((await offer('a'))[0], 200)
+  assert.equal((await offer('b'))[0], 200)
+  const refused = await offer('c')
+  assert.equal(refused[0], 429)
+  assert.match(refused[1].error, /total/)
+  const other = await limitedDesk(t)
+  assert.equal((await other.offer('a', '3000'))[0], 200)
+  assert.equal((await other.offer('b', '2000'))[0], 200)
+  const share = await other.offer('c')
+  assert.equal(share[0], 429)
+  assert.match(share[1].error, /inventory share/)
+})
+
+test('expiry and settlement release capacity while a live lock retains it', async (t) => {
+  const { d, st, offer } = await limitedDesk(t, { max_open_locks_per_source: 1 })
+  const first = (await offer())[1]
+  d.swaps.get(first.swap).expires = Date.now() - 1
+  const second = await offer()
+  assert.equal(second[0], 200)
+  assert.equal(d.swaps.get(first.swap).state, 'lapsed')
+  await d.route('POST', '/v1/btc/lock', { swap: second[1].swap, invoice: 'wallet-invoice' })
+  assert.equal(d.swaps.get(second[1].swap).state, 'locked')
+  d.swaps.get(second[1].swap).expires = Date.now() - 1
+  assert.equal((await offer())[0], 429, 'offer expiry does not release an outstanding lock')
+  st.paid = true
+  await d.tick()
+  assert.equal(d.swaps.get(second[1].swap).state, 'done')
+  assert.equal((await offer())[0], 200)
+})
+
+test('configured source and share limits apply without weakening the total bound', async (t) => {
+  const { offer } = await limitedDesk(t, { max_open_locks_per_source: 3, max_open_lock_share: 0.3 })
+  assert.equal((await offer())[0], 200)
+  assert.equal((await offer())[0], 200)
+  assert.equal((await offer())[0], 200)
+  assert.equal((await offer())[0], 429)
+  assert.match((await offer('b'))[1].error, /inventory share/)
+})
+
+test('invalid lock limits are rejected at startup', async () => {
+  const { checkBtcConfig } = await import('./leaf-maker-btc.mjs')
+  for (const limits of [{ max_open_locks_per_source: 0 }, { max_open_locks_total: 1.5 }, { max_open_lock_share: 1 }, { max_open_lock_share: -0.1 }, { max_open_lock_share: NaN }]) {
+    assert.throws(() => checkBtcConfig({ rpc: '/unused', ...limits }), /btc.max_open/)
+  }
+})
+
+
+test('a released offer stays released when a pending library read completes', async (t) => {
+  const { d, st, offer } = await limitedDesk(t, { max_open_locks_total: 1 })
+  const first = (await offer())[1]
+  st.beforeRead = () => d.route('POST', '/v1/btc/release', { swap: first.swap })
+  const answer = await d.route('POST', '/v1/btc/lock', { swap: first.swap, invoice: 'wallet-invoice' })
+  assert.equal(answer[0], 409)
+  assert.equal(d.swaps.get(first.swap).state, 'released')
+  assert.equal((await offer())[0], 200)
+})
+
+test('quotes and firm share one allowance as offered coins become locked and claiming', async (t) => {
+  const { d, st, offer, options } = await limitedDesk(t)
+  options.cfg.btc.pairs[0].min_give = '100'
+  options.cfg.btc.pairs[0].ladder = { levels: 4, step_bps: 25 }
+  const depth = (margin = 0) => {
+    const quotes = d.quotes(new Map([[X, st.spendable ?? 10000n]]), margin)
+    return quotes.reduce((n, q) => BigInt(q.max_give) > n ? BigInt(q.max_give) : n, 0n)
+  }
+  assert.equal(depth(), 5000n)
+  const first = (await offer('a', '3000'))[1]
+  assert.equal(depth(), 2000n, 'offered counted once')
+  const s = d.swaps.get(first.swap)
+  s.state = 'locking'
+  assert.equal(depth(), 2000n, 'locking is still in spendable')
+  st.spendable = 7000n
+  for (const state of ['locked', 'claiming']) {
+    s.state = state
+    assert.equal(depth(), 2000n, state + ' restored to inventory base')
+    assert.equal(depth({ [X]: '1000' }), 1500n, 'margin deducted before share')
+    assert.equal((await offer('b', '2001'))[0], 429)
+  }
+  assert.equal((await offer('b', '1950'))[0], 200)
+  assert.equal(depth(), 0n, 'remaining 50 below minimum drops pair')
+})
+
+test('a slow BTC-to-asset receive does not queue asset-to-BTC admission', async (t) => {
+  const { options } = await limitedDesk(t)
+  options.cfg.btc.pairs.push({ give: 'BTC', want: X, rate_num: '1', rate_den: '1' })
+  let entered, resume
+  const started = new Promise((resolve) => { entered = resolve })
+  const gate = new Promise((resolve) => { resume = resolve })
+  options.cmd = async (name) => {
+    if (name === 'lightning_receive') { entered(); await gate; return { invoice: 'operator-invoice' } }
+    return {}
+  }
+  const d = await btcDesk(options)
+  const holdings = async () => new Map([[X, 10000n]])
+  const slow = d.route('POST', '/v1/btc/firm', { give_asset: 'BTC', want_asset: X, give: '1000', invoice: 'wallet' }, holdings, 0)
+  await started
+  let timer
+  try {
+    const fast = d.route('POST', '/v1/btc/firm', { give_asset: X, want_asset: 'BTC', give: '1000' }, holdings, 0)
+    const answer = await Promise.race([fast, new Promise((resolve) => { timer = setTimeout(() => resolve([408]), 2000) })])
+    assert.equal(answer[0], 200)
+  } finally { clearTimeout(timer); resume(); await slow }
+})
+
+for (const state of ['locking', 'locked', 'released', 'lapsed', 'offered']) {
+  test(`lock rechecks ${state} after a concurrent library read`, async (t) => {
+    const { d, st, offer } = await limitedDesk(t)
+    const first = (await offer())[1]
+    const s = d.swaps.get(first.swap)
+    st.beforeRead = () => { s.state = state; s.leg = 'htlc-1'; s.expires = Date.now() - 1 }
+    const answer = await d.route('POST', '/v1/btc/lock', { swap: first.swap, invoice: 'wallet' })
+    if (state === 'locking' || state === 'locked') {
+      assert.deepEqual(answer, [200, { swap: first.swap, state, leg: 'htlc-1' }])
+    } else {
+      assert.equal(answer[0], 409)
+      assert.equal(s.state, state)
+      assert.equal((await d.route('POST', '/v1/btc/lock', { swap: first.swap, invoice: 'wallet' }))[0], 409)
+    }
+  })
+}

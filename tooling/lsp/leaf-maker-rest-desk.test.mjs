@@ -148,3 +148,40 @@ test('a pass refreshes the order stuck at the limit instead of asking for a canc
     assert.ok(logs.some((l) => l.includes('lost') && l.includes('c1old')), 'the exit coin is logged')
   } finally { globalThis.fetch = realFetch }
 })
+
+for (const refreshKeeps of [true, false]) {
+  test(`an exhausted order ${refreshKeeps ? 'refreshes with its level intact' : 'cancels and re-rests its level immediately'}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rest-exhausted-'))
+    writeFileSync(join(dir, 'rest-orders.json'), JSON.stringify([{ slot: `${G}:${W}#0`, rested_by: 'r0', order: 'o0', offer_id: 'f0', amount: '1000', rate_num: '1', rate_den: '1', at: Math.floor(Date.now() / 1000) }]))
+    const calls = []
+    const cmd = async (name, args) => {
+      calls.push([name, args])
+      if (name === 'info') return { server: 'http://op', operator: 'k', server_info: { fills: { refresh_keeps_order: refreshKeeps } } }
+      if (name === 'order_resting') return { orders: [{ rested_by: 'r0', order: 'o0', state: 'published' }], others: [{ order: 'o0', state: 'exhausted', hops: 0, value: '800', coin: 'c0', asset: G, terms: { asset_b: W, rate_num: '1', rate_den: '1', min_lot: '10', expiry: 9e9 } }] }
+      if (name === 'order_cancel_resting_quote') return { coin: 'c0', gets: { amount: '790' } }
+      if (name === 'order_refresh_resting_quote') return { coin: 'c0', fee: { amount: '0' } }
+      if (name === 'order_rest') return { order: 'r1' }
+      return {}
+    }
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (url) => new Response(JSON.stringify(String(url).includes('/ticker') ? { best_bid: 0 } : { offers: [] }))
+    try {
+      const cfg = { store_dir: dir, rest: { relay: 'http://relay', interval_seconds: 0, pairs: [{ give: G, want: W, rate_num: '1', rate_den: '1', ladder: { levels: 1, first: '1000' } }] } }
+      const desk = await restDesk({ cfg, cmd, log: () => {}, liveRates: () => new Map(), spendable: async () => new Map([[G, 10000n]]) })
+      await desk.tick()
+      const names = calls.map(([name]) => name)
+      if (refreshKeeps) {
+        assert.ok(names.includes('order_refresh_resting'))
+        assert.equal(calls.find(([name]) => name === 'order_refresh_resting')[1].shown.coin, 'c0')
+        assert.ok(!names.includes('order_cancel_resting'))
+        assert.ok(!names.includes('order_rest'))
+        assert.equal(desk.records()[0].done, undefined)
+      } else {
+        assert.ok(!names.includes('order_refresh_resting'))
+        assert.ok(names.includes('order_cancel_resting'))
+        assert.equal(calls.find(([name]) => name === 'order_rest')[1].amount, '1000')
+        assert.equal(desk.records()[0].done, 'repriced')
+      }
+    } finally { globalThis.fetch = realFetch }
+  })
+}

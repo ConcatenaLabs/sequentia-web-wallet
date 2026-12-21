@@ -631,6 +631,20 @@ satoshis.
 }
 ```
 
+Unpaid asset purchases are bounded from the firm offer onward by `btc.max_open_locks_per_source`
+(default 2), `btc.max_open_locks_total` (default 32), and `btc.max_open_lock_share` (default 0.5).
+The share bounds each asset's total open reservations against its spendable balance plus locked
+and claiming amounts, less its fee margin (offered and locking amounts are already in spendable).
+It must be greater than zero and less than one. Counts must be positive integers. Quotes use the
+same remaining share allowance and omit pairs whose allowance is below the minimum size.
+The source is the transport peer's IPv4 /24 or IPv6 /48, including mapped IPv4 addresses;
+only loopback sockets trust the last comma-separated `X-Forwarded-For` entry, matching
+the Lightning address service. Earlier entries are ignored. Non-loopback sockets ignore
+forwarded headers. A local reverse proxy must append the client's address. Sources persist with
+swaps across restarts. Limits return HTTP 429 with a reason. Settlement, confirmed refunds,
+released offers and expired offers free capacity; an outstanding lock retains its slot until
+settlement or a confirmed refund, even after its original offer expires.
+
 The maker's Bitcoin invoices run `invoice_seconds` (four hours by default) and are made under a
 preimage the desk draws and keeps with the swap. A wallet pays only once the asset it receives
 is final, after Bitcoin blocks, which can take longer than that. The wallet then asks for

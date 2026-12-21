@@ -118,6 +118,10 @@ export function mayPayUnfinal (b, swaps, s, now) {
 export function checkBtcConfig (b) {
   if (!b) return null
   if (!b.rpc) throw new Error('the BTC desk names no node socket (btc.rpc)')
+  for (const key of ['max_open_locks_per_source', 'max_open_locks_total']) {
+    if (b[key] != null && (!Number.isSafeInteger(b[key]) || b[key] < 1)) throw new Error(`btc.${key} must be a positive integer`)
+  }
+  if (b.max_open_lock_share != null && !(Number.isFinite(b.max_open_lock_share) && b.max_open_lock_share > 0 && b.max_open_lock_share < 1)) throw new Error('btc.max_open_lock_share must be between 0 and 1')
   for (const p of b.pairs || []) {
     if (!((p.give === 'BTC' && HEX.test(p.want)) || (p.want === 'BTC' && HEX.test(p.give)))) throw new Error('a BTC pair names BTC and one asset id')
     if (!p.price && !(big(p.rate_num) > 0n && big(p.rate_den) > 0n)) throw new Error('a BTC pair\'s rate is two positive integers, or "price": true')
@@ -199,6 +203,19 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     return out
   }
 
+  // Locked coins have left spendable; offered and locking coins are still in it.
+  function remainingLockShare (asset, spendable, margin) {
+    let held = 0n, lockedOut = 0n
+    for (const s of swaps.values()) {
+      if (s.want_asset !== 'BTC' || s.give_asset !== asset || !OPEN.has(s.state)) continue
+      held += big(s.give)
+      if (s.state === 'locked' || s.state === 'claiming') lockedOut += big(s.give)
+    }
+    const inventory = (spendable.get(asset) || 0n) + lockedOut - big(perAsset(margin, asset, 0))
+    const share = BigInt(Math.floor((b.max_open_lock_share ?? 0.5) * 1000000))
+    return inventory * share / 1000000n - held
+  }
+
   // A pair's ladder now (leaf-maker-ladder.mjs): what the desk can give of it, in slices.
   function slicesFor (p0, spendable, margin, held = reserved()) {
     const p = pairOf(p0.give, p0.want)
@@ -223,6 +240,10 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
       const fits = room > 0n ? room * wDen / wNum : 0n
       if (fits < have) have = fits
     }
+    if (p.want === 'BTC') {
+      const remaining = remainingLockShare(p.give, spendable, margin)
+      if (remaining < have) have = remaining
+    }
     const min = big(p.min_give || 1)
     const slices = slicesOf(p, have, min, lad)
     return slices.length ? { slices, min, pair: p } : null
@@ -237,11 +258,27 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     return out
   }
 
-  async function firm (body, spendable, margin) {
+  async function firm (body, spendable, margin, source) {
     const p0 = (b.pairs || []).find((x) => x.give === body.give_asset && x.want === body.want_asset)
     const p = p0 ? pairOf(p0.give, p0.want) : null
     if (!p) return [404, { error: 'the maker quotes no such pair' }]
     const give = big(body.give)
+    // Offers reserve capacity before a buyer asks for a lock. Count locked coins too,
+    // until settlement or a confirmed refund releases them.
+    if (p.want === 'BTC') {
+      let expired = false
+      for (const s of swaps.values()) {
+        if (s.want_asset === 'BTC' && s.state === 'offered' && Date.now() > s.expires) {
+          s.state = 'lapsed'; expired = true
+          node.cancelInvoice(s.hash).catch(() => {})
+        }
+      }
+      if (expired) save()
+      const open = [...swaps.values()].filter((s) => s.want_asset === 'BTC' && OPEN.has(s.state))
+      if (open.filter((s) => (s.source || 'unknown') === source).length >= (b.max_open_locks_per_source ?? 2)) return [429, { error: 'unpaid lock limit reached for this source' }]
+      if (open.length >= (b.max_open_locks_total ?? 32)) return [429, { error: 'total unpaid lock limit reached' }]
+      if (give > remainingLockShare(p.give, spendable, margin)) return [429, { error: 'unpaid locks would exceed the desk inventory share' }]
+    }
     const sl = slicesFor(p0, spendable, margin)
     const w = sl && give >= sl.min ? walkWant(sl.slices, give) : null
     if (!w) return [409, { error: 'the maker does not hold that much now', quote: sl ? ladderQuotes(p0.give, p0.want, sl.slices, sl.min).pop() : null }]
@@ -272,7 +309,7 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     const ownPreimage = randomBytes(32).toString('hex')
     const inv = await node.invoice({ sats: want, description: 'trade', expiry: b.invoice_seconds ?? INVOICE_SECONDS, preimage: ownPreimage })
     const s = { swap: id, give_asset: p.give, want_asset: 'BTC', give: String(give), want: String(want), hash: inv.payment_hash, invoice_btc: inv.invoice, own_preimage: ownPreimage,
-      state: 'offered', at: Date.now(), expires: Date.now() + ttl * 1000 }
+      source, state: 'offered', at: Date.now(), expires: Date.now() + ttl * 1000 }
     swaps.set(id, s); save()
     log('btc firm', id, 'gives', String(give), p.give.slice(0, 8), 'for', String(want), 'sat')
     return [200, { swap: id, invoice: inv.invoice, give: String(give), want: String(want), expires_at: Math.floor(s.expires / 1000),
@@ -300,12 +337,15 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     // A payment begun and not recorded within LOCKING_SECONDS is offered again (tick), and a lock
     // asked while one is under way answers its state: the swap is paid once.
     if (s.state === 'locking' && Date.now() - (s.locking_at || 0) > lockingMs && await mayOfferAgain(s)) { s.state = 'offered'; s.leg = null }
+    if (s.state === 'released' || s.state === 'lapsed') return [409, { error: 'the offer is no longer available', state: s.state }]
     if (s.state !== 'offered') return [200, { swap: s.swap, state: s.state, leg: s.leg || null }]
     if (Date.now() > s.expires) return [409, { error: 'the offer lapsed' }]
     // Each leg only while nothing of the other stands under the hash, read from the library now: a
     // payment through the operator left standing by an attempt that got no answer, or a lock, is
     // the swap's leg already.
     const h = await heldUnder(s.hash)
+    if (s.state === 'locking' || s.state === 'locked') return [200, { swap: s.swap, state: s.state, leg: s.leg || null }]
+    if (s.state !== 'offered' || Date.now() > s.expires) return [409, { error: 'the offer is no longer available', state: s.state }]
     if (!h.ok) return [503, { error: 'the desk cannot read its library now; ask again', swap: s.swap, state: s.state }]
     if (h.lock && h.lock.state !== 'refused') { s.state = h.lock.state === 'locking' ? 'locking' : 'locked'; s.leg = 'htlc-2'; s.locking_at = Date.now(); save(); return [200, { swap: s.swap, state: s.state, leg: s.leg }] }
     if (h.pay && h.pay.state !== 'returned') { s.state = 'locked'; s.leg = 'htlc-1'; save(); return [200, { swap: s.swap, state: s.state, leg: s.leg }] }
@@ -320,6 +360,8 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     // never completes (no coin free to spend it) cannot leave the swap 'locked' and unpaid.
     // Each attempt carries its own token: a call that returns or fails after a later attempt took
     // over changes nothing.
+    if (s.state === 'locking' || s.state === 'locked') return [200, { swap: s.swap, state: s.state, leg: s.leg || null }]
+    if (s.state !== 'offered' || Date.now() > s.expires) return [409, { error: 'the offer is no longer available', state: s.state }]
     const attempt = Date.now() + ':' + Math.random().toString(16).slice(2, 8)
     s.state = 'locking'; s.locking_at = Date.now(); s.attempt = attempt; s.invoice_x = body.invoice; s.leg = 'htlc-1'; save()
     const mine = () => s.attempt === attempt && s.state === 'locking'
@@ -595,10 +637,16 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     }
   }
 
-  const route = async (method, p, body, spendable, margin) => {
+  let firmTurn = Promise.resolve()
+  const route = async (method, p, body, spendable, margin, source = 'unknown') => {
     if (method === 'GET' && p.startsWith('/v1/btc/swap/')) { const s = swaps.get(p.slice('/v1/btc/swap/'.length)); return [s ? 200 : 404, s ? { swap: s.swap, state: s.state } : { error: 'no such swap' }] }
     if (method !== 'POST') return null
-    if (p === '/v1/btc/firm') return firm(body, await spendable(), margin)
+    if (p === '/v1/btc/firm') {
+      if (body.want_asset !== 'BTC') return firm(body, await spendable(), margin, source)
+      const next = firmTurn.then(async () => firm(body, await spendable(), margin, source))
+      firmTurn = next.catch(() => {})
+      return next
+    }
     if (p === '/v1/btc/lock') return lock(body)
     if (p === '/v1/btc/release') return release(body)
     if (p === '/v1/btc/invoice') return reinvoice(body)
