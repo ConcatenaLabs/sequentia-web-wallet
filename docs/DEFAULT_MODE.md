@@ -411,7 +411,9 @@ its own view: the address, New address, Show blinded address, Show xpub, and the
   most <amount + fee> <TICKER>". Once the money is in, the payment is priced and goes only within
   that; if it would cost more, nothing is sent and the review is shown again with the fee as it is
   now, under "The fee changed while your money was moved in, so nothing was sent. Here it is with
-  the fee now." A payment to an address that needs both goes the same way: "It arrives within <N>
+  the fee now." The same bound holds where the payment is signed: the leaf library's `send` is
+  given what is left of it after the move's fee (`max_fee`), and signs nothing above that. A
+  payment to an address that needs both goes the same way: "It arrives within <N>
   minutes. Keep this page open meanwhile.", N the move in and the payment together, and the
   settlement first only when part of what pays is still on its way. The wallet
   waits for the money to be in a block for the N minutes it said and no longer; past them nothing
@@ -484,6 +486,10 @@ its own view: the address, New address, Show blinded address, Show xpub, and the
   **Send**. Asked for more than can go once the fee is out, the review is for the most, with "The
   fee comes out of your <TICKER>, so this is the most you can send."; refused for want of the fee
   after the wait, Send becomes **Send <most> <TICKER>**, reviewed again before anything is signed.
+  The payment is never signed at a fee above the one on its review (`send`'s `max_fee`), a page
+  closed meanwhile or not: when the fee has gone up, nothing is sent and the review is shown again
+  under "The fee went up, so nothing was sent. Here it is with the fee now." A review that shows no
+  figure (the payment settles first) sets no bound.
 - When what is sent waits only for the next settlement (the wallet's own upkeep is moving the
   asset in it, or coins must be settled first, such as a payment received that is still
   arriving), the review goes on with "Goes through within about <N> minutes" in place of "It

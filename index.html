@@ -3168,7 +3168,8 @@ async function treeQuoteFor(addr, atoms, hex){
 // fees can be, as its review showed): what the wallet holds of the asset on the chain is moved in,
 // for as long as the words say and no longer and until it is final, and the payment is quoted once
 // it is in. -> { late } when nothing was moved in in that time, { refused } when the network would
-// not take it in (`tooSmall`: it is no more than the network fee), else { within, q }: `within` when the move's fee and the quote's fit the bound.
+// not take it in (`tooSmall`: it is no more than the network fee), else { within, q, maxFee }: `within` when the move's fee and the quote's fit the bound,
+// `maxFee` then what the bound leaves for the payment's fee once the move's is taken (null otherwise).
 // `since`: a move made since then counts as this one's (its fee too); `from`: when its time starts.
 async function movedInWithin(rec, since, from = since){
   const atoms = BigInt(rec.atoms), bound = BigInt(rec.bound || 0), address = rec.kind === 'address', tag = address ? '[offboard]' : '[send]';
@@ -3188,7 +3189,8 @@ async function movedInWithin(rec, since, from = since){
   if(switched()) return { switched: true };
   const movedFee = BigInt(leavesApi.movedFees ? leavesApi.movedFees(rec.asset, since) : 0n);
   console.log(tag, 'moved in; fees: move', String(movedFee), 'payment', String(paid), 'shown at most', String(bound));
-  return { within: paid != null && paid + movedFee <= bound, q };
+  const within = paid != null && paid + movedFee <= bound;
+  return { within, q, maxFee: within ? bound - movedFee : null };
 }
 // The one wait of a trade paid with money moved in first, in minutes: the move and the settlement
 // of what is on its way run at once (user-trade.js advanceSettling), so the longer of the two.
@@ -3274,7 +3276,7 @@ async function treeSendReview(r, onDone, note){
   ok.onclick=async()=>{
     ok.disabled=true;
     const rec = { id: 'code-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), kind: 'code', asset: r.asset, atoms: String(atoms), to: r.addr.trim(), at: Date.now(),
-        state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : {}) };
+        state: bring ? 'moving' : 'asking', ...(bring ? { bound: String(bound) } : fee != null ? { maxFee: String(fee) } : {}) };
     rec.wallet = walletTag();
     if(!_livePendingIds.has(rec.wallet)) _livePendingIds.set(rec.wallet, new Set());
     _livePendingIds.get(rec.wallet).add(rec.id);
@@ -3283,6 +3285,14 @@ async function treeSendReview(r, onDone, note){
     // Another wallet opened while it was being written down: nothing is asked of that one.
     if(walletTag() !== rec.wallet){ await sendPaused(rec); m.remove(); return; }
     ok.disabled=true; st.className='status'; st.innerHTML='<span class="spin"></span>' + DEFAULT_WORDS.sending;
+    // Nothing was sent and the fee is not what was shown: no row, and the payment is shown again
+    // with its fee now (the money is in, so its quote is exact), to be confirmed or not.
+    const reviewAgain = async (words)=>{
+      try{ dropAsked(localStorage, rec.wallet, rec.id); }catch{}
+      if(walletTag() !== rec.wallet){ m.remove(); return; }
+      try{ await treeSendReview({ ...r, bringIn: false }, onDone, words); m.remove(); }
+      catch(err){ st.className='status err'; st.textContent=String(err?.message??err); ok.classList.add('hide'); }
+    };
     const t0=performance.now();
     try{
       // While it is moved in, the one wait counted down (bringBy); while a channel's side is set free
@@ -3313,19 +3323,17 @@ async function treeSendReview(r, onDone, note){
         if(got.late){ await stopped(DEFAULT_WORDS.bringLate); return; }
         if(got.refused){ await stopped(got.tooSmall ? DEFAULT_WORDS.bringTooSmall(m0.ticker) : DEFAULT_WORDS.bringRefused); return; }
         if(!got.within){
-          // The fee is not what was shown: nothing is sent, and the payment is shown again with its
-          // fee now (the money is in, so its quote is exact), to be confirmed or not.
-          clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} try{ dropAsked(localStorage, rec.wallet, rec.id); }catch{} await sendEnded(rec);
-          if(walletTag() !== rec.wallet){ m.remove(); return; }
-          try{ await treeSendReview({ ...r, bringIn: false }, onDone, DEFAULT_WORDS.feeMoved); m.remove(); }
-          catch(err){ st.className='status err'; st.textContent=String(err?.message??err); ok.classList.add('hide'); }
+          clearInterval(tell); try{ leavesApi.holdReads(0); }catch{} await sendEnded(rec);
+          await reviewAgain(DEFAULT_WORDS.feeMoved);
           return;
         }
+        // What the bound leaves for the payment's fee, held to where the payment is signed.
+        rec.maxFee = String(got.maxFee);
       }
       // Its row says Sent before the record of its wait is dropped.
       let paused = false;
       try{
-        await leavesApi.payCode(r.addr.trim(), atoms, r.asset, sendStage(rec));
+        await leavesApi.payCode(r.addr.trim(), atoms, r.asset, sendStage(rec), { maxFee: rec.maxFee });
         try{ if(!noteSent(localStorage, rec.wallet, { asset: r.asset, atoms, pay: rec.id })) console.warn('[history] payment not written down:', rec.id); }catch{}
       }
       catch(e){ paused = e?.kind === 'wallet_changed'; throw e; }
@@ -3337,6 +3345,8 @@ async function treeSendReview(r, onDone, note){
       if(onDone) onDone(); renderBalance();
     }catch(e){
       if(e?.kind === 'wallet_changed'){ m.remove(); return; }
+      // The library would not sign it at the fee it takes now.
+      if(e?.code === 'fee_over'){ await reviewAgain(bring ? DEFAULT_WORDS.feeMoved : DEFAULT_WORDS.feeRose); return; }
       sendNotMade(rec, e);
       st.className='status err'; st.textContent = shortWords(e, atoms, r.asset, m0); ok.disabled=false;
       // Refused for want of the fee (closing the channel costs the round's fee too): the
@@ -3582,6 +3592,9 @@ async function resumeSends(){
     console.log('[send] made after the page was closed while it waited:', rec.kind, String(rec.asset).slice(0, 8), rec.atoms);
     sendRow(rec);
     try{
+      // A bound written down that is no count of atoms bounds nothing: not asked, and nothing moved in.
+      const noCount = (v)=> v != null && !/^\d+$/.test(String(v));
+      if(rec.kind === 'code' && (noCount(rec.bound) || noCount(rec.maxFee))) throw Object.assign(new Error('the fee bound written down cannot be read'), { kind: 'refused' });
       // Closed while its money was moved in: moved in now (a move made meanwhile counts), and made
       // only within the fee bound its review showed; otherwise nothing is sent, said once on Balance.
       if(rec.state === 'moving'){
@@ -3589,9 +3602,19 @@ async function resumeSends(){
         still();
         if(!got.within) throw new Error(got.late ? 'not moved in' : got.refused ? 'moving in refused' : 'the fee is past the one shown');
         if(rec.kind === 'address') rec.shown = got.q;
+        else rec.maxFee = String(got.maxFee);
       }
       if(rec.kind === 'code'){
-        await leavesApi.payCode(rec.to, atoms, rec.asset, stage);
+        // The most its fee may be, as written down. A record of a payment moved in that has only its
+        // bound is held to what the bound leaves once the moves' fees are taken.
+        let maxFee = rec.maxFee;
+        if(maxFee == null && rec.bound != null){
+          const left = BigInt(rec.bound) - BigInt(leavesApi.movedFees ? leavesApi.movedFees(rec.asset, Number(rec.at) || 0) : 0n);
+          // The moves took more than was shown: nothing is left that the payment's fee could fit.
+          if(left < 0n) throw Object.assign(new Error('the fee is past the one shown'), { kind: 'refused' });
+          maxFee = left;
+        }
+        await leavesApi.payCode(rec.to, atoms, rec.asset, stage, { maxFee });
         if(!noteSent(localStorage, tag, { asset: rec.asset, atoms, pay: rec.id })) console.warn('[history] payment not written down:', rec.id);
       } else {
         const before = await offboardIds();
