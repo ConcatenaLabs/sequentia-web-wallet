@@ -69,10 +69,9 @@ test('an offer with no local record stays in view through a relay fault, and the
 test('a relay that never answers does not hold the list back', async (t) => {
   reset([record])
   relay = () => new Promise(() => {})
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const done = SW.renderMyOrders()
-  t.mock.timers.tick(10_000)
-  await done
+  SW.setRelayWait(20)
+  t.after(() => { SW.setRelayWait(10_000); relay = async () => { throw new TypeError('fetch failed') } })
+  await SW.renderMyOrders()
   assert.match(host.innerHTML, /listing not checked/)
 })
 

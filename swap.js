@@ -663,7 +663,11 @@ function normMarket(m){
 // init / render
 // ---------------------------------------------------------------------------
 export function initSwap(ctx){
-  if (!C || C.signer !== ctx.signer){ _lostHadSpends = false; _lostScanAt = 0; _lastListed = []; PLACED = []; _placedLoaded = false; }
+  if (!C || C.signer !== ctx.signer){
+    _signerGen++;   // whatever is still in flight was asked for the previous signer: it is dropped
+    _lostHadSpends = false; _lostScanAt = 0; _lostScanning = false; _lostAsked = false; _lostLocks = [];
+    _lastListed = []; PLACED = []; _placedLoaded = false;
+  }
   C = ctx;
   X = ctx.xroute || null;     // cross-chain bridge wired in index.html (see initSwapTab)
   L = ctx.ln || null;         // Lightning (LSP) bridge wired in index.html (see initSwapTab)
@@ -6827,19 +6831,48 @@ let PLACED = [];           // this wallet's covenant orders (persisted for cance
 const PLACED_KEY = 'seqobCovenantOrders.v1';
 
 let _placedLoaded = false;
-function readPlaced(){ try { return JSON.parse(localStorage.getItem(PLACED_KEY) || '[]') || []; } catch { return []; } }
-function loadPlaced(){ PLACED = readPlaced(); _placedLoaded = true; }
+// -> { ok: true, list } for a read that says what is stored (nothing stored is an empty list), or
+// { ok: false } when storage cannot be read or holds something that is not a list.
+function _validPlacedRec(r){
+  if (!r || typeof r !== 'object' || typeof r.offerId !== 'string' || !r.offerId) return false;
+  for (const k of ['sellAtoms', 'recvAtoms', 'restAtoms']){
+    if (r[k] !== undefined && r[k] !== null && !/^\d+$/.test(String(r[k]))) return false;
+  }
+  return true;
+}
+function readPlaced(){
+  try {
+    const text = localStorage.getItem(PLACED_KEY);
+    if (!text) return { ok: true, list: [] };
+    const list = JSON.parse(text);
+    if (!Array.isArray(list)) return { ok: false };
+    return { ok: true, list: list.filter(_validPlacedRec) };
+  } catch { return { ok: false }; }
+}
+function loadPlaced(){
+  const read = readPlaced();
+  if (read.ok) PLACED = read.list;
+  _placedLoaded = read.ok;
+}
 // The stored records, read once, before anything reads or writes PLACED: the first sync of a wallet
 // open looks for lost orders before resumeCovenantOrders runs, and a save of an unread list would
 // drop every record it does not hold. Records already in memory are kept, and the objects are never
-// replaced afterwards: a placement or a restore in flight holds them.
+// replaced afterwards: a placement or a restore in flight holds them. After a failed read the list
+// is not loaded: the next call reads again.
 function ensurePlaced(){
   if (_placedLoaded) return;
-  const stored = readPlaced(), have = new Set(stored.map(r => r.offerId));
-  PLACED = stored.concat(PLACED.filter(r => !have.has(r.offerId)));
+  const read = readPlaced();
+  if (!read.ok) return;
+  const have = new Set(read.list.map(r => r.offerId));
+  PLACED = read.list.concat(PLACED.filter(r => !have.has(r.offerId)));
   _placedLoaded = true;
 }
-function savePlaced(){ ensurePlaced(); try { localStorage.setItem(PLACED_KEY, JSON.stringify(PLACED)); } catch {} }
+// -> whether the list was written. Never over records that could not be read.
+function savePlaced(){
+  ensurePlaced();
+  if (!_placedLoaded || !readPlaced().ok) return false;
+  try { localStorage.setItem(PLACED_KEY, JSON.stringify(PLACED)); return true; } catch { return false; }
+}
 function nextMakerIndex(){
   ensurePlaced();
   // Archived orders count too: an order filled or taken back keeps its key, and a payout is never shared.
@@ -6950,6 +6983,10 @@ async function placeCovenant(pay, receive, payAtoms, recvAtoms, onStatus, opts){
   // rest and only the expiry refund gets it back. Refuse while it still costs nothing.
   if (!leafProductFits(payAtoms, rateNum, rateDen))
     throw new Error('This amount and price cannot be expressed as a covenant order — the on-chain fill arithmetic would overflow. Adjust the amount slightly (a rounder number needs a smaller rate) and try again.');
+  // The record below is the only copy of the order's terms: with the stored records unreadable it
+  // cannot be saved, and the next payout key is unknown.
+  ensurePlaced();
+  if (!_placedLoaded) throw new Error('This wallet’s saved orders cannot be read, so a new order could not be saved. Nothing was sent: reload the page and try again.');
   const idx = nextMakerIndex();
   const payout = makerPayout(C.signer, C.network, idx);   // { program, spkHex, address, internalKey, descriptor }
   ensureCompanion();                                      // so this wallet SEES the credit it is paid
@@ -10580,8 +10617,10 @@ function confirmDelist(rec, ls){
     if (back){ back.textContent = 'Keep it'; back.onclick = () => { m.remove(); resolve(false); }; }
   });
 }
-const RELAY_WAIT_MS = 10_000;   // a relay that has not answered by now is taken as unreachable
+let relayWaitMs = 10_000;   // a relay that has not answered by now is taken as unreachable
 let _lastListed = [];           // the offers the relay listed when it last answered
+let _signerGen = 0;             // moves on with each change of signer
+let _renderSeq = 0;             // moves on with each render of Your resting orders
 function withTimeout(promise, ms){
   let timer;
   return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms); })])
@@ -10589,6 +10628,9 @@ function withTimeout(promise, ms){
 }
 async function renderMyOrders(){
   const host = C.$('swMyOrders'); if (!host) return;
+  const gen = _signerGen, seq = ++_renderSeq;
+  // Asked after every await: an answer for another signer, or for a render since replaced, is dropped.
+  const stale = () => gen !== _signerGen || seq !== _renderSeq;
   if (XMAKE) return renderXMake();   // a live wallet cross offer owns this panel
   ensurePlaced();
 
@@ -10599,8 +10641,16 @@ async function renderMyOrders(){
   // The relay only says what is listed. Without its answer the orders this wallet knows are still
   // shown, and lost ones still looked for; offers it listed before with no record here stay in view,
   // so a passing fault does not make them vanish.
-  try { orders = await withTimeout(seqob.fetchMyOrders(makerPubHex()), RELAY_WAIT_MS); _lastListed = orders; }
-  catch { relayDown = true; orders = _lastListed.filter(o => !(o.covenant || o.Covenant) && !PLACED.some(r => r.offerId === (o.offer_id || o.offerId))); }
+  try {
+    const listed = await withTimeout(seqob.fetchMyOrders(makerPubHex()), relayWaitMs);
+    if (stale()) return;
+    orders = _lastListed = listed;
+  } catch {
+    if (stale()) return;
+    relayDown = true;
+    // A covenant offer with a record here is shown from the record; every other one stays.
+    orders = _lastListed.filter(o => !((o.covenant || o.Covenant) && PLACED.some(r => r.offerId === (o.offer_id || o.offerId))));
+  }
   // D2/T13: prune fill-progress for orders no longer resting, so a stale entry can't paint a wrong
   // "~N% filled" if the relay ever re-uses an offer_id.
   let matchedRestored = false;
@@ -10635,9 +10685,15 @@ async function renderMyOrders(){
   // lists (its offer TTL is far shorter than the ~24h on-chain lock) but whose locked asset is
   // still reclaimable via the CLTV refund. Without these the reclaim UI vanished with the relay
   // listing and the funds became unreachable through the wallet.
-  await followPlacedCoins();   // each record's coin as it rests now: fills move it, a whole fill ends the order
+  const moved = await followPlacedCoins();   // each record's coin as it rests now: fills move it, a whole fill ends the order
+  if (stale()){
+    // A newer render skips the coins just read (followPlacedCoins), so it may have painted the old ones.
+    if (moved && gen === _signerGen) renderMyOrders();
+    return;
+  }
   const localReclaim = PLACED.filter(r => r.covTxid != null && !relayIds.has(r.offerId) && !r._orphan);
   const tipNow = localReclaim.length ? await covTipNow() : { height: 0, medianTime: 0 };
+  if (stale()) return;
   const localRows = localReclaim.map(r => {
     const give = C.assetMeta(r.pay), want = C.assetMeta(r.receive);
     const rest = BigInt(r.restAtoms || r.sellAtoms);
@@ -10708,6 +10764,7 @@ async function renderMyOrders(){
       const ls = lockState(rec.expiry, tipNow);
       if (ls.known && !ls.open && !(await confirmDelist(rec, ls))) return;
     }
+    if (gen !== _signerGen) return;   // the signer changed meanwhile: this row is not the new one's
     b.disabled = true; b.textContent = 'Cancelling…';
     try {
       // A funded covenant's locked asset is reclaimable on-chain only via the CLTV
@@ -10787,6 +10844,7 @@ let _lostAsked = false;   // the person asked to look for an order missing from 
 // A refund just sent is given RECLAIM_SEEN_MS for the explorer to see it spend the coin.
 const RECLAIM_SEEN_MS = 5 * 60_000;
 async function restoreArchived(now = Date.now()){
+  const gen = _signerGen;
   ensurePlaced();
   const archived = loadArchived();
   let restored = 0;
@@ -10794,13 +10852,17 @@ async function restoreArchived(now = Date.now()){
     const r = archived[i];
     if (!r.spkHex) continue;
     if (r.archivedWhy === 'reclaimed' && now - Number(r.archivedAt || 0) < RECLAIM_SEEN_MS) continue;
-    let res; try { res = await restingCoin(r, { get: explorerGet }); } catch { continue; }
-    if (!res.coin || PLACED.some(x => String(x.spkHex).toLowerCase() === String(r.spkHex).toLowerCase())) continue;
+    let res; try { res = await restingCoin(r, { get: explorerGet }); } catch { res = null; }
+    if (gen !== _signerGen) return 0;
+    if (!res || !res.coin || PLACED.some(x => String(x.spkHex).toLowerCase() === String(r.spkHex).toLowerCase())) continue;
     const rec = { ...r, covTxid: res.coin.txid, covVout: res.coin.vout, restAtoms: String(res.coin.value) };
     delete rec._orphan; delete rec.archivedAt; delete rec.absentAt; delete rec.archivedWhy; delete rec.refundTxid;
     PLACED.push(rec); archived.splice(i, 1); restored++;
   }
-  if (restored){ savePlaced(); saveArchived(archived); ensureCovenantRelay(); }
+  if (restored){
+    if (savePlaced()) saveArchived(archived);   // unsaved, the archive keeps the only stored copy
+    ensureCovenantRelay();
+  }
   return restored;
 }
 // In every mode: the orders the wallet's notes rebuild (order-note.js), exactly, from the chain. An
@@ -10808,8 +10870,9 @@ async function restoreArchived(now = Date.now()){
 // archived, so it is not read again.
 const NOTE_CHECKED_KEY = 'seqobCovenantNoteScan.v1';     // spends read that carry no note
 async function restoreFromNotes(){
+  const gen = _signerGen;
   const key = await orderNoteKey();
-  if (!key) return 0;
+  if (!key || gen !== _signerGen) return 0;
   ensurePlaced();
   const archived = loadArchived(), known = new Set();
   for (const r of PLACED.concat(archived)) if (r.spkHex) known.add(String(r.spkHex).toLowerCase());
@@ -10818,9 +10881,11 @@ async function restoreFromNotes(){
     open: (n) => openNote(key, n), known, checked: { has: (t) => seen.has(t), add: (t) => seen.add(t) },
     makerAt: (i) => { const p = makerPayout(C.signer, C.network, i); return { index: i, program: p.program, internalKey: p.internalKey }; },
   });
+  if (gen !== _signerGen) return 0;
   let restored = 0, put = 0;
   for (const rec of recs){
     let res = null; try { res = await restingCoin(rec, { get: explorerGet }); } catch {}
+    if (gen !== _signerGen) return 0;
     rec.offerId = seqob.randHex(16);
     if (res && res.coin){
       rec.covTxid = res.coin.txid; rec.covVout = res.coin.vout; rec.restAtoms = String(res.coin.value);
@@ -10838,10 +10903,13 @@ export async function scanLostOrders(force){
   // An empty pre-sync attempt must not consume the first history scan.
   _lostHadSpends = hasSpends;
   _lostScanning = true;
+  const gen = _signerGen;
   try {
     // In every mode: an order Reclaim did not in the end take back is the person's to see again.
     let restored = await restoreArchived();
+    if (gen !== _signerGen) return;
     try { restored += await restoreFromNotes(); } catch (e) { console.warn('[order notes]', (e && e.message) || e); }
+    if (gen !== _signerGen) return;
     if (!devModeNow()){
       _lostLocks = []; _lostScanAt = Date.now();
       if (restored) renderMyOrders();
@@ -10857,6 +10925,7 @@ export async function scanLostOrders(force){
       const seen = new Set(readList(LOST_CHECKED_KEY));
       const checked = { has: (t) => seen.has(t), add: (t) => seen.add(t) };
       const locks = await findUnrecordedLocks({ get: explorerGet, ownSpends: async () => ownSpendTxids() }, { known, stable, checked });
+      if (gen !== _signerGen) return;
       writeList(LOST_CHECKED_KEY, [...seen], 5000);
       const dismissed = new Set(readList(LOST_DISMISSED_KEY));
       _lostLocks = locks.filter(l => !dismissed.has(l.txid + ':' + l.vout) && !PLACED.some(r => String(r.spkHex).toLowerCase() === l.spkHex));
@@ -10865,9 +10934,12 @@ export async function scanLostOrders(force){
     if (restored || _lostAsked) renderMyOrders();
   } catch { /* a read failed: the next open looks again */ }
   finally {
-    _lostScanning = false;
-    // History may have arrived while this pass was awaiting explorer reads.
-    if (!_lostHadSpends && ownSpendTxids().length) scanLostOrders().catch(() => {});
+    // After a change of signer the flag belongs to the new signer's scan.
+    if (gen === _signerGen){
+      _lostScanning = false;
+      // History may have arrived while this pass was awaiting explorer reads.
+      if (!_lostHadSpends && ownSpendTxids().length) scanLostOrders().catch(() => {});
+    }
   }
 }
 function lostRowsHtml(){
@@ -10894,10 +10966,12 @@ function wireLostRows(host){
 // The order locking `l`, put back in Your resting orders when one of `candidates` ({ asset, recv })
 // derives its script. -> { rec, complete, tried }
 async function searchLostOrder(l, candidates, budgetMs){
+  const gen = _signerGen;
   const makers = [];
   for (let i = 0; i <= makerIndexCeiling(); i++){ const p = makerPayout(C.signer, C.network, i); makers.push({ index: i, program: p.program, internalKey: p.internalKey }); }
   const expiries = await expiryCandidates({ get: explorerGet }, l.height);
   const res = await searchOrder({ lock: l, candidates, makers, expiries, budgetMs });
+  if (gen !== _signerGen) return { rec: null, complete: false, tried: res.tried };
   if (!res.rec) return res;
   res.rec.offerId = seqob.randHex(16);
   if (!PLACED.some(r => String(r.spkHex).toLowerCase() === res.rec.spkHex)){ PLACED.push(res.rec); savePlaced(); }
@@ -11000,31 +11074,40 @@ async function followPlaced(rec){
 function archivePlaced(rec, why, live = rec){
   saveArchived(loadArchived().concat([{ ...rec, archivedAt: Date.now(), archivedWhy: why }]));
   PLACED = PLACED.filter(r => r !== live); savePlaced();
+  _lastListed = _lastListed.filter(o => (o.offer_id || o.offerId) !== rec.offerId);   // its listing is over too
 }
+// -> whether any record changed.
 async function followPlacedCoins(){
+  const gen = _signerGen;
   let changed = false;
   for (const rec of PLACED.slice()){
     if (rec.covTxid == null || rec._orphan) continue;
     if (Date.now() - (_followedAt.get(rec.offerId) || 0) < 60_000) continue;
     _followedAt.set(rec.offerId, Date.now());
-    let st; try { st = await followPlaced(rec); } catch { continue; }
+    let st; try { st = await followPlaced(rec); } catch { st = 'unknown'; }
+    if (gen !== _signerGen) return false;
     if (st === 'resting') changed = true;
     if (st === 'done'){ archivePlaced(rec, 'done'); changed = true; }
   }
   if (changed) savePlaced();
+  return changed;
 }
 // Take back what rests of `rec` now. `confirm(fee)` shows the fee ({ asset, atoms, locked }) and
 // resolves true to go ahead. A fill that takes the coin first is followed: the refund is built again
 // for what is left, or the order reads as filled.
 //   -> { refundTxid, locked } | { done: true } | { cancelled: true }
 async function reclaimPlaced(rec, tipNow, confirm){
+  const gen = _signerGen;
   for (let attempt = 0; attempt < 2; attempt++){
-    const st = await followPlaced(rec); savePlaced();
+    const st = await followPlaced(rec);
+    if (gen !== _signerGen) return { cancelled: true };
+    savePlaced();
     if (st === 'done' || st === 'spending'){ if (st === 'done') archivePlaced(rec, 'done'); return { done: true }; }
     if (st !== 'resting') throw new Error('The order\'s coins could not be read just now. Nothing was sent: they stay in the order, and Reclaim reads them afresh each time it is pressed.');
     const locked = BigInt(rec.restAtoms);
     const fee = refundFee(rec.pay, locked);
     if (attempt === 0 && confirm && !(await confirm({ ...fee, locked }))) return { cancelled: true };
+    if (gen !== _signerGen) return { cancelled: true };
     const { order } = orderFromPlaced(rec);
     const payout = makerPayout(C.signer, C.network, rec.makerIndex);
     const recipe = covPlanRefund(order, { txid: rec.covTxid, vout: rec.covVout, locked });
@@ -11036,9 +11119,11 @@ async function reclaimPlaced(rec, tipNow, confirm){
     try {
       const out = await covCancel(rec.offerId, { recipe, tipHeight: tipNow.height, tipTime: tipNow.medianTime, expiryLocktime: Number(rec.expiry) },
         { relayCancel: async (offerId) => seqob.signAndCancel(offerId, makerPriv()), ...refundHooksFor(fee) });
+      if (gen !== _signerGen) return { cancelled: true };
       if (out.refundTxid){ archivePlaced({ ...rec, refundTxid: out.refundTxid }, 'reclaimed', rec); return { refundTxid: out.refundTxid, locked }; }
       return out;
     } catch (e){
+      if (gen !== _signerGen) return { cancelled: true };
       if (attempt === 0 && /missingorspent|missing-inputs|txn-mempool-conflict/.test(String(e && e.message || e))) continue;   // filled meanwhile: look again
       throw e;
     }
@@ -11129,7 +11214,7 @@ function stripBip32(b64){
 export const __test__ = {
   // #708: a resting order's record and the way back for one whose record is gone.
   askLostOrders: () => { _lostAsked = true; }, renderMyOrders, fundingFeeAtoms, composeFeeAtoms, placeCovenantReview, reconcileUnfundedPlaced, scanLostOrders, restoreArchived, restoreFromNotes, recoverLostOrder, autoRecoverLostOrder, reclaimPlaced, followPlacedCoins, refundFee, orderFromPlaced, refundHooksFor, placeCovenant,
-  lostLocks: () => _lostLocks, placed: () => PLACED, loadPlaced, archived: () => loadArchived(),
+  lostLocks: () => _lostLocks, placed: () => PLACED, loadPlaced, savePlaced, lastListed: () => _lastListed, setRelayWait: (ms) => { relayWaitMs = ms; }, archived: () => loadArchived(),
   crossableDepthAtoms, ratioRecvPerPay, stripBip32, feeAssetPolicy, feeAssetOptions, acceptedFee, defaultFeeAsset, setFeeState: (o) => Object.assign(S, o),
   // Walk orchestration, exposed so the SEQUENCING can be tested without a courier,
   // an LSP or a chain: these are the ordering + accounting rules, and they are what
