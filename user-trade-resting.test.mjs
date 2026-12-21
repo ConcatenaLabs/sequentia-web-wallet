@@ -469,3 +469,80 @@ for (const late of [false, true]) {
     assert.equal(r.state, 'sent', JSON.stringify(r)); assert.equal(r.transfer, 'tr2'); assert.equal(r.id, kept.id)
   })
 }
+
+// A stand-in whose order moves again before every fill, at unchanged terms.
+function alwaysMoving (s, onFill = () => {}) {
+  const inner = s.lib.command.bind(s.lib)
+  s.fillsAsked = 0
+  s.lib.command = (cmd, a) => {
+    if (cmd !== 'order_fill_resting') return inner(cmd, a)
+    onFill(++s.fillsAsked)
+    const e = new Error('refused: order_moved'); e.code = 'order_moved'; throw e
+  }
+  return inner
+}
+
+test('an order that moved twice is a price no longer held: the confirm leaves no record', async () => {
+  const s = standIn()
+  alwaysMoving(s)
+  const eng = engineOf(s)
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.equal(s.fillsAsked, 2)
+  assert.deepEqual(eng.records(), [])
+  assert.equal(s.coins[0].state, 'live')
+})
+
+const KEY = 'swk.usertrade.'
+
+test('repeated lapses count what was paid already once, and keep the first deadline until the trade comes back', async () => {
+  const s = standIn()
+  const inner = s.lib.command
+  let clock = 1_700_000_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson: async () => ({}), makers: () => [], relayBook: s.relayBook, relayFills: s.relayFills, admitted, store: s.store, now: () => clock })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+  alwaysMoving(s)
+  const since = clock
+  const prior = { id: 'p1', at: since - 5, source: 'leaf-resting', state: 'repricing', repriceSince: since, cancelFees: '40', shapeFees: '60',
+    ticket: q.ticket, accepted: { ...q.ticket, amountIn: String(BigInt(q.ticket.amountIn) + 100n) } }
+  s.store.setItem(KEY + 'default', JSON.stringify([prior]))
+  for (const at of [0, 25_000, 50_000]) {
+    clock = since + at
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'repricing', 'at ' + at)
+    assert.deepEqual(eng.records(), [prior], 'the record, its deadline and its fees are as they were')
+  }
+  assert.equal(s.fillsAsked, 6, 'each of the three was tried, at both coins')
+  clock = since + 61_000
+  const back = await eng.advance(eng.records()[0])
+  assert.equal(back.state, 'returned'); assert.equal(back.whyKind, 'late'); assert.equal(back.repriceSince, since)
+  assert.deepEqual(back.feesPaid, [{ asset: X, atoms: '100' }])
+
+  // The same record priced again after two lapses: the fees are in what is paid and in its fees once.
+  s.lib.command = inner
+  s.store.setItem(KEY + 'default', JSON.stringify([prior]))
+  alwaysMoving(s)
+  for (let i = 0; i < 2; i++) await assert.rejects(eng.confirm(q.choice, q.ticket, structuredClone(eng.records()[0])), (e) => e.code === 'lapsed')
+  s.lib.command = inner
+  const sent = await eng.confirm(q.choice, q.ticket, structuredClone(eng.records()[0]))
+  assert.equal(sent.state, 'sent')
+  assert.equal(sent.ticket.amountIn, String(BigInt(q.ticket.amountIn) + 100n))
+  assert.deepEqual(sent.ticket.fees, [...q.ticket.fees, { asset: X, atoms: '100' }])
+})
+
+test('a wallet switched while a confirm waits: its lapse rolls back in the wallet it started in', async () => {
+  for (const before of [false, true]) {
+    const s = standIn()
+    let tag = 'a'
+    const eng = createEngine({ leaves: s.lib, fetchJson: async () => ({}), makers: () => [], relayBook: s.relayBook, relayFills: s.relayFills, admitted, store: s.store, tag: () => tag })
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    const mine = { id: 'p1', at: 1, source: 'leaf-resting', state: 'repricing', repriceSince: 1, ticket: q.ticket, accepted: q.ticket }
+    const other = JSON.stringify([{ id: 'b1', state: 'settled' }])
+    s.store.setItem(KEY + 'a', JSON.stringify(before ? [mine] : []))
+    s.store.setItem(KEY + 'b', other)
+    alwaysMoving(s, () => { tag = 'b' })
+    await assert.rejects(eng.confirm(q.choice, q.ticket, before ? structuredClone(mine) : null), (e) => e.code === 'lapsed')
+    assert.equal(s.store.getItem(KEY + 'b'), other, 'nothing of wallet A in wallet B')
+    assert.deepEqual(JSON.parse(s.store.getItem(KEY + 'a')), before ? [mine] : [])
+  }
+})

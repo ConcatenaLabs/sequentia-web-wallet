@@ -5,26 +5,31 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { HDKey, mnemonicToSeedSync } from './btc.js'
 
 const REC = JSON.parse(readFileSync(new URL('./tooling/fixtures/explorer-scripthash-answer.json', import.meta.url), 'utf8'))
 const COIN = REC.utxo[REC.forward][0]
 const PLACED = 'seqobCovenantOrders.v1', ARCHIVE = 'seqobCovenantOrders.archived.v1'
 const store = new Map()
-let unreadable = false
+let unreadable = false, full = null, during = null
 globalThis.localStorage = {
   getItem: (k) => { if (unreadable && k === ARCHIVE) throw new Error('SecurityError'); return store.has(k) ? store.get(k) : null },
-  setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k),
+  setItem: (k, v) => { if (k === full) throw new Error('QuotaExceededError'); store.set(k, String(v)) }, removeItem: (k) => store.delete(k),
 }
 globalThis.WebSocket = class { constructor () { this.readyState = 0 } send () {} close () {} addEventListener () {} }
 const { initSwap, __test__: SW } = await import('./swap.js')
 const answer = (v, status = 200) => ({ ok: status === 200, status, json: async () => v, text: async () => (typeof v === 'string' ? v : JSON.stringify(v)) })
-let spent = false
+let spent = false, spends = []
+const ROOT = HDKey.fromMasterSeed(mnemonicToSeedSync('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'))   // public, test only
 initSwap({
   $: () => null, toast: () => {}, assetMeta: () => ({ ticker: 'X', precision: 8 }), fmtAtoms: String,
   wasm: {}, signer: {}, network: {}, SEQOB: 'http://127.0.0.1:9', devMode: () => false,
-  wollet: { tip: () => ({ height: () => 100 }), transactions: () => [] },
+  wollet: { tip: () => ({ height: () => 100 }), transactions: () => spends.map((id) => ({ txid: () => id, balance: () => ({ toJSON: () => ({ a: -1 }) }) })) },
+  keyRoot: () => ROOT,
   esploraFetch: async (path) => {
     const m = path.match(/^\/scripthash\/([0-9a-f]{64})\/(utxo|txs)$/)
+    if (during) { const f = during; during = null; f() }
+    if (path.startsWith('/tx/') && spends.includes(path.slice(4))) return answer({ txid: path.slice(4), vout: [] })
     if (m) return answer(m[2] === 'utxo' && !spent ? (REC.utxo[m[1]] || []) : [])
     return answer('Transaction not found', 404)
   },
@@ -67,3 +72,58 @@ test('an order never funded is put away once the archive reads again, after what
   assert.deepEqual(SW.archived().map((r) => r.offerId), ['old', 'o1'])
   spent = false
 })
+
+const ids = () => JSON.parse(store.get(ARCHIVE)).map((r) => r.offerId)
+const NOTES_READ = 'seqobCovenantNoteScan.v1'
+
+test('a restore keeps what was archived while it read the chain', async () => {
+  set([], JSON.stringify([order()]), false)
+  during = () => store.set(ARCHIVE, JSON.stringify([order(), { offerId: 'meanwhile' }]))
+  assert.equal(await SW.restoreArchived(), 1)
+  assert.deepEqual(ids(), ['meanwhile'])
+  assert.deepEqual(SW.placed().map((r) => r.offerId), ['o1'])
+})
+
+test('a restore that could not read the archive at first, or at its write, takes nothing out of it', async () => {
+  const text = JSON.stringify([order()])
+  set([], text, true)
+  assert.equal(await SW.restoreArchived(), 0)
+  assert.equal(store.get(ARCHIVE), text)
+  unreadable = false
+  during = () => { unreadable = true }
+  assert.equal(await SW.restoreArchived(), 1)
+  unreadable = false
+  assert.equal(store.get(ARCHIVE), text)
+})
+
+test('notes read are not marked while the orders or the archive cannot be written', async () => {
+  set([], '[]', false); spends = ['f1']; store.delete(NOTES_READ)
+  full = PLACED
+  await SW.restoreFromNotes()
+  assert.equal(store.has(NOTES_READ), false)
+  full = null
+  await SW.restoreFromNotes()
+  assert.deepEqual(JSON.parse(store.get(NOTES_READ)), ['f1'])
+  spends = []
+})
+
+test('the archive keeps every record, and the oldest still counts for the next payout key', async () => {
+  const old = Array.from({ length: 250 }, (_, i) => ({ offerId: 'old' + i, makerIndex: i === 0 ? 999 : i }))
+  spent = true
+  set([order({ covTxid: null, covVout: null, created: 1, absentAt: 1 })], JSON.stringify(old), false)
+  await SW.reconcileUnfundedPlaced()
+  assert.equal(SW.archived().length, 251)
+  assert.equal(SW.archived()[0].offerId, 'old0')
+  assert.equal(SW.nextMakerIndex(), 1000)
+  spent = false
+})
+
+for (const [what, text, fails] of BAD) {
+  test(`no payout key and no new order while the archive is ${what}`, async () => {
+    set([], text, fails)
+    assert.throws(() => SW.nextMakerIndex(), /cannot be read/)
+    await assert.rejects(SW.placeCovenant(COIN.asset, 'bb'.repeat(32), 1000n, 1000n, null, {}), /cannot be read/)
+    assert.equal(SW.placed().length, 0)
+    assert.equal(store.get(ARCHIVE), text)
+  })
+}

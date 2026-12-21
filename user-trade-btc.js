@@ -247,7 +247,8 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
   }
 
   // Takes the one step of a confirmed BTC trade; the record is written before anything is signed.
-  async function confirm (choice, rec) {
+  // `write` writes to the records of the wallet the confirm started in.
+  async function confirm (choice, rec, write = put) {
     const o = choice.btc.offer
     rec.maker = choice.entry.maker; rec.swap = o.swap; rec.dir = choice.dir
     rec.before = ((await run('coins')) || []).map((c) => c.leaf_id)
@@ -256,7 +257,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
       rec.spends = choice.btc.quote.spends; rec.amount = choice.btc.quote.amount
       const sc = choice.btc.settle
       rec.settleTargets = sc ? [{ asset: sc.asset, value: sc.value, fee: sc.fee }] : []
-      put(rec)
+      write(rec)
       let r
       try { r = await run('lightning_pay', { invoice: o.invoice, asset: choice.btc.quote.asset, max_fee_ppm: maxFeePpm, shown: choice.btc.quote }) } catch (e) {
         // What the payment would spend changed since the ticket was shown (the wallet's coins moved
@@ -271,7 +272,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
       const outs = r.transfer && Array.isArray(r.transfer.outputs) ? r.transfer.outputs : []
       if (rec.settleTargets.length === 1 && big(r.change) > 0n && typeof outs[1] === 'string' && outs[1]) rec.settleTargets = [{ ...rec.settleTargets[0], leaf_id: outs[1] }]
       rec.state = 'sent'; rec.sentAt = now()
-      put(rec)
+      write(rec)
       post(rec.maker + '/v1/btc/paid', { swap: rec.swap }).catch(() => {})
       return rec
     }
@@ -279,15 +280,23 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     rec.minFinalCltv = choice.btc.decoded.min_final_cltv; rec.routeFee = String(choice.btc.routeFee); rec.routeDelay = choice.btc.routeDelay
     rec.receiveAsset = choice.btc.receiveQuote.asset; rec.claimed = choice.btc.receiveQuote.claimed
     rec.settleTargets = [{ asset: choice.btc.settle.asset, value: choice.btc.settle.value, fee: choice.btc.settle.fee }]
-    put(rec)
-    const r = await run('lightning_receive', { asset: rec.receiveAsset, amount: choice.btc.receiveQuote.amount, hash: rec.hash, max_fee_ppm: maxFeePpm })
-    if (r.fee !== choice.btc.receiveQuote.fee || r.value !== choice.btc.receiveQuote.value) throw new Error('the receive changed since it was shown')
+    write(rec)
+    // A receive that no longer matches what was shown: nothing of the wallet's has moved, so it is a
+    // price no longer held, as a payment's is above.
+    let r
+    try {
+      r = await run('lightning_receive', { asset: rec.receiveAsset, amount: choice.btc.receiveQuote.amount, hash: rec.hash, max_fee_ppm: maxFeePpm })
+      if (r.fee !== choice.btc.receiveQuote.fee || r.value !== choice.btc.receiveQuote.value) throw new Error('the receive changed since it was shown')
+    } catch (e) {
+      if (!/changed since it was shown/.test(String(e && e.message))) throw e
+      const x = new Error('the price is no longer held'); x.code = 'lapsed'; x.cause = e; throw x
+    }
     rec.invoiceX = r.invoice
-    put(rec)
+    write(rec)
     // The asset as a lock straight from the maker too, when it offers one: the receive stays, for a
     // maker that locks through the operator instead.
     const info = await run('info').catch(() => null)
-    const lockReq = await askLock(rec, o, info, choice.btc.receiveQuote.amount)
+    const lockReq = await askLock(rec, o, info, choice.btc.receiveQuote.amount, write)
     // Nothing of the wallet's is locked until it pays the BTC, which waits for its asset to be held.
     // From here the trade is under way whatever the maker answers now: a lock it refused is asked for
     // again as the trade is followed, and one it never makes lapses and the trade comes back.
@@ -296,7 +305,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     // maker, the maker's lock (LOCK_WAIT_MS); through the operator, the library's own figure for a
     // leaf made by the operator's next round (settleMinutes, its step "round").
     rec.waitFirstBy = rec.waitingSince + (lockReq ? LOCK_WAIT_MS : settleMinutesOf(info) * 60_000)
-    put(rec)
+    write(rec)
     try { await post(rec.maker + '/v1/btc/lock', lockBody(rec)) } catch (e) { log('[user trade] the maker did not lock yet:', e.message) }
     return rec
   }
@@ -308,7 +317,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
   // way, the operator co-signs locks, the lock fits the instant room and its timeout the operator's
   // furthest: kept on the record (`leg` 'htlc-2'). -> the request, or null (the purchase then waits
   // for its leaf through the operator, as before).
-  async function askLock (rec, o, info, amount) {
+  async function askLock (rec, o, info, amount, write) {
     if (!(Array.isArray(o.lock) && o.lock.includes('htlc-2'))) return null
     try {
       if (!info || !operatorLocks(info.server_info)) return null
@@ -317,7 +326,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
       const min = lockMinTimeout(info, needSeconds(rec.routeDelay || rec.minFinalCltv), Math.floor(now() / 1000))
       if (min == null) return null
       const req = await run('lock_request', { asset: rec.receiveAsset, amount: String(amount), hash: rec.hash, min_timeout: min })
-      rec.leg = 'htlc-2'; rec.lockRequest = req; put(rec)
+      rec.leg = 'htlc-2'; rec.lockRequest = req; write(rec)
       return req
     } catch (e) { log('[user trade] no lock asked:', e.message); return null }
   }

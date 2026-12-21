@@ -425,3 +425,68 @@ for (const moved of [false, true]) {
     m.ui.destroy(); clearTimeout(alive)
   })
 }
+
+// A confirm that writes its record, frees the screen and then lapses, on a composer whose wallet can
+// be switched.
+async function lateLapse () {
+  let refuse, quotes = 0, recs = [], tag = 'a'
+  const ticket = { payAsset: X, receiveAsset: Y, amountIn: '400000', amountOut: '300000', fees: [] }
+  const m = mount({ ...engineOf(standIn()), records: () => (tag === 'a' ? recs : []), resume: async () => {}, drop: () => {},
+    quote: async () => { quotes++; return { ok: true, ticket, choice: {} } },
+    confirm: () => { recs = [{ id: 't1', state: 'confirming', source: 'leaf-maker', at: Date.now(), ticket }]; return new Promise((_, reject) => { refuse = reject }) } },
+  500000n, { confirmShownMs: 1, tag: () => tag })
+  m.ui.state.ticket = ticket; m.ui.state.choice = {}; m.ui.render()
+  await m.root.querySelector('#ucConfirm').onclick()
+  const card = () => find(m.doc.body, (n) => String(n.className).includes('uc-card-modal'))
+  assert.ok(card(), 'the trade\'s card is open')
+  return { ...m, ticket, card, quotes: () => quotes, switchWallet: () => { tag = 'b' },
+    lapse: async () => { recs = []; refuse(Object.assign(new Error('the price is no longer held'), { code: 'lapsed' })); await new Promise((r) => realSetTimeout(r, 20)) } }
+}
+const type = (m, sel, v) => { const i = m.root.querySelector(sel); i.value = v; i.oninput() }
+
+test('a late lapse closes the trade\'s card and restores what was typed', async () => {
+  const alive = realSetTimeout(() => {}, 5000)
+  const m = await lateLapse()
+  await m.lapse()
+  assert.equal(m.card(), null)
+  assert.equal(m.quotes(), 1); assert.equal(m.ui.state.amount, '400000')
+  assert.equal(m.root.querySelector('#ucAmount').value, '400000')
+  m.ui.destroy(); clearTimeout(alive)
+})
+
+for (const [what, act] of [
+  ['another wallet was opened', (m) => m.switchWallet()],
+  ['another wallet was opened and drawn', (m) => { m.switchWallet(); m.ui.render() }],
+  ['an amount was typed and cleared', (m) => { type(m, '#ucAmount', '7'); type(m, '#ucAmount', '') }],
+  ['the pair was turned around', (m) => m.root.querySelector('#ucFlip').onclick()],
+  ['another review was asked', (m) => m.root.querySelector('#ucReview').onclick()],
+]) {
+  test('a late lapse restores nothing once ' + what, async () => {
+    const alive = realSetTimeout(() => {}, 5000)
+    const m = await lateLapse()
+    await act(m)
+    const was = [m.ui.state.pay, m.ui.state.get, m.ui.state.amount, m.ui.state.recv]
+    await m.lapse()
+    assert.equal(m.card(), null)
+    assert.equal(m.quotes(), 0)
+    assert.deepEqual([m.ui.state.pay, m.ui.state.get, m.ui.state.amount, m.ui.state.recv], was)
+    assert.equal(m.ui.state.ticket, null)
+    m.ui.destroy(); clearTimeout(alive)
+  })
+}
+
+test('a price that lapses at once keeps the screen busy until the new price is in', async () => {
+  const alive = realSetTimeout(() => {}, 5000)
+  const ticket = { payAsset: X, receiveAsset: Y, amountIn: '400000', amountOut: '300000', fees: [] }
+  let price
+  const m = mount({ ...engineOf(standIn()), quote: () => new Promise((r) => { price = r }),
+    confirm: async () => { throw Object.assign(new Error('the price is no longer held'), { code: 'lapsed' }) } })
+  m.ui.state.ticket = ticket; m.ui.state.choice = {}; m.ui.render()
+  const done = m.root.querySelector('#ucConfirm').onclick()
+  await new Promise((r) => realSetTimeout(r, 20))
+  assert.equal(m.ui.state.busy, true)
+  price({ ok: true, ticket, choice: {} })
+  await done
+  assert.equal(m.ui.state.busy, false); assert.equal(m.ui.state.ticket, ticket)
+  m.ui.destroy(); clearTimeout(alive)
+})

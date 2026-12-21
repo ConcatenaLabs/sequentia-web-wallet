@@ -640,3 +640,39 @@ for (const how of ['expired', 'changed since it was shown']) {
     assert.deepEqual(eng.records(), [prior])
   })
 }
+
+test('buying with BTC: a receive that changed since it was shown is a price no longer held', async () => {
+  for (const how of ['another fee', 'refused']) {
+    const { s, eng, q, releases } = await btcQuote('buy')
+    const inner = s.lib.command
+    s.lib.command = (cmd, a) => {
+      if (cmd !== 'lightning_receive') return inner(cmd, a)
+      if (how === 'refused') throw new Error('refused: the receive changed since it was shown')
+      return { ...inner(cmd, a), fee: '201' }
+    }
+    const before = releases()
+    await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed', how)
+    assert.deepEqual(eng.records(), [], how)
+    assert.equal(releases(), before + 1, how)
+    assert.equal(s.btcPaid.length, 0)
+  }
+})
+
+test('selling for BTC: a wallet switched while the payment waits cancels the invoice where it was made', async () => {
+  const s = standIn()
+  let tag = 'a'
+  const cancelled = { a: [], b: [] }
+  const adapter = (w) => ({ ...s.btc, cancelInvoice: async (h) => { cancelled[w].push(h) } })
+  const adapters = { a: adapter('a'), b: adapter('b') }
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(X, 'BTC'), store: s.store,
+    tag: () => tag, get btc () { return adapters[tag] } })
+  const q = await eng.quote({ payAsset: X, receiveAsset: 'BTC', amount: '200680' })
+  assert.ok(q.ok, q.why)
+  cancelled.a.length = 0
+  const inner = s.lib.command
+  s.lib.command = (cmd, a) => { if (cmd === 'lightning_pay') { tag = 'b'; throw new Error('refused: the payment\'s spends changed since it was shown') } return inner(cmd, a) }
+  await assert.rejects(eng.confirm(q.choice, q.ticket), (e) => e.code === 'lapsed')
+  assert.deepEqual(cancelled, { a: [H], b: [] })
+  assert.deepEqual(JSON.parse(s.store.getItem('swk.usertrade.a')), [])
+  assert.equal(s.store.getItem('swk.usertrade.b'), null)
+})

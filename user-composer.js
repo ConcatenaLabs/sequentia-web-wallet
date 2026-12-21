@@ -222,7 +222,9 @@ export function mountUserComposer (ctx) {
     return b
   }
 
-  let reviewVersion = 0, activeReview = 0, destroyed = false
+  // `reviewVersion` counts what the person does with the ticket: typing, another pair or amount, a
+  // review, another wallet. An answer for an earlier one changes nothing on the screen.
+  let reviewVersion = 0, activeReview = 0, destroyed = false, drawnFor = null
   const wallet = () => ctx.tag ? ctx.tag() : 'default'
   const visible = () => !destroyed && (!ctx.isOpen || ctx.isOpen())
   function suspend () { paused = true; clearTimeout(S.estTimer); clearTimeout(readyTimer); readyTimer = null }
@@ -254,6 +256,7 @@ export function mountUserComposer (ctx) {
   }
 
   function render () {
+    if (drawnFor !== wallet()) { if (drawnFor != null) invalidate(); drawnFor = wallet() }
     paused = false; resumeRetry()
     const r = ctx.root
     if (!S.pay || !S.payChosen) S.pay = defaultPay()
@@ -575,7 +578,10 @@ export function mountUserComposer (ctx) {
     S.busy = true; paintTicket()
     seenEnds()
     const before = new Set(ctx.engine.records().map((r) => r.id))
-    const typed = { amount: S.amount, recv: S.recv }
+    const tag = wallet()
+    const typed = { pay: S.pay, get: S.get, fixed: S.fixed, amount: S.amount, recv: S.recv }
+    // Set once the screen is freed: what the person has done since is measured against it.
+    let freed = null
     try {
       const done = ctx.engine.confirm(S.choice, S.ticket)
       const later = Symbol('later')
@@ -584,24 +590,30 @@ export function mountUserComposer (ctx) {
         done.catch((e) => {
           console.warn('[user composer] confirm:', e && e.message)
           // A price that lapsed after the screen was freed left no trade: its card closes, and it is
-          // priced again here unless the person has started on another.
-          if (!e || e.code !== 'lapsed' || destroyed || S.busy || S.ticket || S.amount || S.recv) return
-          Object.assign(S, typed)
+          // priced again here unless the person has done anything since, in this wallet or another.
+          if (!e || e.code !== 'lapsed') return
+          paintTrades()
+          if (destroyed || wallet() !== tag || freed !== reviewVersion || S.busy || S.ticket || S.amount || S.recv) return
+          const redraw = S.pay !== typed.pay || S.get !== typed.get
+          Object.assign(S, typed, { payChosen: true, getChosen: true })
+          if (redraw) render()
           for (const [id, v] of [['#ucAmount', S.amount], ['#ucReceive', S.recv]]) { const i = ctx.root.querySelector(id); if (i) i.value = v }
           return priceAgain()
         }).finally(() => { paintTrades(); follow() })
       }
       // The engine writes the trade's record before its step: the new one is this trade.
       const rec = first !== later && first && first.id ? first : ctx.engine.records().find((r) => !before.has(r.id))
-      if (rec) openCard(rec.id)
+      if (rec && wallet() === tag) openCard(rec.id)
       reset(); S.amount = ''; S.recv = ''
+      freed = reviewVersion
       for (const id of ['#ucAmount', '#ucReceive']) { const i = ctx.root.querySelector(id); if (i) i.value = '' }
     } catch (e) {
       console.warn('[user composer] confirm:', e && e.message)
       // A trade refused at once is said here, under the button: no notice repeats it.
       seenEnds()
       // A price no longer held is priced again, and shown before anything is signed.
-      if (e && e.code === 'lapsed') return priceAgain()
+      // Awaited, so the screen stays busy until the new price is in; never in another wallet.
+      if (e && e.code === 'lapsed') { if (wallet() === tag) return await priceAgain(); reset(); return }
       // A record the browser has no room to keep refuses the trade before anything is signed, and a
       // wait for money to be ready that ran out has its own plain words: each said as it is.
       reset(); S.error = e && (e.code === 'storage-full' || e.code === 'not_live_gave_up') ? e.message : /require-checkpoint-exit/.test(String((e && e.message) || '')) ? USER_WORDS.notYet : USER_WORDS.failed
