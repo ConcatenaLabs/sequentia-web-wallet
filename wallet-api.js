@@ -39,6 +39,7 @@ export const PSET_METHODS = ['getNetwork', 'getAddress', 'getUtxos', 'signPset',
 const SITE_NAMES = [
   [/\/dex\//, 'SeqDEX', 'to ask you to trade. Each trade is shown here for you to approve.'],
   [/\/emissio\//, 'Emissio', 'to ask you to trade. Each trade is shown here for you to approve.'],
+  [/\/bridge\//, 'Compages', 'to ask you to approve what you do there. Each request is shown here for you to approve.'],
   [/\/lending\//, 'Pignus', 'to ask you to sign what you borrow, lend and repay there. Each transaction is shown here for you to approve.'],
 ]
 const siteEntry = (page) => SITE_NAMES.find(([re]) => re.test(page)) || [null, 'This site', 'to ask you to approve what you do there. Each request is shown here for you to approve.']
