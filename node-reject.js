@@ -20,6 +20,8 @@ const RULES = [
     'Too many of this wallet’s transactions are waiting in a row for a block. Nothing was sent: wait for the next block, then try again.'],
   [/non-BIP68-final|non-final/i,
     'This transaction is time-locked to a later block or time, so the network does not accept it yet. Nothing was sent: try again later.'],
+  [/bad-txns-supervised-blinded/i,
+    'The network refused this because a supervised asset cannot pay the fee of a transaction that spends coins held at a blinded address. Nothing was sent: pay the fee in another asset, or first send those coins to your usual address, paying that fee in another asset.'],
   [/bad-txns-asset-frozen/i,
     'This asset is frozen by its supervisor, so it cannot move right now. Nothing was sent.'],
   [/supervision-not-active|bad-txns-supervision/i,
@@ -59,11 +61,16 @@ function atoms(n, precision) {
   const whole = s.slice(0, s.length - precision), frac = precision ? s.slice(-precision).replace(/0+$/, '') : '';
   return frac ? whole + '.' + frac : whole;
 }
-export function shortfallText(message, meta) {
+// `spend` ({ soldAsset, feeAsset }), when the caller knows it, tells a shortfall of a separate fee
+// asset from one of the asset spent: lowering the amount does nothing for the former.
+export function shortfallText(message, meta, spend) {
   const m = String(message || '');
   let x = m.match(/Insufficient funds: missing (\d+) units for asset ([0-9a-f]{64})/i);
   if (x) {
     const a = meta(x[2]);
+    const short = x[2].toLowerCase();
+    if (spend && spend.feeAsset && short === spend.feeAsset.toLowerCase() && spend.soldAsset && short !== spend.soldAsset.toLowerCase())
+      return 'You need a little more ' + a.ticker + ' for the network fee: ' + atoms(x[1], a.precision) + ' ' + a.ticker + ' short. Receive a little more ' + a.ticker + ', or pay the fee in another asset.';
     return 'Not enough ' + a.ticker + ': ' + atoms(x[1], a.precision) + ' ' + a.ticker + ' short, counting the network fee when it is paid in ' + a.ticker + '. Lower the amount, or pay the fee in another asset.';
   }
   x = m.match(/insufficient transparent ([0-9a-f]{64}): need (\d+), have (\d+)(?: \(a further (\d+))?/i);

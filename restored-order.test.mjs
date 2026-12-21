@@ -21,7 +21,7 @@ test('empty pre-sync pass permits immediate history scan, then enforces cooldown
 test('unlisted restored row shows price, listing action and wired cancellation', () => {
   const start = src.indexOf('if (!r.posted && !r.delisted && locked) return');
   const template = src.slice(src.indexOf('`', start), src.indexOf('`;', start) + 1);
-  const row = vm.runInNewContext(template, { wantText: ' · want 9 B', r: { offerId: 'restored', recvAtoms: '9' }, rest: 10n,
+  const row = vm.runInNewContext(template, { relayDown: false, wantText: ' · want 9 B', r: { offerId: 'restored', recvAtoms: '9' }, rest: 10n,
     give: { ticker: 'A' }, want: { ticker: 'B' }, esc: String, C: { fmtAtoms: String } });
   assert.match(row, /want 9 B/); assert.match(row, /List it/); assert.match(row, /swcancel.*data-id="restored">Cancel/);
   assert.match(src, /host.querySelectorAll\('\.swcancel'\)/);

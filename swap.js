@@ -469,6 +469,10 @@ function makerPriv(){
 }
 function makerPubHex(){ return seqob.bytesToHex(secp256k1.getPublicKey(makerPriv(), true)); }
 const EST_SWAP_VSIZE = 1500n;   // explicit same-chain swap fee estimate (vbytes)
+// A resting order's funding: the covenant output, change, the order's note and the fee output, from
+// one or two coins, is 375 to 510 vB. Each further coin spent adds an input, and coins held at
+// blinded addresses add the proofs of a blinded change output, once per asset.
+const FUNDING_VSIZE = 500n, FUNDING_INPUT_VSIZE = 70n, FUNDING_BLINDED_VSIZE = 1200n;
 
 // Composer state. payAsset/receiveAsset are asset hexes (or 'BTC' for the parent leg).
 const S = {
@@ -659,7 +663,7 @@ function normMarket(m){
 // init / render
 // ---------------------------------------------------------------------------
 export function initSwap(ctx){
-  if (!C || C.signer !== ctx.signer){ _lostHadSpends = false; _lostScanAt = 0; }
+  if (!C || C.signer !== ctx.signer){ _lostHadSpends = false; _lostScanAt = 0; _lastListed = []; }
   C = ctx;
   X = ctx.xroute || null;     // cross-chain bridge wired in index.html (see initSwapTab)
   L = ctx.ln || null;         // Lightning (LSP) bridge wired in index.html (see initSwapTab)
@@ -2316,7 +2320,7 @@ function onMax(){
   // Leave headroom for the network fee when it's paid in the SAME asset you're spending — otherwise
   // "Max" spends the whole balance and leaves nothing to cover the fee, so the order fails (C4).
   const feeAsset = feeAssetPolicy().asset;
-  if (feeAsset === S.payAsset){ const fee = covFeeAtoms(feeAsset); if (maxAtoms > fee) maxAtoms -= fee; }
+  if (feeAsset === S.payAsset){ const fee = composeFeeAtoms(S.payAsset, feeAsset); if (maxAtoms > fee) maxAtoms -= fee; }
   // Max is an explicit user amount, and it HONOURS the field's entry mode: a field
   // showing USD gets the USD equivalent of the max, not a raw asset number relabelled
   // as dollars. Kicking the field out of ref mode here was the same override that
@@ -2880,7 +2884,7 @@ async function requoteSame(route, amtStr){
     if (S.mode === 'take') applyComposeDerivation(pay, receive, best);
     paintPlaceRate(pay, receive, best, liftable.length);
     S.feeAsset = feeAssetPolicy().asset;   // forced, so a stale pick cannot survive a rail change
-    paintFee(S.feeAsset, S.feeAsset ? covFeeAtoms(S.feeAsset) : null);   // compose-time estimate in the chosen fee asset, not "-"
+    paintFee(S.feeAsset, S.feeAsset ? composeFeeAtoms(pay, S.feeAsset) : null);   // compose-time estimate in the chosen fee asset, not "-"
     setFinality('same');
 
     // Enable Place order once BOTH amounts are set and the pay leg is affordable.
@@ -2894,7 +2898,7 @@ async function requoteSame(route, amtStr){
     // The fee asset comes from the ONE authority, so the gate can never test an
     // asset the picker would not actually let the user pay in.
     const _feeAsset = feeAssetPolicy().asset;
-    const _feeAtoms = _feeAsset ? covFeeAtoms(_feeAsset) : 0n;
+    const _feeAtoms = _feeAsset ? composeFeeAtoms(pay, _feeAsset) : 0n;
     if (payAtoms + (_feeAsset === pay ? _feeAtoms : 0n) > balAtoms(pay)){
       LAST_QUOTE = null; setReviewEnabled(false);
       $('swErr').textContent = notHeld(_feeAsset === pay
@@ -3171,7 +3175,7 @@ function postModeSame(pay, receive){
       : `No resting offers yet · set both amounts (their ratio is your price) to post the first order.`;
   }
   $('swRoute').textContent = hasBook ? 'Order book · post a limit order' : 'Order book · be the first';
-  paintFee(S.feeAsset, covFeeAtoms(S.feeAsset));   // compose-time estimate in the chosen fee asset, not "-"
+  paintFee(S.feeAsset, composeFeeAtoms(pay, S.feeAsset));   // compose-time estimate in the chosen fee asset, not "-"
   setFinality('same');
   setReviewEnabled(pv > 0 && rv > 0);
 }
@@ -4311,8 +4315,15 @@ function feeAssetPolicy(){
 function preferredFeeAsset(options){
   if (!options.length) return null;
   const hexes = options.map(o => o.hex);
-  if (S.payAsset && hexes.includes(S.payAsset)) return S.payAsset;
-  return hexes.slice().sort((a, b) => feeVal(b) - feeVal(a))[0];
+  // A supervised asset cannot pay the fee of a transaction that spends a blinded coin, so it is not
+  // the opening choice where one would be spent and another asset can pay.
+  const coins = walletCoins();
+  const refused = (h) => !!(C.assetSupervised && C.assetSupervised(h))
+    && coins.some(c => c.blinded && (c.asset === S.payAsset || c.asset === h));
+  const open = hexes.filter(h => !refused(h));
+  const from = open.length ? open : hexes;
+  if (S.payAsset && from.includes(S.payAsset)) return S.payAsset;
+  return from.slice().sort((a, b) => feeVal(b) - feeVal(a))[0];
 }
 
 // Default fee asset: whatever the one authority says.
@@ -7274,12 +7285,36 @@ function fillHooksFor(matched){
 }
 // A network-fee estimate in the given fee asset (open fee market): the native policy
 // fee converted via the asset's published exchange rate (a valuable asset pays fewer).
-function covFeeAtoms(feeAsset){
+function covFeeAtoms(feeAsset, vsize = EST_SWAP_VSIZE){
   try {
     const rate = C.feeRateFor(feeAsset);   // tSEQ is priced from the feed like every other asset — no SEQ=1 privilege
-    const nativeFeeSats = (BigInt(C.DEFAULT_FEERATE) * EST_SWAP_VSIZE) / 1000n;
+    const nativeFeeSats = (BigInt(C.DEFAULT_FEERATE) * vsize) / 1000n;
     return ceilDiv(nativeFeeSats * BigInt(C.EXCHANGE_RATE_SCALE), rate);
   } catch { return 1000n; }
+}
+// The wallet's coins as a funding would spend them: [{ asset, blinded }]; none when unreadable.
+function walletCoins(){
+  try {
+    const w = C.wollet;
+    return (typeof w.spendableUtxos === 'function' ? w.spendableUtxos() : w.utxos()).map(u => {
+      const s = u.unblinded();
+      return { asset: s.asset().toString(), blinded: !!(s.isExplicit && !s.isExplicit()) };
+    });
+  } catch { return []; }
+}
+// The kit puts every coin of the assets a funding moves into it, so its size follows their number.
+function fundingVsize(pay, feeAsset){
+  const assets = new Set([pay, feeAsset]);
+  const coins = walletCoins().filter(c => assets.has(c.asset));
+  const extra = coins.length - assets.size;
+  let vsize = FUNDING_VSIZE + (extra > 0 ? BigInt(extra) * FUNDING_INPUT_VSIZE : 0n);
+  for (const a of assets) if (coins.some(c => c.asset === a && c.blinded)) vsize += FUNDING_BLINDED_VSIZE;
+  return vsize;
+}
+function fundingFeeAtoms(pay, feeAsset){ return covFeeAtoms(feeAsset, fundingVsize(pay, feeAsset)); }
+// The composer's fee figure: a Limit order on the public book pays for its funding.
+function composeFeeAtoms(pay, feeAsset){
+  return (S.mode === 'take' || isConfBook()) ? covFeeAtoms(feeAsset) : fundingFeeAtoms(pay, feeAsset);
 }
 // The same-chain covenant fee in the fee asset's HUMAN units (for a trade-history receipt). Best-effort.
 function covFeeUnits(feeAsset){
@@ -7776,7 +7811,7 @@ async function placeCovenantReview(q){
   const payU = Number(payAtoms)/Math.pow(10, pm.precision||0), recvU = Number(recvAtoms)/Math.pow(10, rm.precision||0);
   const isMarket = S.mode !== 'post';
   const feeAsset = feeAssetPolicy().asset;
-  const feeAtoms = covFeeAtoms(feeAsset);
+  const feeAtoms = fundingFeeAtoms(pay, feeAsset);
   const kv = [
     ['You pay', amtRow(pay, payAtoms) + refSuffix(pay, payAtoms)],
     ['You receive', amtRow(receive, recvAtoms) + refSuffix(receive, recvAtoms)],
@@ -7808,7 +7843,7 @@ async function placeCovenantReview(q){
       await C.sync();
       renderSwap();
     } catch (e){
-      st.className = 'status err'; st.textContent = 'Could not place order: ' + C.prettyErr(e); ok.disabled = false;
+      st.className = 'status err'; st.textContent = 'Could not place order: ' + C.prettyErr(e, { soldAsset: pay, feeAsset }); ok.disabled = false;
     }
   };
 }
@@ -10532,6 +10567,13 @@ function confirmDelist(rec, ls){
     if (back){ back.textContent = 'Keep it'; back.onclick = () => { m.remove(); resolve(false); }; }
   });
 }
+const RELAY_WAIT_MS = 10_000;   // a relay that has not answered by now is taken as unreachable
+let _lastListed = [];           // the offers the relay listed when it last answered
+function withTimeout(promise, ms){
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms); })])
+    .finally(() => clearTimeout(timer));
+}
 async function renderMyOrders(){
   const host = C.$('swMyOrders'); if (!host) return;
   if (XMAKE) return renderXMake();   // a live wallet cross offer owns this panel
@@ -10539,10 +10581,12 @@ async function renderMyOrders(){
   const credits = creditsHtml();     // maker proceeds from filled resting orders
   notifyNewCredits();                // E3: toast any newly-filled resting order (incl. filled-while-away)
 
-  let orders = [];
-  // On a fetch error, leave whatever is already rendered rather than blanking the panel (a transient
-  // relay blip should not make your resting orders vanish from the UI).
-  try { orders = await seqob.fetchMyOrders(makerPubHex()); } catch { if (credits) host.innerHTML = credits; return; }
+  let orders = [], relayDown = false;
+  // The relay only says what is listed. Without its answer the orders this wallet knows are still
+  // shown, and lost ones still looked for; offers it listed before with no record here stay in view,
+  // so a passing fault does not make them vanish.
+  try { orders = await withTimeout(seqob.fetchMyOrders(makerPubHex()), RELAY_WAIT_MS); _lastListed = orders; }
+  catch { relayDown = true; orders = _lastListed.filter(o => !(o.covenant || o.Covenant) && !PLACED.some(r => r.offerId === (o.offer_id || o.offerId))); }
   // D2/T13: prune fill-progress for orders no longer resting, so a stale entry can't paint a wrong
   // "~N% filled" if the relay ever re-uses an offer_id.
   let matchedRestored = false;
@@ -10571,8 +10615,8 @@ async function renderMyOrders(){
   }
   if (matchedRestored) savePlaced();
   const relayIds = new Set(orders.map(o => o.offer_id || o.offerId));
-  { for (const k of Object.keys(_ordStatus)) if (!relayIds.has(k)) delete _ordStatus[k]; }
-  try { checkRestingExpiry(orders); } catch {}   // P5.3 — nag once when a resting order nears its TTL
+  if (!relayDown){ for (const k of Object.keys(_ordStatus)) if (!relayIds.has(k)) delete _ordStatus[k]; }
+  try { if (!relayDown) checkRestingExpiry(orders); } catch {}   // P5.3 — nag once when a resting order nears its TTL
   // LOCAL reclaim rows: covenant orders THIS wallet funded on-chain that the relay no longer
   // lists (its offer TTL is far shorter than the ~24h on-chain lock) but whose locked asset is
   // still reclaimable via the CLTV refund. Without these the reclaim UI vanished with the relay
@@ -10590,10 +10634,10 @@ async function renderMyOrders(){
     const ls = lockState(r.expiry, tipNow);
     const locked = ls.known && !ls.open;
     if (!r.posted && !r.delisted && locked) return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${wantText} · funded on-chain, not listed yet</span>
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${wantText} · funded on-chain, ${relayDown ? 'listing not checked' : 'not listed yet'}</span>
       <button type="button" class="ghost swrepost" data-id="${esc(r.offerId)}">List it</button><button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}">Cancel</button></div>`;
     return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''}${wantText} · delisted · ${locked
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''}${wantText} · ${relayDown && !r.delisted ? 'listing not checked' : 'delisted'} · ${locked
         ? `locked on-chain until ${esc(ls.until)}, ${esc(lockLeftText(ls))} from now`
         : 'its lock has expired: reclaim it'}</span>
       <button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}"${locked ? ' disabled title="The covenant returns the coins only once its lock has passed."' : ''}>${locked ? 'Reclaim later' : 'Reclaim'}</button></div>`;
@@ -10601,7 +10645,8 @@ async function renderMyOrders(){
   scanLostOrders().catch(() => {});   // an order whose record is gone (#708): at most every ten minutes
   const lostRows = devModeNow() ? lostRowsHtml() + (_lostAsked ? (_lostLocks.length ? '' : `<div class="swbook-row myorder"><span class="mono">${_lostScanning ? 'Looking…' : 'This wallet paid nothing to a script it holds no order for.'}</span></div>`)
     : `<div class="swbook-row myorder"><span class="sub">An order of yours missing from this list?</span><button type="button" class="ghost swlookfor">Look for it</button></div>`) : '';
-  if (!orders.length && !localRows && !lostRows){ host.innerHTML = credits; return; }
+  const relayNote = relayDown ? `<div class="swbook-row myorder"><span class="sub">The order book can’t be reached just now, so this list may be incomplete and listings are not checked. Orders resting on-chain are not affected.</span></div>` : '';
+  if (!orders.length && !localRows && !lostRows && !relayNote){ host.innerHTML = credits; return; }
   const rows = orders.map(o => {
     const give = C.assetMeta(o.offer_asset||o.offerAsset), want = C.assetMeta(o.want_asset||o.wantAsset);
     const isCov = !!(o.covenant || o.Covenant);
@@ -10626,7 +10671,7 @@ async function renderMyOrders(){
       <span>${repostBtn}<button type="button" class="ghost swcancel" data-id="${esc(id)}">Cancel</button></span></div>`;
   }).join('');
   host.innerHTML = credits + `<div class="swbook"><div class="swbook-head"><span class="lbl">Your resting orders</span>
-      <span class="sub">funded on-chain · fill whenever matched, even offline</span></div>${rows}${localRows}${lostRows}</div>`;
+      <span class="sub">funded on-chain · fill whenever matched, even offline</span></div>${relayNote}${rows}${localRows}${lostRows}</div>`;
   wireLostRows(host);
   // P5.3 — Re-post a near-expiry covenant order to refresh its relay TTL (no funds move; re-sends the offer).
   host.querySelectorAll('.swrepost').forEach(b => b.onclick = async () => {
@@ -10666,7 +10711,7 @@ async function renderMyOrders(){
           if (rec.pegged){ try { await C.sync(); await pegOutReceivedSbtc(BigInt(out.locked)); } catch { recordPendingPegOut(BigInt(out.locked)); } }
         }
       } else if (rec && rec.covTxid != null){
-        if (rec.posted || relayIds.has(id)){
+        if (rec.posted || relayIds.has(id) || relayDown){
           try { await seqob.signAndCancel(id, makerPriv()); }
           catch (e){ throw new Error('Relay cancellation failed; the order may still be listed. Retry cancellation. ' + C.prettyErr(e)); }
         }
@@ -11066,7 +11111,7 @@ function stripBip32(b64){
 // from a headless harness, no DOM. Adds composerRoute for the reframe's mapping.
 export const __test__ = {
   // #708: a resting order's record and the way back for one whose record is gone.
-  askLostOrders: () => { _lostAsked = true; }, reconcileUnfundedPlaced, scanLostOrders, restoreArchived, restoreFromNotes, recoverLostOrder, autoRecoverLostOrder, reclaimPlaced, followPlacedCoins, refundFee, orderFromPlaced, refundHooksFor, placeCovenant,
+  askLostOrders: () => { _lostAsked = true; }, renderMyOrders, fundingFeeAtoms, composeFeeAtoms, placeCovenantReview, reconcileUnfundedPlaced, scanLostOrders, restoreArchived, restoreFromNotes, recoverLostOrder, autoRecoverLostOrder, reclaimPlaced, followPlacedCoins, refundFee, orderFromPlaced, refundHooksFor, placeCovenant,
   lostLocks: () => _lostLocks, placed: () => PLACED, loadPlaced, archived: () => loadArchived(),
   crossableDepthAtoms, ratioRecvPerPay, stripBip32, feeAssetPolicy, feeAssetOptions, acceptedFee, defaultFeeAsset, setFeeState: (o) => Object.assign(S, o),
   // Walk orchestration, exposed so the SEQUENCING can be tested without a courier,
