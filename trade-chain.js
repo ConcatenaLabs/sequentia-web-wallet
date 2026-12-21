@@ -77,6 +77,10 @@ export function createBringHost (ctx = {}) {
 
   async function bringIn (asset, { until = now() + 10 * 60_000, final = false, want = 0n, need = 0n, since = now(), stop = null } = {}) {
     if (!S.open || dev()) return null
+    const gone = () => { try { return !!(stop && stop()) } catch { return false } }
+    const stopped = () => !S.open || S.stopped || dev() || gone()
+    const expired = () => now() >= until
+    const waitMs = (ms) => sleep(ms, { stop: () => stopped() || expired() })
     if (final) {
       const v = await bringIn(asset, { until, want, need, since, stop })
       if (!v || v.refused) return v
@@ -85,22 +89,34 @@ export function createBringHost (ctx = {}) {
       // library's settle_first can answer ready before that (at anchor depth 0), so the coin's own
       // state is read until no board of the asset is pending, then settle_first as before.
       for (;;) {
-        if (stop && (() => { try { return stop() } catch { return false } })()) return null
-        while (S.busy) await sleep(50)
+        if (stopped()) return null
+        while (S.busy) {
+          if (stopped() || expired()) return null
+          await waitMs(50)
+        }
+        if (stopped()) return null
         S.busy = true
         let coins = null
-        try { try { await run('sync') } catch {} coins = await run('coins') } catch {} finally { S.busy = false }
+        try { try { await run('sync') } catch {} if (!stopped()) coins = await run('coins') } catch {} finally { S.busy = false }
+        if (stopped()) return null
         if (Array.isArray(coins)) S.coins = coins
         const pending = (coins || []).filter((c) => c && c.asset === asset && c.kind === 'board' && c.state === 'pending')
         if (Array.isArray(coins) && !pending.length) break
-        if (now() >= until) return null
-        await sleep(BRING_FINAL_MS)
+        if (expired()) return null
+        await waitMs(BRING_FINAL_MS)
       }
+      if (stopped()) return null
       await asking(() => roundWait(() => waitSettled({ asset })))
-      return v
+      return stopped() ? null : v
+    }
+    const ABORTED = Symbol('bring-aborted')
+    const checkedRun = async (cmd, args) => {
+      if (stopped() || expired()) { const e = new Error('bring cancelled'); e.code = ABORTED; throw e }
+      const res = await run(cmd, args)
+      if (cmd !== 'board' && (stopped() || expired())) { const e = new Error('bring cancelled'); e.code = ABORTED; throw e }
+      return res
     }
     const locks = S.bringLocks || (S.bringLocks = new Map())
-    const gone = () => { try { return !!(stop && stop()) } catch { return false } }
     S.bringWaits = (S.bringWaits || 0) + 1
     try {
       // What the moves made since this ask began took off the chain: an ask whose `want` they cover
@@ -112,21 +128,31 @@ export function createBringHost (ctx = {}) {
       const inTree = () => { const a = (S.balance && S.balance.arca && S.balance.arca[asset]) || {}; return big(a.live) + big(a.pending) }
       const covered = () => { const m = moved(); return (m > 0n && m >= big(want)) || (big(need) > 0n && inTree() >= big(need)) }
       const rest = () => { const r = big(want) - moved(); return r > 0n ? r : 0n }
-      while (S.open && !S.stopped && !gone()) {
+      while (!stopped()) {
         if (covered()) return { already: true }
         let quiet = false
         try { quiet = !!(ctx.onchainQuiet && ctx.onchainQuiet()) } catch {}
         let c0 = null, pending = 0n
         if (!quiet) {
-          while (S.busy) await sleep(50)
+          while (S.busy) {
+            if (stopped() || expired()) return null
+            await waitMs(50)
+          }
+          if (stopped()) return null
           S.busy = true
           try {
             await coverReceiveKeys()
+            if (stopped() || expired()) return null
             // With nothing of it on the chain to move, now and then a sync too: a move another device
             // of the phrase made is learnt there (`need`).
-            if (big(need) > 0n && S.bringNoCoin && now() - (S.bringSynced || 0) >= 3 * BRING_EVERY_MS) { S.bringSynced = now(); try { await run('sync') } catch {} }
+            if (big(need) > 0n && S.bringNoCoin && now() - (S.bringSynced || 0) >= 3 * BRING_EVERY_MS) {
+              S.bringSynced = now()
+              try { await run('sync') } catch {}
+              if (stopped() || expired()) return null
+            }
             S.balance = await run('balance')
           } catch (e) { log('[leaves] balance before moving in: ' + (e && e.message)) } finally { S.busy = false }
+          if (stopped()) return null
           c0 = boardCandidates(S.balance, S.info).find((x) => x.asset === asset) || null
           pending = big(((S.balance && S.balance.arca && S.balance.arca[asset]) || {}).pending)
           S.bringNoCoin = !c0
@@ -134,20 +160,29 @@ export function createBringHost (ctx = {}) {
         }
         if (c0 && c0.onchain >= rest()) {
           // One board of the asset at a time: a second asker waits for the first, then reads again.
-          while (locks.has(asset)) await locks.get(asset).catch(() => {})
+          while (locks.has(asset)) {
+            if (stopped() || expired()) return null
+            await locks.get(asset).catch(() => {})
+          }
+          if (stopped() || expired()) return null
           if (covered()) return { already: true }
           let done
           const p = new Promise((resolve) => { done = resolve })
           locks.set(asset, p)
           try {
             const v = await asking(async () => {
-              while (S.busy) await sleep(50)
+              while (S.busy) {
+                if (stopped() || expired()) return { aborted: true }
+                await waitMs(50)
+              }
+              if (stopped() || expired()) return { aborted: true }
               S.balance = await run('balance')
+              if (stopped() || expired()) return { aborted: true }
               const c1 = boardCandidates(S.balance, S.info).find((x) => x.asset === asset)
               if (!c1 || c1.onchain < rest()) return null
               let room = null; try { room = ctx.boardRoom ? ctx.boardRoom(asset) : null } catch {}
               const c = room != null && room < c1.onchain ? { ...c1, onchain: room } : c1
-              const b = await boardAll(run, c)
+              const b = await boardAll(checkedRun, c)
               if (!b) return { refused: 'nothing to board after the fee' }
               S.lastBoard = { at: now(), asset, value: b }
               noteMove(asset, b)
@@ -158,19 +193,26 @@ export function createBringHost (ctx = {}) {
               if (ctx.onBoarded) try { ctx.onBoarded() } catch {}
               return { boarded: b }
             }).catch((e) => {
+              if (e && e.code === ABORTED) return { aborted: true }
               // The network out of reach for a moment: read again at the next turn. Any other answer
               // is the library's refusal, said at once, never asked again for minutes.
               if (['unreachable', 'node', 'io'].includes(e && e.kind)) { log('[leaves] moving in: ' + (e && e.message)); return null }
               return { refused: String((e && e.message) || e) }
             })
+            if (v && v.aborted) return null
             if (v && v.refused) {
               // Refused because the coins moved under it (another tab or device of the phrase boarded
               // them a moment before): read again, the move found, and it is answered as moved in.
               log('[leaves] moving in refused: ' + v.refused)
               const was = c0.onchain
-              while (S.busy) await sleep(50)
+              while (S.busy) {
+                if (stopped() || expired()) return null
+                await waitMs(50)
+              }
+              if (stopped()) return null
               S.busy = true
-              try { try { await run('sync') } catch {} S.balance = await run('balance') } catch {} finally { S.busy = false }
+              try { try { await run('sync') } catch {} if (!stopped()) S.balance = await run('balance') } catch {} finally { S.busy = false }
+              if (stopped()) return null
               const c2 = boardCandidates(S.balance, S.info).find((x) => x.asset === asset)
               const after = big(((S.balance && S.balance.arca && S.balance.arca[asset]) || {}).pending)
               if (covered() || after > pending || !c2 || c2.onchain !== was) {
@@ -186,8 +228,8 @@ export function createBringHost (ctx = {}) {
           // of it still pending: moved in.
           return { already: true }
         }
-        if (now() >= until) return null
-        await sleep(BRING_EVERY_MS)
+        if (expired()) return null
+        await waitMs(BRING_EVERY_MS)
       }
       return null
     } finally {
