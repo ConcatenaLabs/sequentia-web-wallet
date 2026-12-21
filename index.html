@@ -1946,6 +1946,7 @@ import { loadPending, putPending, dropPending, stageWriter, takePending, pending
 import { arkMovementRows, keptMovements } from './btc-ark-history.js';
 import { tradeAnchorFinal } from './trade-finality.js';
 import { makeUserOnchain } from './user-onchain.js';
+import { makeChainHooks } from './trade-chain.js';
 import { hostedBtcLightning } from './btc-lightning.js';
 import { admittedReceives, admittedSources } from './tooling/lsp/single-step-book.mjs';
 import { postExisting, orderFromCovenantTerms } from './covenant-order.js';
@@ -3151,14 +3152,12 @@ async function movedInWithin(rec, since, from = since){
 // The one wait of a trade paid with money moved in first, in minutes: the move and the settlement
 // of what is on its way run at once (user-trade.js advanceSettling), so the longer of the two.
 function tradeBringMinutes(hex){
-  let s = 0; if(onItsWay(hex) > 0n){ try{ s = leavesApi.settleMinutes() || 0; }catch{} }
-  return Math.max(bringMinutes(), s);
+  return _chainHooks().tradeBringMinutes(hex);
 }
 // The one wait of a payment to a receive code moved in first, in minutes: the move's, and, when part
 // of what pays is still on its way (it settles first once the money is in), the settle's after it.
 function bringWait(hex){
-  let s = 0; if(onItsWay(hex) > 0n){ try{ s = leavesApi.settleMinutes() || 0; }catch{} }
-  return bringMinutes() + s;
+  return _chainHooks().bringWait(hex);
 }
 
 async function treeSendReview(r, onDone, note){
@@ -5936,25 +5935,10 @@ function initUserComposer(){
     held: (a)=> userHeld(a) + onItsWay(a),
     // What vests later: a trade that needs it is refused with its date.
     vesting: (a)=> vestingLotsFor(a),
-    // The operator's anchor depth: at 0 a coin not ready yet is on its way, ready in a minute or two.
-    anchorDepth: ()=> leavesApi && leavesApi.anchorDepth ? leavesApi.anchorDepth() : null,
-    // A restore still checking the wallet's history: no trade waits on money said to be on its way.
-    restoring: ()=> !!(leavesApi && leavesApi.stillRestoring && leavesApi.stillRestoring()),
+    // The operator's anchor depth, restore state, chain money, move-in, move fees and planned-coin
+    // release hooks (trade-chain.js makeChainHooks).
+    ..._chainHooks().engineHooks(),
     prepare: ()=> { try{ if(leavesApi) leavesApi.boardSoon(); }catch{} },
-    // Money held on the chain that no order on the chain takes: moved in first, then traded, the
-    // ticket saying how long (default mode only: developer mode moves nothing by itself).
-    // A restricted asset stays on the chain and trades by its own way (D98): none of this.
-    // `minutes`: the one wait its ticket says, the move's, or, when part of what the wallet holds of
-    // it is still on its way and settles first meanwhile, that settlement's when it is the longer
-    // (the trade asks for both at once: user-trade.js settlingBy).
-    // `frozen`: what its issuer froze of it on the chain for this wallet, which moves nowhere.
-    chain: (a)=> devMode() || isOampAsset(a) ? null : ({ atoms: chainHeld(a), movable: chainMovable(a), margin: bringMargin(a), minutes: tradeBringMinutes(a), stays: chainStays(a),
-      frozen: (()=>{ try{ return (leavesApi && leavesApi.frozenOnchain) ? (leavesApi.frozenOnchain(a) || 0n) : 0n; }catch{ return 0n; } })() }),
-    bringIn: (a, want, o={})=> (leavesApi && !devMode() && leavesApi.bringIn) ? leavesApi.bringIn(a, { want: want || 0n, until: o.until, since: o.since, stop: o.stop }) : null,
-    // The fees of the moves in made since a trade was confirmed: in what it paid (the ticket is all-in).
-    movedFees: (a, since)=> (leavesApi && leavesApi.movedFees) ? leavesApi.movedFees(a, since) : 0n,
-    // Coins an open refresh plan keeps are freed for a trade in the wallet's next round.
-    release: (a, leaves)=> leavesApi ? leavesApi.releaseFor(a, leaves) : null,
     // A trade that brought coins in: the balance, and so the Trade tab's Pay list, read again.
     changed: ()=> { try{ if(leavesApi) leavesApi.refreshSoon(); }catch{} },
     store: localStorage, tag: walletTag,
@@ -8594,65 +8578,46 @@ function chainUnconfirmed(){
   for(const d of chainDeposits()) m.set(d.asset,(m.get(d.asset)||0n)+d.atoms);
   return m;
 }
+// Shared chain-money helpers (trade-chain.js) bound to the page's live state.
+function _chainHooks(){
+  return makeChainHooks({ availableFor, leaves: ()=> leavesApi, devMode, isOampAsset, arkRoom, feeMarginAtoms, onItsWay, opening: typeof walletOpening === 'function' ? walletOpening : null });
+}
 // Default mode: what the wallet holds of an asset on the chain, which a payment or a trade can use
 // at once (paid there, or moved in first): the page's reading, less what a board just took off it.
 // A payment received on the chain counts from the moment it is in a block (chainDeposits).
 function chainHeld(hex){
-  let n = availableFor(hex);
-  try{ if(hex!=='BTC' && leavesApi && leavesApi.onchainLessBoards) n = leavesApi.onchainLessBoards(hex, n); }catch{}
-  return n > 0n ? n : 0n;
+  return _chainHooks().chainHeld(hex);
 }
 // Of it, what can move at all: less what its issuer has frozen for this wallet (a supervised asset),
 // which stays in the figure, said apart, and moves nowhere.
 function chainSpendable(hex){
-  let n = chainHeld(hex);
-  try{ if(hex!=='BTC' && leavesApi && leavesApi.frozenOnchain) n -= leavesApi.frozenOnchain(hex) || 0n; }catch{}
-  return n > 0n ? n : 0n;
+  return _chainHooks().chainSpendable(hex);
 }
 // Of it, what the wallet can move into the tree now (the operator takes the asset, at least its
 // smallest coin, within the page's limit on what the tree holds); 0n otherwise and in developer mode.
 function chainMovable(hex){
-  if(hex==='BTC' || devMode() || !leavesApi || !leavesApi.isOpen() || !leavesApi.bringIn) return 0n;
-  const n = chainSpendable(hex);
-  try{
-    if(!(n > 0n) || !leavesApi.boardable(hex, n)) return 0n;
-    const room = arkRoom(hex);
-    if(room != null && BigInt(room) < n) return BigInt(room) > 0n ? BigInt(room) : 0n;
-  }catch{ return 0n; }
-  return n;
+  return _chainHooks().chainMovable(hex);
 }
 // Why none of what the wallet holds of an asset on the chain can be moved in, when none can: 'dust'
 // (the network takes the asset in, but not this little once its fee is paid) or 'unserved' (it takes
 // none of it in); null when some can, or nothing is there, or in developer mode.
 function chainStays(hex){
-  try{
-    if(hex==='BTC' || devMode() || !leavesApi || !leavesApi.isOpen() || !leavesApi.boardable) return null;
-    const n = chainSpendable(hex);
-    if(!(n > 0n) || chainMovable(hex) > bringMargin(hex)) return null;
-    if(!leavesApi.boardable(hex, 10n ** 30n)) return 'unserved';
-    // Below the smallest coin the network takes in, or too little to be left once the move's fee is
-    // paid. (Kept out by the page's own room in the tree instead: none of these.)
-    return (!leavesApi.boardable(hex, n) || n <= bringMargin(hex)) ? 'dust' : null;
-  }catch{ return null; }
+  return _chainHooks().chainStays(hex);
 }
 // What a payment or a trade moved in first keeps back for its fees: the move's, and the payment's
 // or the trade's own in the tree (twice what transactions of 4,000 vB pay at the default rate).
 function bringMargin(hex){
-  try{ return feeMarginAtoms(hex, 4000); }catch{ return 0n; }
+  return _chainHooks().bringMargin(hex);
 }
 // What a payment of `atoms` needs from the chain when what the wallet holds in the tree (and what is
 // on its way there; for an offboard, `final`, only what it can spend now) falls short: the rest, and
 // the margin for the fees. Moving in waits until the wallet's coins on the chain hold that much.
 function bringWant(hex, atoms, final = false){
-  let inTree = 0n;
-  try{ inTree = (leavesApi.leafAtoms(hex)||0n) - (leavesApi.arriving(hex)||0n) + (final ? 0n : onItsWay(hex)); }catch{}
-  const w = BigInt(atoms) + bringMargin(hex) - inTree;
-  return w > 0n ? w : 0n;
+  return _chainHooks().bringWant(hex, atoms, final);
 }
 // How long moving money in takes, in minutes: a block, and its anchor buried as the operator asks.
 function bringMinutes(){
-  let d=null; try{ d=leavesApi && leavesApi.anchorDepth ? leavesApi.anchorDepth() : null; }catch{}
-  return boardMinutes(d);
+  return _chainHooks().bringMinutes();
 }
 // What the Send tab says can be sent of an asset: on the chain, and, in default mode, what the
 // tree holds spendable now (one figure, as the balance shows it).

@@ -6,6 +6,7 @@ import { readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mountLeaves, JOINED_KEY } from '../leaves.js'
+import { makeChainHooks } from '../trade-chain.js'
 import * as arca from '../default-arca.js'
 const { DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, addressRoute, codeRoute, codeMost, boardMinutes } = arca
 import { readPayCode, buildPayCode } from '../pay-code.js'
@@ -78,7 +79,7 @@ export const textOf = (n) => [n.textContent, ...n.children.map(textOf)].filter(B
 export function page (leavesApi, ticker, chain, opts = {}) {
   const modals = []
   const deps = {
-    leavesApi, DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, codeRoute, codeMost, boardMinutes, readPayCode,
+    leavesApi, makeChainHooks, DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, codeRoute, codeMost, boardMinutes, readPayCode,
     settleWords: arca.settleWords, putPending: pending.putPending, dropPending: pending.dropPending, stageWriter: pending.stageWriter, samePending: pending.samePending,
     devMode: () => false, isOampAsset: (h) => !!(opts.oamp && opts.oamp.includes(h)), arkDirectWhy: () => null, arkRoom: () => null,
     availableFor: (h) => chain[h] || 0n, feeMarginAtoms: () => 2000n,
@@ -106,7 +107,7 @@ export function page (leavesApi, ticker, chain, opts = {}) {
     settleAhead: 'function settleAhead(){ return DEFAULT_WORDS.settling; }', settleLine: 'function settleLine(){ return DEFAULT_WORDS.settling; }',
     sendStage: 'function sendStage(){ return ()=>{}; }', sendEnded: 'function sendEnded(){}', sameOnItsWay: 'function sameOnItsWay(){ return \'\'; }',
     movedInWithin: 'function movedInWithin(){ return {}; }', bringWait: 'function bringWait(){ return 5; }' }
-  const names = ['onItsWay', 'settlesFirst', 'shortWords', 'noneNowWords', 'afterClose', 'waitFor', 'treeSendReview', 'offboardReview',
+  const names = ['_chainHooks', 'onItsWay', 'settlesFirst', 'shortWords', 'noneNowWords', 'afterClose', 'waitFor', 'treeSendReview', 'offboardReview',
     'chainHeld', 'chainSpendable', 'chainMovable', 'chainStays', 'bringMargin', 'bringWant', 'bringMinutes', 'codeWay', 'payCodeRoute',
     'settleAhead', 'settleLine', 'sendStage', 'sendEnded', 'sameOnItsWay', 'movedInWithin', 'bringWait']
   // The fee's margin stands in last: an extracted one-line function brings the page's own after it.

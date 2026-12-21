@@ -89,8 +89,11 @@ import { minimumPaymentWords } from './default-arca.js'
 // The mode's words, the same in every Sequentia wallet (this one, the extension and
 // Ambra): change them in all three together.
 import { expandRequest } from './pay-code.js'
+import { MOVES_KEY, createBringHost } from './trade-chain.js'
 import { DEFAULT_WORDS, settleMinutes, nextFinalBy, pinnedOperator, defaultWatchtowers, checkPinned, treeRoute, arrivingAtoms, redoingAtoms, keptSafeAtoms, anchorDepth, boardCandidates, boardAll, boardSpent, onchainLessBoards, JOIN_RETRY_MS, CLAIMS_EVERY_MS, vestingLots, vestingAtoms, vestingAssets, vestingFor, vestingRefusal, vestedOpen,
   homeCoins, unreachableOf, homeQuote as quoteHome, homeTake, homeUnderWay as underWay } from './default-arca.js'
+
+export { MOVES_KEY }
 
 export const MODE_WORDS = Object.freeze({
   title: 'Mode',
@@ -110,8 +113,6 @@ export const CODE_KEY = 'swk.leaves.code'            // + '.' + tag: the receive
 export const BOARDS_KEY = 'swk.leaves.boardSpent'   // + '.' + tag: what a board just made spent on the chain
 const NOT_LIVE_EVERY_MS = 3_000
 const NOT_LIVE_MS = 120_000
-export const MOVES_KEY = 'swk.leaves.moves'   // + '.' + tag: each board's fee by asset, for an hour (bringIn)
-const MOVES_KEPT_MS = 60 * 60_000
 export const RESTORED_KEY = 'swk.leaves.restored'    // + '.' + tag: the join's restore has run to its end
 // A first restore the operator did not answer is asked again this often, until it answers.
 export const RESTORE_RETRY_MS = 30_000
@@ -1856,144 +1857,15 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // (`stop()` became true, or still nothing to board at `until`).
   // `final`: resolves only once what was moved in is final too (the library's settle_first), for a
   // payment the library makes only from final coins (an offboard).
-  const BRING_EVERY_MS = 10_000
-  const BRING_FINAL_MS = 3_000
-  function movesKept () {
-    try { return JSON.parse(ctx.store.getItem(tagged(MOVES_KEY, tag())) || '{}') || {} } catch { return {} }
-  }
-  // Each board's fee, by asset, for an hour: what a payment that asked for the move counts it paid.
-  function noteMove (asset, b) {
-    const all = movesKept()
-    const t = now()
-    const list = (all[asset] || []).filter((m) => t - Number(m.at) < MOVES_KEPT_MS)
-    list.push({ at: t, fee: String(b && b.fee != null ? b.fee : 0), spent: String(b && b.spent != null ? b.spent : 0), txid: (b && b.txid) || null })
-    all[asset] = list.slice(-10)
-    try { ctx.store.setItem(tagged(MOVES_KEY, tag()), JSON.stringify(all)) } catch {}
-  }
-  function movesSince (asset, since) {
-    return (movesKept()[asset] || []).filter((m) => Number(m.at) >= Number(since || 0))
-  }
-  // `need`: what the payment needs in the tree in all; once the library holds that much there (a move
-  // another tab or device of the phrase made), it is answered { already }.
-  async function bringIn (asset, { until = now() + 10 * 60_000, final = false, want = 0n, need = 0n, since = now(), stop = null } = {}) {
-    if (final) {
-      const v = await bringIn(asset, { until, want, need, since, stop })
-      if (!v || v.refused) return v
-      // The moved coin is spendable once the operator calls it live (its transaction final by the
-      // operator's rule); until then a payment from it is refused ("pending, not live"). The
-      // library's settle_first can answer ready before that (at anchor depth 0), so the coin's own
-      // state is read until no board of the asset is pending, then settle_first as before.
-      for (;;) {
-        if (stop && (() => { try { return stop() } catch { return false } })()) return null
-        while (S.busy) await sleep(50)
-        S.busy = true
-        let coins = null
-        try { try { await run('sync') } catch {} coins = await run('coins') } catch {} finally { S.busy = false }
-        if (Array.isArray(coins)) S.coins = coins
-        const pending = (coins || []).filter((c) => c && c.asset === asset && c.kind === 'board' && c.state === 'pending')
-        if (Array.isArray(coins) && !pending.length) break
-        if (now() >= until) return null
-        await sleep(BRING_FINAL_MS)
-      }
-      await asking(() => roundWait(() => waitSettled({ asset })))
-      return v
-    }
-    const locks = S.bringLocks || (S.bringLocks = new Map())
-    const gone = () => { try { return !!(stop && stop()) } catch { return false } }
-    S.bringWaits = (S.bringWaits || 0) + 1
-    try {
-      // What the moves made since this ask began took off the chain: an ask whose `want` they cover
-      // (another ask's move, or upkeep's) is answered { already }; otherwise it waits for the rest.
-      const moved = () => movesSince(asset, since).reduce((n, m) => n + big(m.spent), 0n)
-      // What the tree holds of it that a payment can be made from, now or once final: live and
-      // pending coins only (a resting order's coins, ones exiting, returning or kept safe are listed
-      // under the same asset and are not money moved in).
-      const inTree = () => { const a = (S.balance && S.balance.arca && S.balance.arca[asset]) || {}; return big(a.live) + big(a.pending) }
-      const covered = () => { const m = moved(); return (m > 0n && m >= big(want)) || (big(need) > 0n && inTree() >= big(need)) }
-      const rest = () => { const r = big(want) - moved(); return r > 0n ? r : 0n }
-      while (S.open && !S.stopped && !gone()) {
-        if (covered()) return { already: true }
-        let quiet = false
-        try { quiet = !!(ctx.onchainQuiet && ctx.onchainQuiet()) } catch {}
-        let c0 = null, pending = 0n
-        if (!quiet) {
-          while (S.busy) await sleep(50)
-          S.busy = true
-          try {
-            await coverReceiveKeys()
-            // With nothing of it on the chain to move, now and then a sync too: a move another device
-            // of the phrase made is learnt there (`need`).
-            if (big(need) > 0n && S.bringNoCoin && now() - (S.bringSynced || 0) >= 3 * BRING_EVERY_MS) { S.bringSynced = now(); try { await run('sync') } catch {} }
-            S.balance = await run('balance')
-          } catch (e) { log('[leaves] balance before moving in: ' + (e && e.message)) } finally { S.busy = false }
-          c0 = boardCandidates(S.balance, S.info).find((x) => x.asset === asset) || null
-          pending = big(((S.balance && S.balance.arca && S.balance.arca[asset]) || {}).pending)
-          S.bringNoCoin = !c0
-          if (covered()) return { already: true }
-        }
-        if (c0 && c0.onchain >= rest()) {
-          // One board of the asset at a time: a second asker waits for the first, then reads again.
-          while (locks.has(asset)) await locks.get(asset).catch(() => {})
-          if (covered()) return { already: true }
-          let done
-          const p = new Promise((resolve) => { done = resolve })
-          locks.set(asset, p)
-          try {
-            const v = await asking(async () => {
-              while (S.busy) await sleep(50)
-              S.balance = await run('balance')
-              const c1 = boardCandidates(S.balance, S.info).find((x) => x.asset === asset)
-              if (!c1 || c1.onchain < rest()) return null
-              let room = null; try { room = ctx.boardRoom ? ctx.boardRoom(asset) : null } catch {}
-              const c = room != null && room < c1.onchain ? { ...c1, onchain: room } : c1
-              const b = await boardAll(run, c)
-              if (!b) return { refused: 'nothing to board after the fee' }
-              S.lastBoard = { at: now(), asset, value: b }
-              noteMove(asset, b)
-              if (b.spent) keepBoard(asset, boardSpent(c.onchain, b.spent, now(), b.txid))
-              log(`[leaves] moved in ${asset.slice(0, 8)} for a person: boarded ${b.value || b.amount || ''}, fee ${b.fee || '?'}`)
-              emit('leafArrived', { asset, value: String(c.onchain), kind: 'board' })
-              try { await reload() } catch {}
-              if (ctx.onBoarded) try { ctx.onBoarded() } catch {}
-              return { boarded: b }
-            }).catch((e) => {
-              // The network out of reach for a moment: read again at the next turn. Any other answer
-              // is the library's refusal, said at once, never asked again for minutes.
-              if (['unreachable', 'node', 'io'].includes(e && e.kind)) { log('[leaves] moving in: ' + (e && e.message)); return null }
-              return { refused: String((e && e.message) || e) }
-            })
-            if (v && v.refused) {
-              // Refused because the coins moved under it (another tab or device of the phrase boarded
-              // them a moment before): read again, the move found, and it is answered as moved in.
-              log('[leaves] moving in refused: ' + v.refused)
-              const was = c0.onchain
-              while (S.busy) await sleep(50)
-              S.busy = true
-              try { try { await run('sync') } catch {} S.balance = await run('balance') } catch {} finally { S.busy = false }
-              const c2 = boardCandidates(S.balance, S.info).find((x) => x.asset === asset)
-              const after = big(((S.balance && S.balance.arca && S.balance.arca[asset]) || {}).pending)
-              if (covered() || after > pending || !c2 || c2.onchain !== was) {
-                log('[leaves] the coins moved meanwhile (another tab or device): read again')
-                if (covered() || (!(big(need) > 0n) && after > pending)) return { already: true }
-              }
-              // Catch-up found too little to pay: end this attempt instead of restarting the countdown.
-              if (!c2 || c2.onchain < rest() || c2.onchain === was) return v
-            } else if (v) return v
-          } finally { locks.delete(asset); done() }
-        } else if (!c0 && !quiet && pending > 0n && !(big(want) > 0n)) {
-          // Nothing of it on the chain the library reads, none asked for in particular, and a board
-          // of it still pending: moved in.
-          return { already: true }
-        }
-        if (now() >= until) return null
-        await sleep(BRING_EVERY_MS)
-      }
-      return null
-    } finally {
-      S.bringWaits--
-      if (!S.bringWaits && S.upkeepLater) upkeepSoon(0)
-    }
-  }
+  // Move-in loop, move-fee ledger and planned-coin release (trade-chain.js): shared with other
+  // Sequentia wallets via the DOM-free module while keeping the host's state synchronized.
+  const bringHost = createBringHost({
+    state: S, run, store: ctx.store, tag, now, sleep, log, dev,
+    onchainQuiet: ctx.onchainQuiet, boardRoom: ctx.boardRoom,
+    coverReceiveKeys, keepBoard, asking, roundWait, waitSettled, waitReleased,
+    reload, emit, onBoarded: ctx.onBoarded, onChange: render, upkeepSoon,
+  })
+  const { movesKept, noteMove, movesSince, movedFees, bringIn, releaseFor } = bringHost
 
   // The leaf wallet finds its on-chain coins by a gap of 20 unused keys past the last key it
   // handed out or saw holding an UNSPENT coin (its node's scantxoutset), where this page finds them
@@ -2415,23 +2287,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     }
   }
 
-  // A trade from coins an open plan keeps (the trade engine's `release`): they are given up in the
-  // next round for leaves no plan names, and the trade is asked again once that round is final.
-  // One release at a time; a second ask while one runs answers the one running.
-  function releaseFor (asset, leaves) {
-    if (S.releasing) return { releasing: S.releasing.coins.length, asset: S.releasing.asset }
-    if (!S.open || !Array.isArray(leaves) || !leaves.length) return null
-    S.releasing = { coins: leaves.slice(), asset, since: now(), command: 'trade' }
-    render()
-    ;(async () => {
-      try {
-        S.releasing.answer = await run('plan_release', { leaves })
-        log(`[leaves] ${leaves.length} planned coin(s) of ${String(asset).slice(0, 8)} given up in the next round to be traded`)
-        await waitReleased(leaves, { yieldToPerson: true })
-      } catch (e) { log(`[leaves] release for a trade: ${e && e.message}`) } finally { S.releasing = null; render() }
-    })()
-    return { releasing: leaves.length, asset }
-  }
+  // releaseFor is provided by bringHost above (trade-chain.js).
 
   // A payment waiting for a round (to free planned coins, or to refresh coins too many payments
   // deep) waits minutes, up to RELEASE_WAIT_MS: meanwhile it neither holds the wallet (`busy`) nor
@@ -3503,9 +3359,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // `opts.since`: a move made since then counts as this one's.
     bringIn: (asset, opts) => (S.open && !dev() ? bringIn(asset, opts) : Promise.resolve(null)),
     // The fees of the moves in of an asset made since `since` (ms), in its atoms.
-    movedFees: (asset, since) => movesSince(asset, since).reduce((n, m) => n + big(m.fee), 0n),
+    movedFees: (asset, since) => movedFees(asset, since),
     // Whether a person's payment waits for money to be moved in now.
-    bringing: () => (S.bringWaits || 0) > 0,
+    bringing: () => bringHost.bringing(),
     releaseFor: (asset, leaves) => releaseFor(asset, leaves),
     // What a payment to a receive code would cost, paying nothing (the library's `send_quote`): its
     // route, its fee in the asset paid and the coins it gives up, or the payment's own refusal.
