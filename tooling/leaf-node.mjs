@@ -274,7 +274,10 @@ export function nextWake (queue, now, holdUntil, turnMs = SYNC_TURN_MS, followUn
 // quote) finds the library free rather than behind the program's own upkeep; a command already
 // running still ends first. `onSlow(name, ms, detail)` is told of each command that took over
 // `slowMs` (five seconds unless named); `onTime(name, ms, waited, first)` of every command, with how long it ran, how long it
-// waited in the queue before it started, and whether it was `first`.
+// waited in the queue before it started, and whether it was `first`. `atomic(fn)` takes one turn of
+// the queue for several commands: fn is handed `command(name, args)`, and no other command, `first`
+// ones included, runs until the promise it answers settles. fn must not call the wallet's own
+// `command`, which would wait behind the turn for ever.
 //   const lib = await leafLibraryThread(storeRoot)
 //   const w = await lib.open(mnemonic, nodePassword)   // or create(mnemonic, config)
 //   await w.command('sync')
@@ -285,7 +288,10 @@ export async function leafLibraryThread (storeRoot, opts = {}) {
   worker.on('message', (m) => { const r = waiting.get(m.id); waiting.delete(m.id); if (r) r(m) })
   worker.on('error', (e) => { for (const r of waiting.values()) r({ ok: false, error: { message: e.message } }); waiting.clear() })
   const q = libraryQueue((job) => new Promise((r) => { waiting.set(job.id, r); worker.postMessage({ id: job.id, op: job.op, args: job.args }) }), opts)
-  const wallet = { command: (name, args = {}, o = {}) => q.call('command', { name, args }, !!o.first, !!o.unheld, o.turnMs) }
+  const wallet = {
+    command: (name, args = {}, o = {}) => q.call('command', { name, args }, !!o.first, !!o.unheld, o.turnMs),
+    atomic: (fn, o = {}) => q.atomic((call) => fn((name, args = {}) => call('command', { name, args })), !!o.first),
+  }
   return {
     hold: q.hold,
     exists: (mnemonic) => q.call('exists', { mnemonic }),
@@ -297,17 +303,44 @@ export async function leafLibraryThread (storeRoot, opts = {}) {
 
 // The queue of leafLibraryThread, apart from its thread: `run(job)` runs one job ({ id, op, args })
 // and answers { ok, value } or { ok: false, error }, with `detail` for onSlow; the queue runs one
-// job at a time, in nextJob's order. -> { call(op, args, first, unheld, turnMs), hold(ms) }.
+// job at a time, in nextJob's order. `atomic(fn, first)` queues a turn: fn(call) runs its jobs by
+// `call(op, args)`, and the queue starts no other until fn's promise settles. Each of them is told to
+// onSlow and onTime as a job of its own.
+// -> { call(op, args, first, unheld, turnMs), atomic(fn, first), hold(ms) }.
 export function libraryQueue (run, { onSlow = null, onTime = null, slowMs = 5000, turnMs = SYNC_TURN_MS, followMs = FOLLOW_MS } = {}) {
   const queue = []
   let next = 1, busy = false, holdUntil = 0, followUntil = 0, timer = null, turnTaken = false
-  function done (p, m) {
+  // What one job cost, told to the program.
+  function told (op, args, started, waited, first, m) {
+    if (onSlow && Date.now() - started > slowMs) { try { onSlow((args && args.name) || op, Date.now() - started, m.detail || null) } catch {} }
+    if (onTime) { try { onTime((args && args.name) || op, Date.now() - started, waited, first) } catch {} }
+  }
+  const failed = (m) => Object.assign(new Error(m.error.message), m.error)
+  const asked = (job) => Promise.resolve().then(() => run(job)).catch((e) => ({ ok: false, error: { message: (e && e.message) || String(e) } }))
+  // The queue's turn is over: `settle` answers its caller, and the next job starts.
+  function end (p, settle) {
     busy = false
     if (p.first) followUntil = Date.now() + followMs
-    if (onSlow && Date.now() - p.started > slowMs) { try { onSlow((p.args && p.args.name) || p.op, Date.now() - p.started, m.detail || null) } catch {} }
-    if (onTime) { try { onTime((p.args && p.args.name) || p.op, Date.now() - p.started, p.started - p.queued, !!p.first) } catch {} }
-    if (m.ok) p.ok(m.value); else { const e = new Error(m.error.message); Object.assign(e, m.error); p.no(e) }
+    settle()
     pump()
+  }
+  function done (p, m) {
+    told(p.op, p.args, p.started, p.started - p.queued, !!p.first, m)
+    end(p, () => { if (m.ok) p.ok(m.value); else p.no(failed(m)) })
+  }
+  // An atomic turn: its jobs run one after another, past the queue.
+  function turnOf (p) {
+    let waited = p.started - p.queued, over = false
+    const call = async (op, args) => {
+      if (over) throw new Error('this turn of the library has ended')
+      const started = Date.now(), before = waited
+      waited = 0
+      const m = await asked({ id: next++, op, args })
+      told(op, args, started, before, !!p.first, m)
+      if (!m.ok) throw failed(m)
+      return m.value
+    }
+    Promise.resolve().then(() => p.turn(call)).then((v) => { over = true; end(p, () => p.ok(v)) }, (e) => { over = true; end(p, () => p.no(e)) })
   }
   function pump () {
     if (busy || !queue.length) return
@@ -319,10 +352,11 @@ export function libraryQueue (run, { onSlow = null, onTime = null, slowMs = 5000
     turnTaken = !job.first && queue.some((q) => q.first)
     job.started = Date.now()
     busy = true
-    Promise.resolve().then(() => run(job)).then((m) => done(job, m), (e) => done(job, { ok: false, error: { message: (e && e.message) || String(e) } }))
+    if (job.turn) turnOf(job); else asked(job).then((m) => done(job, m))
   }
   const call = (op, args, first = false, unheld = false, turn = undefined) => new Promise((ok, no) => { queue.push({ id: next++, op, args, first, unheld, turnMs: turn, ok, no, queued: Date.now() }); pump() })
-  return { call, hold: (ms) => { holdUntil = Math.max(holdUntil, Date.now() + ms) } }
+  const atomic = (turn, first = false) => new Promise((ok, no) => { queue.push({ turn, first, unheld: false, ok, no, queued: Date.now() }); pump() })
+  return { call, atomic, hold: (ms) => { holdUntil = Math.max(holdUntil, Date.now() + ms) } }
 }
 
 // The thread's side of leafLibraryThread.

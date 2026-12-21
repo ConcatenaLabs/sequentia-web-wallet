@@ -136,6 +136,10 @@
 // when it holds more than half its budget out of round. For each asset it gives it keeps four
 // working coins worth at most a quarter of its budget each (D94; workingSizes and the README's
 // "Working coins"), cut inside rounds, and quotes no more than such a coin pays.
+// An offer the library still holds open that this run holds no more (made before a restart, or one
+// whose cancel failed) is cancelled `offer_ttl_seconds` after this run first saw it, so its coins
+// come back (swap-sweep.mjs). That cancel and the one of an expired offer in its list are each one turn
+// of the library, and neither is asked of an offer being completed or with a coin still `sending`.
 // A coin of a round is refreshed again only when it is merged (past `max_coins`): every refresh of
 // a coin of a round keeps the operator's capital out until the node it leaves comes back.
 import { createServer } from 'node:http'
@@ -143,6 +147,7 @@ import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { leafLibraryThread } from '../leaf-node.mjs'
+import { createSwapSweep, cancelOffer } from '../swap-sweep.mjs'
 import { spendableFrom } from '../../user-trade.js'
 import { requestSource } from './network-source.mjs'
 import { btcDesk } from './leaf-maker-btc.mjs'
@@ -1169,7 +1174,7 @@ export function payableView (coins, hopsOf, depthLimit) {
 // from it makes change one reassignment deeper (ownToRefresh does the same for its own coins).
 export function deepDue (coins, hopsOf, depthLimit) {
   if (depthLimit == null || !hopsOf) return []
-  return (coins || []).filter((c) => c && c.state === 'live' && c.kind === 'transfer' && (hopsOf.get(c.leaf_id) ?? -1) >= depthLimit - 2).map((c) => c.leaf_id)
+  return (coins || []).filter((c) => c && c.state === 'live' && (c.kind === 'transfer' || c.kind === 'fill') && !isOrderCoin(c) && (hopsOf.get(c.leaf_id) ?? -1) >= depthLimit - 2).map((c) => c.leaf_id)
 }
 
 // The arguments of a library command. One ahead of the queue (`first`) answers a taker (a firm
@@ -1625,6 +1630,7 @@ async function main () {
 
   const firm = new Map()   // swap -> { give_asset, give, expires }
   const gone = new Map()   // swap whose completion the operator refused -> { body, at }
+  const completing = new Map()   // swap -> acceptances of it being answered now
   const gaveUp = new Map()    // leaf -> when the maker gave it up in a round (a cut or a settle)
   let noPieces = false        // the library answered a refresh in pieces with one leaf: no cuts
   const seen = new Map()   // leaf_id -> first seen (ms), for settling received coins
@@ -1682,6 +1688,11 @@ async function main () {
   if (rester) log('the resting desk is open, its listings signed by', rester.makerPub)
 
   async function swapState (id, first = false) { return swapStates(await cmd('swaps', swapsArgs([id]), first), [id]).get(id) }
+  // A turn of the library that no other command enters, for a cancel (cancelOffer).
+  const atomic = (fn) => w.atomic((command) => fn((name, args) => command(name, commandArgs(args, false))))
+  // The offers the library holds open that `firm` does not (swap-sweep.mjs).
+  const sweep = createSwapSweep({ command: cmd, atomic, log, ttlMs: (cfg.offer_ttl_seconds ?? 300) * 1000, took: () => lastRan.get('swaps') ?? null,
+    keep: (id) => firm.has(id) || completing.has(id), onCancel: (id) => forgetChange(id) })
 
   // The upkeep leaves the library free at least as long as its last pass held it (the library's
   // time on its commands, upkeepDue), so a taker's firm offer or acceptance is as likely to find it
@@ -1810,9 +1821,18 @@ async function main () {
           const f = firm.get(id)
           if (!f) continue
           if (states.get(id) !== 'open') { firm.delete(id); continue }
-          if (t > f.expires) { try { await cmd('swap_cancel', { swap: id }); forgetChange(id) } catch (e) { log('cancel', id, e.message) } firm.delete(id); changed = true }
+          if (t <= f.expires) continue
+          // Left in the list, and asked again at the next pass, while it is being completed or a coin
+          // of it is `sending`. One that left the list meanwhile was completed or released.
+          try {
+            const r = await cancelOffer({ atomic, swap: id, leaves: f.leaves, keep: (x) => completing.has(x) || !firm.has(x) })
+            if (r && r.held) { if (r.held === 'unread') log('cancel', id, r.error && r.error.message); continue }
+            forgetChange(id)
+          } catch (e) { log('cancel', id, e.message) }
+          firm.delete(id); changed = true
         }
       }
+      try { if (await sweep.pass()) changed = true } catch (e) { log('swaps:', e.message) }
       // Coins it received, once rested, are refreshed in the operator's next round; all of them at
       // once when an offer was refused for what the maker holds out of round. From the pass's
       // reading, unless the pass rested, boarded or cancelled since, or a taker's offer or
@@ -1942,6 +1962,7 @@ async function main () {
   const srv = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x')
     const p = url.pathname.replace(/\/+$/, '')
+    let accepting = null   // the swap this request completes, kept from the sweep until it is answered
     if (req.method === 'OPTIONS') return send(res, 200, {})
     let asked = null
     try {
@@ -2028,6 +2049,9 @@ async function main () {
         return send(res, 200, { swap: o.swap, offer: o.offer, give: String(give), want: String(want), expires_at: Math.floor(expires / 1000) })
       }
       if (p === '/v1/accept') {
+        const id = String(b.swap)
+        completing.set(id, (completing.get(id) || 0) + 1)
+        accepting = id
         const st = await swapState(b.swap, true)
         if (st === 'done') return send(res, 200, { swap: b.swap, state: 'done' })
         // An offer whose completion the operator refused is gone: asked again, the same answer, at
@@ -2106,6 +2130,8 @@ async function main () {
         outOfRoundFull = true; readRoom(true).catch(() => {}); setImmediate(tick)
       }
       return send(res, 409, { error: e.message, kind: e.kind || null, ...(full ? { after_next_round: true } : {}) })
+    } finally {
+      if (accepting != null) { const n = completing.get(accepting) - 1; if (n) completing.set(accepting, n); else completing.delete(accepting) }
     }
   })
   const [host, port] = String(cfg.listen).split(':')
