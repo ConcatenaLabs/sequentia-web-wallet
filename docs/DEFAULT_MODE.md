@@ -503,7 +503,12 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
   (Pending). A page closed while the payment waits makes it when the wallet is next open, with
   what was reviewed, and Activity shows it the same way meanwhile; one closed at the moment the
   wallet was making it is never made a second time, and Balance says once "A payment of <amount>
-  <TICKER> may have gone before the page closed: check Activity before sending it again." One
+  <TICKER> may have gone before the page closed: check Activity before sending it again." Each
+  payment has its one Activity row from the moment **Send** is pressed, in the wallet that asked
+  it, and the row says how it ended: **Sent**; **Not sent**, "Nothing left your wallet."; or, when
+  the wallet cannot tell, **May have been sent**, "Check your balance before sending it again." A
+  payment to an address is looked for in the wallet's own record of such payments, and its row and
+  the warning are put right when it is found there. One
   made after the page reopened that does not go is said once on Balance: "<amount> <TICKER> was not
   sent: nothing left your wallet." The review of the same payment (asset, amount, recipient) asked
   again while one waits says "The same payment is already on its way: sending this pays it

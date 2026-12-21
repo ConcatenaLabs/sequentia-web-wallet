@@ -119,9 +119,9 @@ function page (leavesApi) {
   const src = [fn('findingStalled'), fn('findingTooLong'), fn('findingOn'), fn('walletOpening'), fn('setSyncStatus'), ensure,
     'return { setSyncStatus, ensureOnChain, line: () => $("syncStatus").innerHTML.replace(/<[^>]*>/g, "") }'].join('\n')
   // eslint-disable-next-line no-new-func
-  return new Function('leavesApi', 'DEFAULT_WORDS', '$', 'esc', 'whenText', 'OPEN_WAIT_MS', 'devMode', 'refuseIfVesting', 'instantAtoms', 'onItsWay', 'fmtAmount', 'assetMeta',
+  return new Function('leavesApi', 'DEFAULT_WORDS', '$', 'esc', 'whenText', 'OPEN_WAIT_MS', 'devMode', 'refuseIfVesting', 'instantAtoms', 'onItsWay', 'fmtAmount', 'assetMeta', 'walletTag',
     'let _syncState = null, _scannedOnce = true, _snap = { at: 1 }, _lastSyncOk = 0;\n' + src)(
-    leavesApi, DEFAULT_WORDS, $, (x) => String(x), () => 'just now', 50, () => false, () => {}, () => 0n, () => 0n, String, () => ({ precision: 8, ticker: 'X' }))
+    leavesApi, DEFAULT_WORDS, $, (x) => String(x), () => 'just now', 50, () => false, () => {}, () => 0n, () => 0n, String, () => ({ precision: 8, ticker: 'X' }), () => 't')
 }
 const mountWith = (w, extra = {}) => mountLeaves({ makeWorker: () => w, store: memStore(), walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
   pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }), serverInfo: async () => ({ operator: OP }), tickMs: 3_600_000, ...extra }, null, null)

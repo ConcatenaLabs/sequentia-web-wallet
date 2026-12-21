@@ -11,7 +11,8 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY, LeafError } from './leaves.js'
 import { settleWords } from './default-arca.js'
-import { putPending, stageWriter, dropPending, samePending } from './pending-sends.js'
+import { putPending, stageWriter, dropPending, samePending, sentNothing } from './pending-sends.js'
+import { noteAsked, noteEnded, dropAsked } from './instant-history.js'
 import { minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, offboardOutcome, arrivalMinutes, addressRoute } from './default-arca.js'
 
 const X = '75'.repeat(32)
@@ -117,11 +118,11 @@ function page (leavesApi) {
       modals.push({ m, ok, st, rows })
       return { m, ok, st }
     },
-    noteSent: () => {}, walletTag: () => 't', localStorage: memStore(), renderBalance: () => {}, renderHistory: () => {},
+    noteSent: () => {}, noteAsked, noteEnded, dropAsked, sentNothing, walletTag: () => 't', localStorage: memStore(), renderBalance: () => {}, renderHistory: () => {},
     followAddressPayments: async () => 'made', markTold: () => {}, offboardNewsText: () => '', OFFBOARD_FOLLOW_MS: 0,
     document: { body: { contains: () => false } }, performance: { now: () => Date.now() },
   }
-  const names = ['settleAhead', 'settleLine', 'sendStage', 'sendEnded', 'sameOnItsWay', 'onItsWay', 'settlesFirst', 'shortWords', 'noneNowWords', 'afterClose', 'waitFor', 'treeSendReview', 'offboardReview']
+  const names = ['settleAhead', 'settleLine', 'sendRow', 'sendNotMade', 'offboardIds', 'sendStage', 'sendEnded', 'sameOnItsWay', 'onItsWay', 'settlesFirst', 'shortWords', 'noneNowWords', 'afterClose', 'waitFor', 'treeSendReview', 'offboardReview']
   // A page without onItsWay (before this change) counts nothing on its way.
   const src = names.map((n) => n === 'onItsWay' && !html.includes('function onItsWay(') ? 'function onItsWay(){ return 0n; }' : fn(n)).join('\n') + '\nreturn { ' + names.join(', ') + ' };'
   const f = new Function(...Object.keys(deps), src)(...Object.values(deps))
