@@ -10859,7 +10859,8 @@ function ownSpendTxids(){
   const out = [];
   for (const t of C.wollet.transactions()){
     let spends = false; try { spends = Object.values(t.balance().toJSON()).some(v => BigInt(v) < 0n); } catch {}
-    if (spends) out.push({ txid: t.txid().toString() });
+    // hex(): the bytes the library holds, read only by a scan that needs them.
+    if (spends) out.push({ txid: t.txid().toString(), hex: () => t.tx().toString() });
   }
   return out;
 }
