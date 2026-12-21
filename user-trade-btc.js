@@ -128,7 +128,7 @@ export function lockFits (places, worth) {
   return big(worth) * 10n <= big(lim.room) * 9n
 }
 
-export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, firmMarginMs }) {
+export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) {
   // Read at each use: a page learns whether its Bitcoin Lightning is there after it starts.
   const B = () => deps.btc
   const post = (url, b) => deps.fetchJson(url, { method: 'POST', body: JSON.stringify(b) })
@@ -249,12 +249,6 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, fi
   // Takes the one step of a confirmed BTC trade; the record is written before anything is signed.
   async function confirm (choice, rec) {
     const o = choice.btc.offer
-    if (o.expires_at && Number(o.expires_at) * 1000 - now() < firmMarginMs) {
-      rec.state = 'failed'; rec.error = 'the firm offer lapsed before it was confirmed'; put(rec)
-      release(choice.entry.maker, o.swap)
-      if (choice.btc.invoice) B().cancelInvoice(choice.btc.invoice.payment_hash).catch(() => {})
-      const e = new Error('the price is no longer held'); e.code = 'lapsed'; throw e
-    }
     rec.maker = choice.entry.maker; rec.swap = o.swap; rec.dir = choice.dir
     rec.before = ((await run('coins')) || []).map((c) => c.leaf_id)
     if (choice.dir === 'sell') {
@@ -269,9 +263,6 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm, fi
         // meanwhile: a coin arrived or settled, and another one is chosen): nothing was signed, and
         // the price is asked again and shown, never paid on terms nobody saw.
         if (!/changed since it was shown/.test(String(e && e.message))) throw e
-        rec.state = 'failed'; rec.error = 'what the payment spends changed before it was confirmed'; put(rec)
-        release(choice.entry.maker, o.swap)
-        if (choice.btc.invoice) B().cancelInvoice(choice.btc.invoice.payment_hash).catch(() => {})
         const x = new Error('the price is no longer held'); x.code = 'lapsed'; x.cause = e; throw x
       }
       rec.change = r.change || null

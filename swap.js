@@ -7518,8 +7518,22 @@ async function listUnpostedPlaced(){
 // own history shows no payment to the script), twice, ten minutes apart. Even then it is archived
 // (ARCHIVE_KEY), never deleted: the record is the only copy of the order's terms (#708).
 const ARCHIVE_KEY = 'seqobCovenantOrders.archived.v1';
-function loadArchived(){ try { return JSON.parse(localStorage.getItem(ARCHIVE_KEY) || '[]') || []; } catch { return []; } }
-function saveArchived(list){ try { localStorage.setItem(ARCHIVE_KEY, JSON.stringify(list.slice(-200))); } catch {} }
+// -> { ok: true, list }, or { ok: false } when storage cannot be read or holds something that is
+// not a list (as readPlaced).
+function readArchived(){
+  try {
+    const text = localStorage.getItem(ARCHIVE_KEY);
+    if (!text) return { ok: true, list: [] };
+    const list = JSON.parse(text);
+    return Array.isArray(list) ? { ok: true, list } : { ok: false };
+  } catch { return { ok: false }; }
+}
+function loadArchived(){ const read = readArchived(); return read.ok ? read.list : []; }
+// -> whether the list was written. Never over an archive that could not be read.
+function saveArchived(list){
+  if (!readArchived().ok) return false;
+  try { localStorage.setItem(ARCHIVE_KEY, JSON.stringify(list.slice(-200))); return true; } catch { return false; }
+}
 // The explorer's answer, parsed; null for its 404; anything else throws (a read that decides nothing).
 async function explorerGet(path){
   const res = await esplora(path);
@@ -7556,10 +7570,12 @@ async function reconcileUnfundedPlaced(){
   }
   if (!changed) return;
   const away = PLACED.filter(r => r._orphan);
-  if (away.length) saveArchived(loadArchived().concat(away.map(r => ({ ...r, archivedAt: Date.now() }))));
+  // Not archived, a record stays where it is: it is the only copy of the order's terms.
+  const kept = away.length && !saveArchived(loadArchived().concat(away.map(r => ({ ...r, archivedAt: Date.now() }))));
+  if (kept) for (const r of away) delete r._orphan;
   PLACED = PLACED.filter(r => !r._orphan);
   savePlaced();
-  if (away.length){ try { C.toast && C.toast('Cleared an order that never reached the chain. Nothing left this wallet.'); } catch {} }
+  if (away.length && !kept){ try { C.toast && C.toast('Cleared an order that never reached the chain. Nothing left this wallet.'); } catch {} }
 }
 
 // ===========================================================================
@@ -10893,8 +10909,8 @@ async function restoreFromNotes(){
     } else if (res && res.done && res.settled){ archived.push({ ...rec, archivedAt: Date.now(), archivedWhy: 'done' }); put++; }
   }
   if (restored){ savePlaced(); ensureCovenantRelay(); }
-  if (put) saveArchived(archived);
-  writeList(NOTE_CHECKED_KEY, [...seen], 5000);
+  // An order that could not be archived is read again, not marked as looked at.
+  if (!put || saveArchived(archived)) writeList(NOTE_CHECKED_KEY, [...seen], 5000);
   return restored;
 }
 export async function scanLostOrders(force){
@@ -11071,10 +11087,12 @@ async function followPlaced(rec){
   if (res.done) return res.settled ? 'done' : 'spending';
   return 'unknown';
 }
+// -> whether the record was put away; one the archive cannot take stays.
 function archivePlaced(rec, why, live = rec){
-  saveArchived(loadArchived().concat([{ ...rec, archivedAt: Date.now(), archivedWhy: why }]));
+  if (!saveArchived(loadArchived().concat([{ ...rec, archivedAt: Date.now(), archivedWhy: why }]))) return false;
   PLACED = PLACED.filter(r => r !== live); savePlaced();
   _lastListed = _lastListed.filter(o => (o.offer_id || o.offerId) !== rec.offerId);   // its listing is over too
+  return true;
 }
 // -> whether any record changed.
 async function followPlacedCoins(){
@@ -11087,7 +11105,7 @@ async function followPlacedCoins(){
     let st; try { st = await followPlaced(rec); } catch { st = 'unknown'; }
     if (gen !== _signerGen) return false;
     if (st === 'resting') changed = true;
-    if (st === 'done'){ archivePlaced(rec, 'done'); changed = true; }
+    if (st === 'done' && archivePlaced(rec, 'done')) changed = true;
   }
   if (changed) savePlaced();
   return changed;

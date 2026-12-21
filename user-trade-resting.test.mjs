@@ -85,6 +85,7 @@ test('an order that moved is filled at its new coin only on the same terms', asy
   const e2 = engineOf(s2)
   const q2 = await e2.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
   await assert.rejects(e2.confirm(q2.choice, q2.ticket), (e) => e.code === 'lapsed', 'a new price is shown again, never taken')
+  assert.deepEqual(e2.records(), [], 'nothing was filled, so no trade is listed')
   assert.equal(s2.coins[0].state, 'live')
 })
 
@@ -418,3 +419,53 @@ test('a non-order source cannot reprice on the order-spent refusal', async () =>
   await assert.rejects(eng.confirm(choice, { payAsset: X, receiveAsset: Y, amountIn: '1', amountOut: '1' }), /refused/)
   assert.equal(eng.records()[0].state, 'failed')
 })
+
+for (const late of [false, true]) {
+  test(late ? 'a trade priced again whose price keeps lapsing past its time is returned with words'
+    : 'a trade priced again whose order moved to worse terms keeps its record and goes at the next price', async () => {
+    const s = standIn()
+    const DEAD = 'e1'.repeat(32)
+    s.coins[0].leaf_id = DEAD
+    const lib = s.lib.command.bind(s.lib)
+    let fills = 0, clock = Date.now()
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'order_fill_resting') {
+        fills++
+        if (fills === 1) {
+          s.coins[0].state = 'spent'
+          s.coins.push({ leaf_id: 'r1', asset: X, value: '2000000', state: 'live', expiry: 1800000000 })
+          const e = new Error(`refused: the server refused order_fill (409 double_spend): leaf ${DEAD} is already spent: the server co-signs one spend of a leaf`)
+          e.kind = 'server_refused'; throw e
+        }
+        if (fills === 2) {
+          // The order moved, and its new terms charge more.
+          s.worse = true
+          if (late) clock += 3600_000
+          const e = new Error('refused: order_moved'); e.code = 'order_moved'; throw e
+        }
+        return { order: ORDER, answer: { transfer_id: 'tr2', coins: [] } }
+      }
+      const v = lib(cmd, a)
+      if (cmd === 'order_fill_resting_quote') {
+        v.gives = s.coins.filter((c) => c.state === 'live' && c.asset === X).map((c) => c.leaf_id)
+        if (s.worse) { s.worse = false; v.fee = { ...v.fee, amount: '301' } }
+      }
+      return v
+    }
+    const eng = createEngine({ leaves: s.lib, fetchJson: async () => ({}), makers: () => [], relayBook: s.relayBook, relayFills: s.relayFills, admitted, store: s.store, now: () => clock })
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400503' })
+    let r = await eng.confirm(q.choice, q.ticket)
+    assert.equal(r.state, 'repricing')
+    const kept = eng.records()[0]
+    r = await eng.advance(kept)
+    assert.equal(fills, 2)
+    assert.equal(eng.records().length, 1)
+    if (late) {
+      assert.equal(r.state, 'returned'); assert.equal(r.whyKind, 'late')
+      return
+    }
+    assert.deepEqual(eng.records()[0], kept, 'as it was: still to be priced again')
+    r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'sent', JSON.stringify(r)); assert.equal(r.transfer, 'tr2'); assert.equal(r.id, kept.id)
+  })
+}

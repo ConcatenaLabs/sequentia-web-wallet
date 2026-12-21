@@ -404,3 +404,24 @@ test('temporary busy state defers automatic retry instead of dropping it', async
     assert.equal(calls, 2)
   } finally { ui?.destroy(); globalThis.setTimeout = original; globalThis.clearTimeout = clear }
 })
+
+for (const moved of [false, true]) {
+  test('a price that lapses after the screen was freed is priced again' + (moved ? ', unless another trade was started' : ''), async () => {
+    let refuse, quotes = 0
+    const alive = realSetTimeout(() => {}, 5000) // this file's page timers do not hold the process
+    const ticket = { payAsset: X, receiveAsset: Y, amountIn: '400000', amountOut: '300000', fees: [] }
+    const m = mount({ ...engineOf(standIn()), quote: async () => { quotes++; return { ok: true, ticket, choice: {} } },
+      confirm: () => new Promise((_, reject) => { refuse = reject }) }, 500000n, { confirmShownMs: 1 })
+    m.ui.state.ticket = ticket; m.ui.state.choice = {}; m.ui.render()
+    await m.root.querySelector('#ucConfirm').onclick()
+    assert.equal(m.ui.state.ticket, null); assert.equal(m.ui.state.amount, '')
+    if (moved) m.ui.state.amount = '7'
+    refuse(Object.assign(new Error('the price is no longer held'), { code: 'lapsed' }))
+    await new Promise((r) => realSetTimeout(r, 20))
+    if (moved) { assert.equal(quotes, 0); assert.equal(m.ui.state.amount, '7') } else {
+      assert.equal(quotes, 1); assert.equal(m.ui.state.amount, '400000')
+      assert.equal(m.ui.state.ticket, ticket); assert.equal(m.ui.state.note, USER_WORDS.priceMoved)
+    }
+    m.ui.destroy(); clearTimeout(alive)
+  })
+}
