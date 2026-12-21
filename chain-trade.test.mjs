@@ -109,6 +109,15 @@ async function confirmed (s, eng, amount = '400000') {
   return { q, rec }
 }
 const recOf = (eng, rec) => eng.records().find((x) => x.id === rec.id)
+// Changes a record as the browser holds it.
+function editRecord (s, id, change) {
+  for (const [k, v] of Object.entries(s.store.m)) {
+    const all = JSON.parse(v)
+    const r = Object.values(all).flat().find((x) => x && x.id === id)
+    if (r) { change(r); s.store.m[k] = JSON.stringify(all); return }
+  }
+  throw new Error('no record ' + id)
+}
 
 test('money only on the chain, no order on the chain: priced at once, the ticket says how long, never "try again"', async () => {
   const s = standIn()
@@ -486,4 +495,132 @@ test('no tree contribution needs no round wait even with a deep dust coin', asyn
   const q = await engineOf(s).quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
   assert.equal(q.ok, true)
   assert.equal(q.ticket.bringIn, 5)
+})
+
+// ---- a better price once the money is in (#754) ----
+async function afterMove (num, den) {
+  const s = standIn()
+  const eng = engineOf(s)
+  const { q, rec } = await confirmed(s, eng)
+  await tick()
+  s.rateNum = num; s.rateDen = den
+  s.credit(); s.t += 30_000
+  const r = await eng.advance(recOf(eng, rec))
+  assert.equal(r.state, 'sent', r.error)
+  assert.equal(s.accepts.length, 1)
+  return { q, r, paid: BigInt(s.accepts[0].split(':')[2]), got: BigInt(s.accepts[0].split(':')[1]) }
+}
+
+test('a better price once the money is in: the trade pays the ticket\'s net and receives more; the margin is not spent', async () => {
+  const { q, r, paid, got } = await afterMove(1n, 1n)
+  assert.equal(paid, 400000n - 2000n, 'the other side is paid the ticket\'s net')
+  assert.equal(got, 398000n)
+  assert.ok(got > BigInt(q.ticket.amountOut))
+  // With the trade's margins (192) and the move's fee (39), out of the 2,000 kept: the rest stays.
+  assert.equal(r.ticket.amountIn, String(398000n + 192n + 39n))
+})
+
+test('the same price once the money is in: the ticket\'s net is paid for the ticket\'s figure', async () => {
+  const { q, paid, got } = await afterMove(4n, 3n)
+  assert.equal(paid, 398000n)
+  assert.equal(String(got), q.ticket.amountOut)
+})
+
+test('a slightly worse price the margin still covers: the trade goes for no less than the ticket, within what it pays', async () => {
+  // The other side's price is a little above the ticket's: the net no longer buys its figure.
+  const { q, paid, got } = await afterMove(4n * 1002n, 3n * 1000n)
+  assert.ok(paid > 398000n && paid + 39n <= 400000n, String(paid))
+  assert.ok(got >= BigInt(q.ticket.amountOut), String(got))
+})
+
+// ---- the move's fee under its own name (#752) ----
+test('the move\'s fee is kept as boardFee; a composed trade\'s moveFee is never counted as it', async () => {
+  const { r } = await afterMove(4n, 3n)
+  assert.equal(r.boardFee, '39')
+  assert.equal(r.moveFee, undefined)
+
+  const fees = async (prior) => {
+    const s = standIn()
+    const eng = engineOf(s)
+    const ticket = { payAsset: X, receiveAsset: Y, amountIn: '1000', amountOut: '700', fees: [], source: 'settling' }
+    const rec = await eng.confirm({ source: 'settling', coins: [] }, ticket, null)
+    const again = await eng.confirm({ source: 'onchain-fill', entry: { id: 'o1', raw: {} }, fee: { asset: X, atoms: 1n } }, ticket, { ...rec, ...prior })
+      .catch(() => eng.records()[0])
+    return [again.ticket.amountIn, again.boardFee]
+  }
+  assert.deepEqual(await fees({ moveFee: '500' }), ['1000', undefined], 'not moved in: another meaning')
+  assert.deepEqual(await fees({ bringIn: X, boardFee: '39' }), ['1039', '39'])
+  assert.deepEqual(await fees({ bringIn: X, moveFee: '39' }), ['1039', '39'], 'a record written before the fee had its own name')
+})
+
+// The page reloaded: the wallet no longer says what the move cost, and the record still does.
+for (const [how, movedFees] of [['answers nothing', () => 0n], ['fails', () => { throw new Error('gone') }], ['is missing', undefined]]) {
+  for (const field of ['boardFee', 'moveFee']) {
+    test('the record\'s ' + field + ' caps the price again when movedFees ' + how, async () => {
+      const s = standIn()
+      const eng = engineOf(s, { movedFees })
+      const { rec } = await confirmed(s, eng)
+      await tick()
+      // A fee large enough that only counting it keeps the trade within what was accepted.
+      editRecord(s, rec.id, (r) => { r[field] = '5000' })
+      s.credit(); s.t += 30_000
+      const r = await eng.advance(recOf(eng, rec))
+      assert.equal(s.accepts.length, 0, 'the net no longer buys the ticket\'s figure within the cap')
+      assert.equal(r.state, 'returned')
+      assert.equal(r.whyKind, 'moved')
+    })
+  }
+}
+
+test('a trade priced again after a reload pays, the move\'s fee counted, no more than was accepted', async () => {
+  const s = standIn()
+  const eng = engineOf(s, { movedFees: () => 0n })
+  const { rec } = await confirmed(s, eng)
+  await tick()
+  editRecord(s, rec.id, (r) => { r.boardFee = '39' })
+  s.rateNum = 4n * 1002n; s.rateDen = 3n * 1000n
+  s.credit(); s.t += 30_000
+  const r = await eng.advance(recOf(eng, rec))
+  assert.equal(r.state, 'sent', r.error)
+  assert.ok(BigInt(r.ticket.amountIn) <= 400000n, r.ticket.amountIn)
+  assert.equal(r.boardFee, '39')
+})
+
+// ---- the fee taken in what is received, at its price (#754) ----
+test('1,000 at an equal price with a fee of 10 in what is received: 10 more is paid, not 11', async () => {
+  const s = standIn({ rateNum: 1n, rateDen: 1n })
+  const fetchJson = s.fetchJson
+  s.fetchJson = async (url, init) => {
+    const r = await fetchJson(url, init)
+    if (url.endsWith('/v1/quotes')) r.quotes[0].min_give = '1'
+    return r
+  }
+  const command = s.lib.command
+  s.lib.command = (cmd, a) => {
+    const r = command(cmd, a)
+    if (cmd !== 'swap_read') return r
+    return { ...r, gets: { asset: Y, value: String(BigInt(r.gets.value) - 10n) }, tops_up: { asset: Y, margin: '10' },
+      pays: { asset: X, margins: '0' }, change: { asset: X, value: '0' } }
+  }
+  s.chainDep = () => ({ atoms: s.chain, movable: s.chain, margin: 100n, minutes: 5 })
+  const eng = engineOf(s)
+  const { rec } = await confirmed(s, eng, '1100')
+  await tick()
+  editRecord(s, rec.id, (r) => { r.accepted.amountOut = '990' })
+  s.credit(); s.t += 30_000
+  const r = await eng.advance(recOf(eng, rec))
+  assert.equal(r.state, 'sent', r.error)
+  assert.equal(s.accepts.at(-1), 'swap-offer:1010:1010')
+})
+
+test('money on the chain under the network fee: the returned trade says it is too small to move, not to send it', async () => {
+  for (const tooSmall of [true, false]) {
+    const s = standIn()
+    const eng = engineOf(s, { bringIn: async () => ({ refused: 'nothing to board after the fee', ...(tooSmall ? { tooSmall } : {}) }) })
+    const { rec } = await confirmed(s, eng)
+    await tick()
+    const word = tradeStateWord(recOf(eng, rec))
+    assert.equal(word, tooSmall ? USER_WORDS.returnedTooSmall : USER_WORDS.returnedRefused)
+    assert.equal(/address/i.test(word), !tooSmall)
+  }
 })

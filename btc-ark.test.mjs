@@ -1,8 +1,9 @@
 // btc-ark.js: routes, figures, the board's amount, and the composer's deps.btc on the ark,
 // against a stand-in worker that answers as the wallet does.
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
-import { arkConfig, routeOf, destination, arkFigures, boardAmount, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept } from './btc-ark.js'
+import { arkConfig, routeOf, destination, arkFigures, boardAmount, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, RECEIVE_HISTORY_TIMEOUT_MS, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept } from './btc-ark.js'
 import { decodeBolt11 } from './bolt11.js'
 import { forbiddenIn } from './user-trade.js'
 
@@ -534,5 +535,87 @@ test('ark receive quote and settled movement expose net BTC and actual receive f
   assert.deepEqual(asked.find(x => x.command === 'receive_fee').args, { sats: '1000' })
   assert.deepEqual(await ark.lightning().invoiceStatus('ABCD'), { status: 'paid', preimage: 'bb', net: '950', receiveFee: '50' })
   assert.deepEqual(await ark.lightning().invoiceStatus('other'), { status: 'paid', preimage: 'bb' })
+  ark.close()
+})
+
+test('a paid receive names the net and fee beside the amount paid, and the page shows the net', async () => {
+  let state = 'paid'
+  let movements = [{ status: 'successful', subsystem: { name: 'bark.lightning_receive' }, metadata: { payment_hash: 'abcd' }, effective_balance: 950 }]
+  const { w, asked } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '950', total: '950' }),
+    receive_status: () => ({ state, amount: '1000' }),
+    history: () => movements,
+  })
+  const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await ark.open()
+  assert.deepEqual(await ark.received('ABCD'), { state: 'paid', amount: '1000', net: '950', receiveFee: '50' })
+  assert.deepEqual(await ark.received('other'), { state: 'paid', amount: '1000' })
+  // A figure above the amount paid is not a net of it.
+  movements = [{ ...movements[0], effective_balance: 1001 }]
+  assert.deepEqual(await ark.received('abcd'), { state: 'paid', amount: '1000' })
+  state = 'pending'
+  const before = asked.filter((x) => x.command === 'history').length
+  assert.deepEqual(await ark.received('abcd'), { state: 'pending', amount: '1000' })
+  assert.equal(asked.filter((x) => x.command === 'history').length, before, 'the history is read only once paid')
+  ark.close()
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  assert.match(html, /BTC_WORDS\.received\(fmtAtoms\(BigInt\(r\.net \|\| r\.amount \|\| sats\), 8\)\)/)
+})
+
+const paidReceive = (history, amount = '1000') => {
+  const { w } = standIn({ info: () => INFO, balance: () => ({ spendable: '950', total: '950' }), receive_status: () => ({ state: 'paid', amount, preimage: 'bb' }), history })
+  return { w, ark: mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 }) }
+}
+const receipt = (effective_balance, extra = {}) => ({ status: 'successful', subsystem: { name: 'bark.lightning_receive' }, metadata: { payment_hash: 'abcd' }, effective_balance, ...extra })
+
+test('malformed history entries are passed over: a paid receive never throws, and takes a well formed one', async () => {
+  const bad = [null, 7, 'x', {}, receipt('12.5'), receipt('abc'), receipt(''), receipt(-950), receipt(0), receipt(1.5), receipt({}), receipt(null), receipt(950, { metadata: { payment_hash: 5 } })]
+  let movements = bad
+  const { ark } = paidReceive(() => movements)
+  await ark.open()
+  assert.deepEqual(await ark.received('abcd'), { state: 'paid', amount: '1000', preimage: 'bb' })
+  movements = [...bad, receipt('950')]
+  assert.equal((await ark.received('abcd')).net, '950')
+  assert.equal((await ark.lightning().invoiceStatus('abcd')).receiveFee, '50')
+  ark.close()
+  for (const amount of ['abc', '-1', '1.5']) {
+    const x = paidReceive(() => [receipt(950)], amount)
+    await x.ark.open()
+    assert.deepEqual(await x.ark.received('abcd'), { state: 'paid', amount, preimage: 'bb' })
+    x.ark.close()
+  }
+})
+
+test('of several successful receives of one hash, the largest figure within the amount paid is the net', async () => {
+  const { ark } = paidReceive(() => [receipt(1200), receipt(400), receipt(950), receipt(-5)])
+  await ark.open()
+  assert.deepEqual(await ark.received('abcd'), { state: 'paid', amount: '1000', preimage: 'bb', net: '950', receiveFee: '50' })
+  ark.close()
+})
+
+test('a history that does not answer holds "paid" back a few seconds, not the wallet\'s full wait', async (t) => {
+  const { w, ark } = paidReceive(() => [])
+  await ark.open()
+  const post = w.postMessage
+  let asked
+  const historyAsked = new Promise((resolve) => { asked = resolve })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  w.postMessage = (m) => {
+    if (m.args.command === 'history') return asked()
+    if (m.args.command === 'receive_status') return queueMicrotask(() => w.onmessage({ data: { id: m.id, ok: true, value: { state: 'paid', amount: '1000' } } }))
+    post(m)
+  }
+  let got = null
+  const p = ark.received('abcd').then((r) => { got = r })
+  await historyAsked
+  t.mock.timers.tick(RECEIVE_HISTORY_TIMEOUT_MS - 1)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(got, null)
+  t.mock.timers.tick(1)
+  await p
+  assert.deepEqual(got, { state: 'paid', amount: '1000' })
+  assert.ok(RECEIVE_HISTORY_TIMEOUT_MS <= 5_000)
+  t.mock.timers.reset()
   ark.close()
 })

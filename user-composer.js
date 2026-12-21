@@ -591,8 +591,9 @@ export function mountUserComposer (ctx) {
       seenEnds()
       // A price no longer held is priced again, and shown before anything is signed.
       if (e && e.code === 'lapsed') { reset(); S.note = USER_WORDS.priceMoved; S.busy = false; await review({ quiet: true }); S.note = S.ticket ? USER_WORDS.priceMoved : S.note; paintTicket(); return }
-      // A record the browser has no room to keep refuses the trade before anything is signed: said as it is.
-      reset(); S.error = e && e.code === 'storage-full' ? e.message : /require-checkpoint-exit/.test(String((e && e.message) || '')) ? USER_WORDS.notYet : USER_WORDS.failed
+      // A record the browser has no room to keep refuses the trade before anything is signed, and a
+      // wait for money to be ready that ran out has its own plain words: each said as it is.
+      reset(); S.error = e && (e.code === 'storage-full' || e.code === 'not_live_gave_up') ? e.message : /require-checkpoint-exit/.test(String((e && e.message) || '')) ? USER_WORDS.notYet : USER_WORDS.failed
     } finally { S.busy = false; paintTicket(); paintTrades(); follow() }
   }
 

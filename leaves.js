@@ -2183,6 +2183,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // that keeps a payment across a closed page asks again only one that was 'waiting'.
   async function paying (command, args, stage = null) {
     let notLive = 0
+    let notLiveSince = null
     for (let i = 0; ; i++) {
       if (typeof stage === 'function') await stage('asking')
       try { return await run(command, args) } catch (e) {
@@ -2190,7 +2191,14 @@ export function mountLeaves (ctx, root, settingsRoot) {
         // A coin just moved in that the wallet reads final and the operator does not yet ("pending,
         // not live": its view of the chain a block behind the wallet's, at anchor depth 0): asked
         // again every few seconds, up to NOT_LIVE_MS, after reading the wallet again. Never shown.
-        if (e instanceof LeafError && /\bnot_live\b/.test(String(e.code || '') + ' ' + String(e.message || '')) && notLive * NOT_LIVE_EVERY_MS < NOT_LIVE_MS) {
+        if (e instanceof LeafError && /\bnot_live\b/.test(String(e.code || '') + ' ' + String(e.message || ''))) {
+          // Past that: said in plain words with how long was waited, never the library's own text.
+          if (notLive * NOT_LIVE_EVERY_MS >= NOT_LIVE_MS) {
+            log(`[leaves] ${command}: still not live: ${e.message}`)
+            const waited = Math.max(now() - notLiveSince, notLive * NOT_LIVE_EVERY_MS)
+            throw new LeafError({ kind: 'refused', code: 'not_live_gave_up', message: DEFAULT_WORDS.notLiveGaveUp(Math.round(waited / 60_000)) })
+          }
+          if (notLiveSince == null) notLiveSince = now()
           notLive++
           if (notLive === 1) log(`[leaves] ${command}: the operator does not call the coin live yet; asked again in a moment`)
           await sleep(NOT_LIVE_EVERY_MS)

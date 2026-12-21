@@ -20,6 +20,9 @@
 import { readPayCode } from './pay-code.js'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
+// A positive whole number of sats as a bigint, else null. Never throws.
+const positive = (v) => (typeof v === 'bigint' ? (v > 0n ? v : null)
+  : (Number.isSafeInteger(v) || typeof v === 'string') && /^[1-9]\d*$/.test(String(v)) ? BigInt(v) : null)
 
 // Every string default mode shows for BTC here, in one place, so the words default mode never
 // says can be checked against all of them (btc-ark.test.mjs; docs/DEFAULT_MODE.md).
@@ -116,6 +119,8 @@ export const EXIT_MOVING_MS = 60_000
 // How long a worker request may take before the page stops waiting on it (a payment waits for
 // its route; everything else answers in seconds).
 export const RUN_TIMEOUT_MS = 90_000
+// The history read that only adds a paid receive's net and fee: never worth holding "paid" back for.
+export const RECEIVE_HISTORY_TIMEOUT_MS = 5_000
 export const PAY_TIMEOUT_MS = 180_000
 // How often the balance is read again while the page is open (the wallet's own store: cheap), and
 // how often the wallet is asked to sync with its server and the chain besides its daemon.
@@ -628,11 +633,30 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     if (!d || !d.ok || d.descriptionHash !== want) throw new Error('the ark made an invoice that does not commit to the description asked for')
     return r
   }
-  // Whether it was paid: the wallet's daemon claims a payment as soon as the server holds it.
+  // What a paid receive kept and what it cost, from the wallet's history: { net, receiveFee } in
+  // sats, or {} when the history does not say.
+  async function settledNet (hash, amount) {
+    const paid = positive(amount)
+    if (paid == null) return {}
+    const movements = await run('history', {}, RECEIVE_HISTORY_TIMEOUT_MS).catch(() => [])
+    const want = String(hash).toLowerCase()
+    // Of several successful receives of the hash, the largest figure that is a net of the amount paid.
+    let net = null
+    for (const m of Array.isArray(movements) ? movements : []) {
+      const h = m?.metadata?.payment_hash
+      if (m?.status !== 'successful' || m.subsystem?.name !== 'bark.lightning_receive' || typeof h !== 'string' || h.toLowerCase() !== want) continue
+      const v = positive(m.effective_balance)
+      if (v != null && v <= paid && (net == null || v > net)) net = v
+    }
+    return net == null ? {} : { net: String(net), receiveFee: String(paid - net) }
+  }
+  // Whether it was paid: the wallet's daemon claims a payment as soon as the server holds it. Once
+  // paid, `amount` is what was paid; `net` and `receiveFee` are added when the history says.
   async function received (hash) {
     const r = await run('receive_status', { hash, claim: true })
-    if (r.state === 'paid') refresh().catch(() => {})
-    return r
+    if (r.state !== 'paid') return r
+    refresh().catch(() => {})
+    return { ...r, ...await settledNet(hash, r.amount) }
   }
 
   // The composer's deps.btc (user-trade-btc.js), on the ark: its invoices, its payments.
@@ -651,11 +675,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       async decode (inv) { return read(inv) },
       async invoiceStatus (hash) {
         const r = await run('receive_status', { hash, claim: true })
-        if (r.state === 'paid') {
-          const movements = await run('history').catch(() => [])
-          const m = (Array.isArray(movements) ? movements : []).find((m) => m.status === 'successful' && m.subsystem?.name === 'bark.lightning_receive' && m.metadata?.payment_hash?.toLowerCase() === String(hash).toLowerCase())
-          return { status: 'paid', preimage: r.preimage, ...(m && r.amount != null && big(m.effective_balance) > 0n && big(r.amount) >= big(m.effective_balance) ? { net: String(m.effective_balance), receiveFee: String(big(r.amount) - big(m.effective_balance)) } : {}) }
-        }
+        if (r.state === 'paid') return { status: 'paid', preimage: r.preimage, ...await settledNet(hash, r.amount) }
         if (r.state === 'unknown') return { status: 'unknown' }
         return { status: 'unpaid' }
       },
