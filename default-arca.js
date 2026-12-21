@@ -198,6 +198,7 @@ export const DEFAULT_WORDS = Object.freeze({
   // Once the money was in, the payment's fees came to more than the review showed: nothing was
   // sent, and the review shows the payment again with its fee now.
   feeMoved: 'The fee changed while your money was moved in, so nothing was sent. Here it is with the fee now.',
+  feeRose: 'The fee went up, so nothing was sent. Here it is with the fee now.',
   // The same, with the true wait: the library's (`settle_first`'s `final_in_seconds`) once it has
   // said, the operator's round, block and anchor depth before (settleMinutes); past it, that it
   // takes longer and still goes by itself.

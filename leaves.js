@@ -443,6 +443,20 @@ export function frozenSentence (amount, ticker) {
   return `${amount} ${ticker} is frozen by its issuer: it can't be sent until the issuer lifts the freeze.`
 }
 
+// The library's `send` arguments for a payment to a receive code. A bound that is given but is no
+// count of atoms is refused here: sent empty the library cannot read it, and left out it would
+// bound nothing.
+export function sendArgs (text, amount, asset, opts = null) {
+  const args = { request: text, amount: String(amount), asset }
+  const { shown, maxFee } = opts || {}
+  if (shown != null) args.shown = shown
+  if (maxFee != null) {
+    if (!/^\d+$/.test(String(maxFee))) throw new LeafError({ kind: 'parse', message: `the most the fee may be is not a count of atoms: "${maxFee}"` })
+    args.max_fee = String(maxFee)
+  }
+  return args
+}
+
 // A refusal for developer mode: the plain sentence first, when there is one, then the server's own
 // words in brackets ("This receive code was paid already… (… 409 key_reused …)"), so a developer
 // reads what to do as well as what the server said.
@@ -456,6 +470,12 @@ export function devRefusal (e) {
 // plainly; every other refusal as it is.
 export function plainRefusal (e, assetMeta = () => null) {
   const m = String((e && e.message) || '')
+  // The library's `send` held to what the page showed (`max_fee`, `shown`): it names the asset by
+  // its id. The page shows the payment again with the fee now.
+  if (/the payment's fee is \d+ of asset \S+, above the \d+ allowed/.test(m))
+    return new LeafError({ kind: e.kind || 'refused', code: 'fee_over', status: e.status, message: FEE_OVER_WORDS })
+  if (/the payment's \w+ changed since it was shown/.test(m))
+    return new LeafError({ kind: e.kind || 'refused', code: 'quote_changed', status: e.status, message: QUOTE_CHANGED_WORDS })
   if (/change would be below the operator's smallest leaf/.test(m))
     return new LeafError({ kind: e.kind || 'refused', code: e.code, status: e.status, message: m });
   if (/^\d+ is below the operator's smallest leaf/.test(m)) {
@@ -491,6 +511,8 @@ export const DECLINED_WORDS = 'This payment was declined; nothing was sent.'
 // update it: in its words, plainly.
 export const UPDATE_WORDS = 'This wallet is out of date for this: update it, then try again. Nothing was taken.'
 
+export const FEE_OVER_WORDS = 'The fee is now more than was shown, so nothing was sent.'
+export const QUOTE_CHANGED_WORDS = 'The payment changed since it was shown, so nothing was sent.'
 export const CODE_PAID_WORDS = 'This receive code was paid already: ask for a new one. Nothing was sent.'
 
 // A refusal of the operator's equivocation bond (missing, in notice, or worth less than
@@ -3340,13 +3362,16 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // day before it lapses, or a new one. -> { text, owner }
     receiveCode,
     // Pays a receive code in the tree, as a person asked (first in line, through the next round
-    // when it needs a planned coin), and reads what it moved.
-    payCode: (text, amount, asset, stage = null) => {
+    // when it needs a planned coin), and reads what it moved. The library holds the payment, where
+    // it is signed, to `opts.maxFee` (the most its fee may be, in atoms of the asset) and to
+    // `opts.shown` (a `send_quote` answer, matched exactly: coins chosen again after a wait fail it).
+    payCode: (text, amount, asset, stage = null, opts = null) => {
+      const args = sendArgs(text, amount, asset, opts)
       const t0 = now()
       return asking(async () => {
         while (S.busy) await sleep(50)
         const t1 = now()
-        const v = await act('send', () => paying('send', { request: text, amount: String(amount), asset }, stage), { answerFirst: true }).catch((e) => { throw dev() ? devRefusal(e) : plainRefusal(e, ctx.assetMeta) })
+        const v = await act('send', () => paying('send', args, stage), { answerFirst: true }).catch((e) => { throw dev() ? devRefusal(e) : plainRefusal(e, ctx.assetMeta) })
         log(`[leaves] send: waited ${t1 - t0} ms for the wallet, paid in ${now() - t1} ms`)
         if (ctx.onChange) try { ctx.onChange() } catch {}
         return v
