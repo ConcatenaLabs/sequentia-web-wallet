@@ -926,6 +926,23 @@ export function createEngine (deps) {
     return a && a.fundable != null ? big(a.fundable) : null
   }
 
+  // A BTC desk's quotes read again, once for each desk in a price (`desks`: those already read) and
+  // only within its time (`until`): a desk that does not answer by then is given up on, so its offer
+  // is let go of at once. The levels are held to the price feed as any are. -> entries, or null.
+  async function readDeskAgain (maker, payAsset, receiveAsset, until, desks) {
+    const left = until - Date.now()
+    if (!(left > 0) || desks.has(maker)) return null
+    desks.add(maker)
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+    let timer
+    const late = new Promise((resolve) => { timer = setTimeout(() => { resolve(null); if (ctrl) ctrl.abort() }, left) })
+    try {
+      const q = await Promise.race([deps.fetchJson(maker + '/v1/quotes', ctrl ? { signal: ctrl.signal } : undefined), late])
+      if (!q || Date.now() >= until) return null
+      return makerEntries(maker, q.quotes, { payAsset, receiveAsset }).filter((e) => nearFeed(e, payAsset, receiveAsset))
+    } finally { clearTimeout(timer) }
+  }
+
   // The step of the price being made, for the person's progress (tradeSteps), set by quote.
   let quoteStep = null
   // Firm terms of one entry for `pay` atoms, priced by the library. -> a candidate or null.
@@ -945,13 +962,11 @@ export function createEngine (deps) {
     // not hold.
     const size = sizeEntry(entry, pay < have ? pay : have)
     if (!size) return null
-    if (entry.source === 'btc-gateway') return btcT.firm(entry, payAsset, receiveAsset, pay, have, size, quoteStep, (e, at) => { if (refusalSeen) refusalSeen(e, at) }, async () => {
-      if (Date.now() >= until || refreshedDesks.has(entry.maker)) return null
-      refreshedDesks.add(entry.maker)
-      const q = await deps.fetchJson(entry.maker + '/v1/quotes')
-      if (Date.now() >= until) return null
-      return makerEntries(entry.maker, q.quotes, { payAsset, receiveAsset })
-    })
+    if (entry.source === 'btc-gateway') {
+      const desks = refreshedDesks
+      return btcT.firm(entry, payAsset, receiveAsset, pay, have, size, quoteStep, (e, at) => { if (refusalSeen) refusalSeen(e, at) },
+        () => readDeskAgain(entry.maker, payAsset, receiveAsset, until, desks))
+    }
     if (entry.source === 'leaf-resting') return firmResting(entry, payAsset, receiveAsset, pay, have, size, hard)
     if (entry.source === 'onchain-fill') return firmOnchain(entry, payAsset, receiveAsset, pay, have)
     if (entry.source === 'covenant-round') {
@@ -1283,14 +1298,15 @@ export function createEngine (deps) {
   }
 
   // Lets go of a priced choice that is not taken: the maker's held offer, and the wallet's own
-  // Bitcoin invoice for it.
+  // Bitcoin invoice for it, on the wallet that made it.
   function drop (c, btc = deps.btc) {
     if (!c) return
     if (c.source === 'composed') { drop(c.first, btc); return }
     if (c.offer) release(c.entry.maker, c.offer.swap)
     if (c.btc) {
       btcT.release(c.entry.maker, c.btc.offer && c.btc.offer.swap)
-      if (c.btc.invoice && btc) Promise.resolve(btc.cancelInvoice(c.btc.invoice.payment_hash)).catch(() => {})
+      const wallet = c.btc.wallet || btc
+      if (c.btc.invoice && wallet) Promise.resolve(wallet.cancelInvoice(c.btc.invoice.payment_hash)).catch(() => {})
     }
   }
 

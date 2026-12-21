@@ -67,7 +67,7 @@ const fn = (s, head) => { const i = s.indexOf(head); assert.ok(i >= 0, head); re
 test('the BTC desk says each step of the price as it starts', () => {
   const f = fn(btc, 'async function firm (')
   const at = (k) => f.indexOf(`step('${k}')`)
-  assert.ok(at('invoice') > 0 && at('invoice') < f.indexOf('B().invoice(') && f.indexOf('B().invoice(') < at('firm'))
+  assert.ok(at('invoice') > 0 && at('invoice') < f.indexOf('b.invoice(') && f.indexOf('b.invoice(') < at('firm'))
   assert.ok(at('firm') < f.indexOf("'/v1/btc/firm'") && f.indexOf("'/v1/btc/firm'") < at('check'))
   assert.ok(at('check') < f.indexOf("run('lightning_pay_quote'"))
 })

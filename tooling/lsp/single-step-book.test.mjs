@@ -75,6 +75,12 @@ test('a BTC trade is one hash-lock: BTC over Lightning, the asset in the tree, a
   assert.deepEqual(es.map((e) => e.source), ['btc-gateway'])
 })
 
+test('a quote whose smallest take is negative or does not read prices nothing', () => {
+  const read = (min_give) => makerEntries('m', [{ give_asset: Y, want_asset: X, rate_num: '1', rate_den: '1', max_give: '100', min_give }], { payAsset: X, receiveAsset: Y })
+  for (const bad of ['-5', -1, 'lots', '1.5', '']) assert.deepEqual(read(bad), [], String(bad))
+  for (const none of [undefined, null, '0']) assert.equal(read(none)[0].minReceive, 1n, String(none))
+})
+
 test('a pair is offered only as the drill admitted it, on its chain', () => {
   const pairs = { chains: { g1: { pairs: [{ pay: X, receive: Y, sources: ['leaf-maker'] }, { pay: Y, receive: X, sources: [] }] } } }
   assert.deepEqual(admittedSources(pairs, 'g1', X, Y), ['leaf-maker'])

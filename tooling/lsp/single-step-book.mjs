@@ -31,6 +31,11 @@ import { classifyRelayOffer } from './unified-book.mjs'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 const ceilDiv = (a, b) => (a + b - 1n) / b
+// A quote's smallest take: none named is 0; one that is negative or does not read is -1.
+const least = (v) => {
+  if (v == null) return 0n
+  try { const n = v === '' ? -1n : BigInt(v); return n < 0n ? -1n : n } catch { return -1n }
+}
 
 // The fewest parties who must act after the person confirms, per source (design 3.2).
 export const SOURCE_PARTIES = Object.freeze({ 'onchain-fill': 0, 'covenant-round': 1, 'leaf-resting': 1, 'leaf-maker': 2, 'btc-gateway': 2 })
@@ -43,8 +48,8 @@ export function makerEntries (maker, quotes, { payAsset, receiveAsset }) {
   const out = []
   for (const q of quotes || []) {
     if (!q || q.give_asset !== receiveAsset || q.want_asset !== payAsset) continue
-    const rateNum = big(q.rate_num), rateDen = big(q.rate_den), max = big(q.max_give), min = big(q.min_give)
-    if (rateNum <= 0n || rateDen <= 0n || max <= 0n || max < min) continue
+    const rateNum = big(q.rate_num), rateDen = big(q.rate_den), max = big(q.max_give), min = least(q.min_give)
+    if (rateNum <= 0n || rateDen <= 0n || max <= 0n || min < 0n || max < min) continue
     const source = q.give_asset === 'BTC' || q.want_asset === 'BTC' ? 'btc-gateway' : 'leaf-maker'
     out.push({ source, id: `${maker}#${q.give_asset}:${q.want_asset}`, maker, rateNum, rateDen,
       maxReceive: max, minReceive: min > 0n ? min : 1n, lot: 0n, raw: q, ...(q.after_next_round ? { soon: true } : {}) })

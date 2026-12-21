@@ -57,6 +57,10 @@ const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 
 const ceilDiv = (a, b) => (a + b - 1n) / b
 
+// Whether a level of a desk's quotes can price anything: a positive rate, and bounds in order.
+const usable = (e) => !!e && [e.rateNum, e.rateDen, e.minReceive, e.maxReceive].every((v) => typeof v === 'bigint') &&
+  e.rateNum > 0n && e.rateDen > 0n && e.minReceive >= 0n && e.maxReceive >= e.minReceive
+
 // What the wallet allows the Bitcoin leg: a Bitcoin block at half its pace (the clocks meet only
 // in wall time), the blocks a payment's lock may run past its final delta, and the hour the
 // receiver keeps to claim after the latest moment the preimage can come out.
@@ -132,7 +136,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
   // Read at each use: a page learns whether its Bitcoin Lightning is there after it starts.
   const B = () => deps.btc
   const post = (url, b) => deps.fetchJson(url, { method: 'POST', body: JSON.stringify(b) })
-  const release = (maker, swap) => { if (maker && swap) Promise.resolve(post(maker + '/v1/btc/release', { swap })).catch(() => {}) }
+  const release = (maker, swap) => { if (maker && swap) try { Promise.resolve(post(maker + '/v1/btc/release', { swap })).catch(() => {}) } catch {} }
   // The calls to pay this page has made that have not answered yet, by payment hash.
   const payCalls = new Map()
   // Before a smaller offer is asked for, the larger one is let go of and the maker has answered:
@@ -141,109 +145,159 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
 
   // Firm terms of one entry (source 'btc-gateway') for `pay` of the pay asset. `onStep(key)`, when
   // given, is told each step as it starts (user-trade.js tradeSteps); `onRefused(e)` is told the
-  // wallet's own refusal of the payment it checks.
+  // wallet's own refusal of the payment it checks. `refresh`, when given, reads the desk's levels
+  // again (null when it is not to be read): asked at most once, when a firm offer is over the
+  // level's price and nothing else is wrong with it, since the desk's price may have moved since its
+  // quotes were read.
   async function firm (entry, payAsset, receiveAsset, pay, have, sized, onStep = null, onRefused = null, refresh = null) {
-    if (!B()) return null
+    // The wallet read once: every step of these terms, and what lets go of them, is on the same one.
+    const b = B()
+    if (!b || !usable(entry)) return null
+    // What a candidate keeps of it, to let go of its invoice there. Not enumerable: never stored.
+    const onWallet = (parts) => Object.defineProperty(parts, 'wallet', { value: b })
     const step = (k) => { if (onStep) try { onStep(k) } catch {} }
     let size = sized
-    if (receiveAsset === 'BTC') {
-      // Selling an asset for BTC: the wallet's invoice first, so the maker's receive is under the
-      // wallet's hash.
-      let sats = size.receive
-      for (let i = 0; i < 4; i++) {
-        let inv, o, q
-        step('invoice')
-        try { inv = await B().invoice({ sats, description: 'trade' }) } catch (e) { log('[user trade] btc invoice:', e.message); return null }
-        step('firm')
-        try { o = await post(entry.maker + '/v1/btc/firm', { give_asset: 'BTC', want_asset: payAsset, give: String(sats), invoice: inv.invoice }) }
-        catch (e) { log('[user trade] maker btc firm:', e.message); B().cancelInvoice(inv.payment_hash).catch(() => {}); return null }
-        const drop = () => { release(entry.maker, o.swap); B().cancelInvoice(inv.payment_hash).catch(() => {}) }
-        step('check')
-        // The wallet's own refusal (its coins of the asset fall short now) is told to the quote, which
-        // then says so, never that the other side gave no price (#666).
-        try { q = await run('lightning_pay_quote', { invoice: o.invoice, asset: payAsset, max_fee_ppm: maxFeePpm }) } catch (e) { log('[user trade] lightning_pay_quote:', e.message); if (onRefused) try { onRefused(e, { paying: big(o.want) }) } catch {} drop(); return null }
-        // The maker's invoice is under the wallet's own hash, for the asset paid, at the price quoted.
-        const fair = ceilDiv(sats * entry.rateNum, entry.rateDen)
-        if (q.payment_hash !== inv.payment_hash || q.asset !== payAsset || big(q.amount) !== big(o.want) || big(o.want) > fair) { log('[user trade] the maker\'s btc terms are not the quote\'s'); drop(); return null }
-        // The change the payment leaves is settled in the operator's next round as part of the trade,
-        // so a wallet that sells again and again does not pile up reassignments on it; the settle's
-        // fee, at the change's expiry (the earliest of the coins it comes from), is on the ticket.
-        let sc = null
-        if (big(q.change) > 0n && Array.isArray(q.gives)) {
-          try {
-            const given = ((await run('coins')) || []).filter((c) => q.gives.includes(c.leaf_id))
-            const expiry = Math.min(...given.map((c) => Number(c.expiry)).filter((x) => x > 0))
-            sc = await run('settle_quote', { asset: payAsset, value: String(q.change), expiry })
-          } catch (e) { log('[user trade] settle_quote:', e.message); drop(); return null }
+    // Lets go of the offer and the invoice in hand, when there are any.
+    let held = null
+    const cancel = (hash) => { try { Promise.resolve(b.cancelInvoice(hash)).catch(() => {}) } catch (e) { log('[user trade] btc cancel:', e && e.message) } }
+    let refreshed = false
+    // Whether the desk's levels, read again, price `want` of the pay asset for `n` of the other:
+    // then that level is the one held to from here on. A firm offer is never its own price.
+    // Never throws: whatever goes wrong reads as not repriced.
+    const repriced = async (n, want) => {
+      if (!refresh || refreshed) return false
+      refreshed = true
+      try {
+        const fresh = ((await refresh()) || []).find((e) => usable(e) && n >= e.minReceive && n <= e.maxReceive && want <= ceilDiv(n * e.rateNum, e.rateDen))
+        if (!fresh) return false
+        entry = fresh.minReceive > 0n ? fresh : { ...fresh, minReceive: 1n }
+        return true
+      } catch (e) { log('[user trade] btc quotes refresh:', e && e.message); return false }
+    }
+    const terms = async () => {
+      if (receiveAsset === 'BTC') {
+        // Selling an asset for BTC: the wallet's invoice first, so the maker's receive is under the
+        // wallet's hash.
+        let sats = size.receive
+        for (let i = 0; i < 4; i++) {
+          let inv, o, q
+          step('invoice')
+          try { inv = await b.invoice({ sats, description: 'trade' }) } catch (e) { log('[user trade] btc invoice:', e.message); return null }
+          held = () => cancel(inv.payment_hash)
+          step('firm')
+          try { o = await post(entry.maker + '/v1/btc/firm', { give_asset: 'BTC', want_asset: payAsset, give: String(sats), invoice: inv.invoice }) }
+          catch (e) { log('[user trade] maker btc firm:', e.message); held(); return null }
+          const drop = () => { release(entry.maker, o && o.swap); cancel(inv.payment_hash) }
+          held = drop
+          step('check')
+          // The wallet's own refusal (its coins of the asset fall short now) is told to the quote, which
+          // then says so, never that the other side gave no price (#666).
+          try { q = await run('lightning_pay_quote', { invoice: o.invoice, asset: payAsset, max_fee_ppm: maxFeePpm }) } catch (e) { log('[user trade] lightning_pay_quote:', e.message); if (onRefused) try { onRefused(e, { paying: big(o.want) }) } catch {} drop(); return null }
+          // The maker's invoice is under the wallet's own hash, for the asset paid, at the price quoted.
+          const hashBad = q.payment_hash !== inv.payment_hash
+          const assetBad = q.asset !== payAsset
+          const amountBad = big(q.amount) !== big(o.want)
+          if (hashBad) log('[user trade] btc invoice hash: not the wallet\'s')
+          if (assetBad) log(`[user trade] btc invoice asset: invoice=${q.asset} paid=${payAsset}`)
+          if (amountBad) log(`[user trade] btc invoice amount: invoice=${q.amount} want=${o.want}`)
+          const fair = ceilDiv(sats * entry.rateNum, entry.rateDen)
+          let priceBad = big(o.want) > fair
+          if (priceBad) {
+            log(`[user trade] btc invoice price: want=${o.want} book=${fair}`)
+            if (!hashBad && !assetBad && !amountBad) priceBad = !(await repriced(sats, big(o.want)))
+          }
+          if (hashBad || assetBad || amountBad || priceBad) { drop(); return null }
+          // The change the payment leaves is settled in the operator's next round as part of the trade,
+          // so a wallet that sells again and again does not pile up reassignments on it; the settle's
+          // fee, at the change's expiry (the earliest of the coins it comes from), is on the ticket.
+          let sc = null
+          if (big(q.change) > 0n && Array.isArray(q.gives)) {
+            try {
+              const given = ((await run('coins')) || []).filter((c) => q.gives.includes(c.leaf_id))
+              const expiry = Math.min(...given.map((c) => Number(c.expiry)).filter((x) => x > 0))
+              sc = await run('settle_quote', { asset: payAsset, value: String(q.change), expiry })
+            } catch (e) { log('[user trade] settle_quote:', e.message); drop(); return null }
+          }
+          const spends = big(q.spends) + (sc ? big(sc.fee) : 0n)
+          const limit = pay < have ? pay : have
+          if (spends > limit) {
+            held = null
+            cancel(inv.payment_hash)
+            await releaseNow(entry.maker, o.swap)
+            sats = sats - ((spends - limit) * entry.rateDen + entry.rateNum - 1n) / entry.rateNum - 1n
+            if (sats < entry.minReceive) return null
+            continue
+          }
+          return { source: entry.source, id: entry.id, entry, receive: sats, give: spends, dir: 'sell',
+            fees: [{ asset: payAsset, atoms: spends - big(q.amount) }], btc: onWallet({ invoice: inv, offer: o, quote: q, settle: sc }) }
         }
-        const spends = big(q.spends) + (sc ? big(sc.fee) : 0n)
+        return null
+      }
+      // Buying an asset with BTC: the maker's invoice, and what the wallet's leaf would hold.
+      let give = size.receive
+      for (let i = 0; i < 4; i++) {
+        let o, d, rq, sq
+        step('firm')
+        try { o = await post(entry.maker + '/v1/btc/firm', { give_asset: receiveAsset, want_asset: 'BTC', give: String(give) }) }
+        catch (e) { log('[user trade] maker btc firm:', e.message); return null }
+        held = () => release(entry.maker, o && o.swap)
+        step('check')
+        try { d = await b.decode(o.invoice) } catch (e) { log('[user trade] btc decode:', e.message); release(entry.maker, o.swap); return null }
+        const needed = INVOICE_LEFT_SECONDS + 1800
+        const expired = () => {
+          const left = d.expires_at - now() / 1000
+          if (left >= needed) return false
+          log(`[user trade] btc invoice expiry: left=${left} required=${needed}`)
+          return true
+        }
+        const amountBad = big(d.sats) !== big(o.want)
+        if (amountBad) log(`[user trade] btc invoice amount: invoice=${d.sats} want=${o.want}`)
+        let expiryBad = expired()
+        const fair = ceilDiv(give * entry.rateNum, entry.rateDen)
+        let priceBad = big(o.want) > fair
+        if (priceBad) {
+          log(`[user trade] btc invoice price: want=${o.want} book=${fair}`)
+          if (!amountBad && !expiryBad) {
+            priceBad = !(await repriced(give, big(o.want)))
+            // The invoice ran on while the quotes were read again.
+            if (!priceBad) expiryBad = expired()
+          }
+        }
+        if (amountBad || expiryBad || priceBad) {
+          release(entry.maker, o.swap); return null
+        }
+        // The route's fee and whole lock, which the payment is held to (a payment to the maker's
+        // node through another takes the hops' deltas as well as the invoice's).
+        const rt = b.payRoute ? await b.payRoute(o.invoice).catch(() => null) : null
+        const fee = rt ? big(rt.fee) : big(b.payFee ? await b.payFee(o.invoice).catch(() => null) : 0n)
+        const routeDelay = rt && Number(rt.delay) > 0 ? Number(rt.delay) : Number(d.min_final_cltv || 18)
+        try {
+          rq = await run('lightning_receive_quote', { asset: receiveAsset, amount: String(give), max_fee_ppm: maxFeePpm })
+          // The leaf is settled in the operator's next round, at the fee a fresh coin pays.
+          sq = await run('settle_quote', { asset: receiveAsset, value: rq.claimed, expiry: Math.floor(now() / 1000) + 400 * 86400 })
+        } catch (e) { log('[user trade] receive quote:', e.message); release(entry.maker, o.swap); return null }
+        const spends = big(d.sats) + fee
         const limit = pay < have ? pay : have
         if (spends > limit) {
-          B().cancelInvoice(inv.payment_hash).catch(() => {})
+          held = null
           await releaseNow(entry.maker, o.swap)
-          sats = sats - ((spends - limit) * entry.rateDen + entry.rateNum - 1n) / entry.rateNum - 1n
-          if (sats < entry.minReceive) return null
+          give = give - ((spends - limit) * entry.rateDen + entry.rateNum - 1n) / entry.rateNum - 1n
+          if (give < entry.minReceive) return null
           continue
         }
-        return { source: entry.source, id: entry.id, entry, receive: sats, give: spends, dir: 'sell',
-          fees: [{ asset: payAsset, atoms: spends - big(q.amount) }], btc: { invoice: inv, offer: o, quote: q, settle: sc } }
+        const fees = [{ asset: receiveAsset, atoms: big(rq.fee) + big(rq.claim_margins) + big(sq.fee) }]
+        if (fee > 0n) fees.unshift({ asset: 'BTC', atoms: fee })
+        return { source: entry.source, id: entry.id, entry, receive: big(sq.after), give: spends, dir: 'buy', fees,
+          btc: onWallet({ offer: o, decoded: d, receiveQuote: rq, settle: sq, routeFee: fee, routeDelay }) }
       }
       return null
     }
-    // Buying an asset with BTC: the maker's invoice, and what the wallet's leaf would hold.
-    let give = size.receive
-    let refreshed = false
-    for (let i = 0; i < 4; i++) {
-      let o, d, rq, sq
-      step('firm')
-      try { o = await post(entry.maker + '/v1/btc/firm', { give_asset: receiveAsset, want_asset: 'BTC', give: String(give) }) }
-      catch (e) { log('[user trade] maker btc firm:', e.message); return null }
-      step('check')
-      try { d = await B().decode(o.invoice) } catch (e) { log('[user trade] btc decode:', e.message); release(entry.maker, o.swap); return null }
-      let fair = ceilDiv(give * entry.rateNum, entry.rateDen)
-      const left = d.expires_at - now() / 1000
-      const needed = INVOICE_LEFT_SECONDS + 1800
-      const amountBad = big(d.sats) !== big(o.want)
-      const expiryBad = left < needed
-      if (amountBad) log(`[user trade] btc invoice amount: invoice=${d.sats} want=${o.want}`)
-      if (expiryBad) log(`[user trade] btc invoice expiry: left=${left} required=${needed}`)
-      if (big(o.want) > fair) {
-        log(`[user trade] btc invoice price: want=${o.want} book=${fair}`)
-        if (!amountBad && !expiryBad && refresh && !refreshed) {
-          refreshed = true
-          let levels = null
-          try { levels = await refresh() } catch (e) { log('[user trade] btc quotes refresh:', e.message) }
-          const fresh = (levels || []).find((e) => give >= e.minReceive && give <= e.maxReceive && big(o.want) <= ceilDiv(give * e.rateNum, e.rateDen))
-          if (fresh) { entry = fresh; fair = ceilDiv(give * entry.rateNum, entry.rateDen) }
-        }
-      }
-      if (amountBad || expiryBad || big(o.want) > fair) {
-        release(entry.maker, o.swap); return null
-      }
-      // The route's fee and whole lock, which the payment is held to (a payment to the maker's
-      // node through another takes the hops' deltas as well as the invoice's).
-      const rt = B().payRoute ? await B().payRoute(o.invoice).catch(() => null) : null
-      const fee = rt ? big(rt.fee) : big(B().payFee ? await B().payFee(o.invoice).catch(() => null) : 0n)
-      const routeDelay = rt && Number(rt.delay) > 0 ? Number(rt.delay) : Number(d.min_final_cltv || 18)
-      try {
-        rq = await run('lightning_receive_quote', { asset: receiveAsset, amount: String(give), max_fee_ppm: maxFeePpm })
-        // The leaf is settled in the operator's next round, at the fee a fresh coin pays.
-        sq = await run('settle_quote', { asset: receiveAsset, value: rq.claimed, expiry: Math.floor(now() / 1000) + 400 * 86400 })
-      } catch (e) { log('[user trade] receive quote:', e.message); release(entry.maker, o.swap); return null }
-      const spends = big(d.sats) + fee
-      const limit = pay < have ? pay : have
-      if (spends > limit) {
-        await releaseNow(entry.maker, o.swap)
-        give = give - ((spends - limit) * entry.rateDen + entry.rateNum - 1n) / entry.rateNum - 1n
-        if (give < entry.minReceive) return null
-        continue
-      }
-      const fees = [{ asset: receiveAsset, atoms: big(rq.fee) + big(rq.claim_margins) + big(sq.fee) }]
-      if (fee > 0n) fees.unshift({ asset: 'BTC', atoms: fee })
-      return { source: entry.source, id: entry.id, entry, receive: big(sq.after), give: spends, dir: 'buy', fees,
-        btc: { offer: o, decoded: d, receiveQuote: rq, settle: sq, routeFee: fee, routeDelay } }
+    // Whatever else goes wrong while terms are made, the offer and the invoice are let go.
+    try { return await terms() } catch (e) {
+      log('[user trade] btc terms:', e && e.message)
+      if (held) held()
+      return null
     }
-    return null
   }
 
   // Takes the one step of a confirmed BTC trade; the record is written before anything is signed.

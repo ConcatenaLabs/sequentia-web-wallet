@@ -2,8 +2,9 @@
 // Bitcoin Lightning wallet: the order of the one hash-lock, and what a ticket counts.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createEngine, tradeStateWord, USER_WORDS, forbiddenIn, ownShortMost, refusalMost, refusalLive, refusalAll } from './user-trade.js'
-import { MAKER_LOCK_MS, needSeconds } from './user-trade-btc.js'
+import { MAKER_LOCK_MS, needSeconds, btcTrades } from './user-trade-btc.js'
 
 const X = 'aa'.repeat(32)
 const H = 'cd'.repeat(32), P = 'ef'.repeat(32)
@@ -46,7 +47,7 @@ function standIn () {
     },
   }
   s.fetchJson = async (url, init) => {
-    const b = init ? JSON.parse(init.body) : null
+    const b = init && init.body ? JSON.parse(init.body) : null
     if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: 'BTC', want_asset: X, rate_num: '2', rate_den: '1', min_give: '1000', max_give: '1000000' },
       { give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
     s.posts.push([url.split('/v1/btc/')[1], b])
@@ -675,4 +676,237 @@ test('selling for BTC: a wallet switched while the payment waits cancels the inv
   assert.deepEqual(cancelled, { a: [H], b: [] })
   assert.deepEqual(JSON.parse(s.store.getItem('swk.usertrade.a')), [])
   assert.equal(s.store.getItem('swk.usertrade.b'), null)
+})
+
+// A desk whose price moves between its quotes and its firm offer (ambra #126): each rate is atoms
+// of the asset paid per unit received, [num, den]; the lists are answered in turn, the last for
+// good. `again(n)`, when given, answers the second reading of the quotes in place of the desk.
+function movingDesk (dir, { quoteRates, firmRates, again = null }) {
+  const s = standIn()
+  s.reads = 0; s.firms = 0; s.made = []; s.cancelled = []; s.payQuote = {}
+  const at = (l, i) => l[Math.min(i, l.length - 1)]
+  const ceil = (a, b) => (a + b - 1n) / b
+  s.level = ([n, d], extra = {}) => ({ give_asset: dir === 'sell' ? 'BTC' : X, want_asset: dir === 'sell' ? X : 'BTC', rate_num: String(n), rate_den: String(d), min_give: '1000', max_give: '1000000', ...extra })
+  const hashOf = (i) => i.toString(16).padStart(64, '0')
+  s.btc.invoice = async () => { const h = hashOf(s.made.length + 1); s.made.push(h); return { invoice: 'lnbcrt-wallet', payment_hash: h, expires_at: 4e9 } }
+  s.btc.cancelInvoice = async (h) => { s.cancelled.push(h) }
+  const inner = s.lib.command
+  s.lib.command = (cmd, a) => { const r = inner(cmd, a); return cmd === 'lightning_pay_quote' ? { ...r, payment_hash: s.made.at(-1), ...s.payQuote } : r }
+  s.fetchJson = async (url, init) => {
+    if (url.endsWith('/v1/quotes')) {
+      const rate = at(quoteRates, s.reads)
+      if (s.reads > 0) s.signal = init && init.signal
+      if (s.reads++ > 0 && again) return again(s)
+      return { quotes: [s.level(rate)] }
+    }
+    const b = JSON.parse(init.body), path = url.split('/v1/btc/')[1]
+    s.posts.push([path, b])
+    if (path !== 'firm') return {}
+    const [n, d] = at(firmRates, s.firms++)
+    const cost = String(ceil(BigInt(b.give) * BigInt(n), BigInt(d)))
+    if (b.give_asset === 'BTC') { s.want = cost; return { swap: 's' + s.firms, invoice: 'lnsqrt-x', give: b.give, want: cost, expires_at: 4e9 } }
+    s.makerSats = cost
+    return { swap: 's' + s.firms, invoice: 'lnbcrt-maker', give: b.give, want: cost, expires_at: 4e9 }
+  }
+  s.released = () => s.posts.filter(([p]) => p === 'release').length
+  s.asked = () => s.posts.filter(([p]) => p === 'firm').map(([, b]) => BigInt(b.give))
+  return s
+}
+
+// Selling: 2 atoms for a sat, then more. Buying: 0.5 sat for an atom, then dearer.
+const MOVES = { sell: [[2, 1], [21, 10], [22, 10]], buy: [[1, 2], [51, 100], [52, 100]] }
+function askDesk (s, dir, more = {}) {
+  const pair = dir === 'sell' ? [X, 'BTC'] : ['BTC', X]
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(...pair), store: s.store, btc: s.btc, ...more })
+  return eng.quote({ payAsset: pair[0], receiveAsset: pair[1], amount: dir === 'sell' ? '200000' : '50000' })
+}
+function allLetGo (s, q) {
+  assert.equal(q.ok, false, JSON.stringify(q.ticket))
+  assert.equal(q.why, 'no-firm-offer')
+  assert.ok(s.firms > 0)
+  assert.equal(s.released(), s.firms, 'every firm offer is released')
+  assert.deepEqual(s.cancelled, s.made, 'every invoice is cancelled')
+}
+
+test('selling for BTC: the price moves before the firm offer: quotes read once again, the resize held to the new level', async () => {
+  const [was, now] = MOVES.sell
+  const s = movingDesk('sell', { quoteRates: [was, now], firmRates: [now] })
+  const q = await askDesk(s, 'sell')
+  assert.ok(q.ok, q.why)
+  assert.equal(s.reads, 2)
+  // 100,000 sat take 210,000 and 680 of fees and 3 to settle: the excess is sized off at the new rate.
+  assert.deepEqual(s.asked(), [100000n, 100000n - (10683n * 10n + 20n) / 21n - 1n])
+  assert.ok(BigInt(q.ticket.amountIn) <= 200000n)
+  assert.equal(s.released(), 1)
+  assert.deepEqual(s.cancelled, s.made.slice(0, -1), 'only the invoice of the offer taken is kept')
+  assert.deepEqual([q.choice.entry.rateNum, q.choice.entry.rateDen], [21n, 10n], 'the ticket\'s level is the one read again')
+})
+
+test('the candidate carries the level read again, its bounds too, on both sides', async () => {
+  for (const dir of ['sell', 'buy']) {
+    const [was, now] = MOVES[dir]
+    const s = movingDesk(dir, { quoteRates: [was], firmRates: [now], again: (d) => ({ quotes: [d.level(now, { min_give: '2000', max_give: '900000' })] }) })
+    const q = await askDesk(s, dir)
+    assert.ok(q.ok, dir + ' ' + q.why)
+    const e = q.choice.entry
+    assert.deepEqual([e.rateNum, e.rateDen, e.minReceive, e.maxReceive], [BigInt(now[0]), BigInt(now[1]), 2000n, 900000n], dir)
+    assert.equal(e.raw.rate_num, String(now[0]), dir)
+  }
+})
+
+test('selling for BTC: a desk over even its new quotes is refused and let go of', async () => {
+  const [was, now, dearer] = MOVES.sell
+  const s = movingDesk('sell', { quoteRates: [was, now], firmRates: [dearer] })
+  allLetGo(s, await askDesk(s, 'sell'))
+  assert.equal(s.reads, 2, 'read again once in a price')
+})
+
+for (const [what, over] of [['hash', { payment_hash: 'ab'.repeat(32) }], ['asset', { asset: 'bb'.repeat(32) }], ['amount', { amount: '1' }]]) {
+  test(`selling for BTC: an invoice of another ${what} is refused without reading the quotes again`, async () => {
+    const [was, now] = MOVES.sell
+    const s = movingDesk('sell', { quoteRates: [was, now], firmRates: [now] })
+    s.payQuote = over
+    allLetGo(s, await askDesk(s, 'sell'))
+    assert.equal(s.reads, 1)
+    assert.ok(s.made.length > 0)
+  })
+}
+
+for (const dir of ['sell', 'buy']) {
+  const [was, now] = MOVES[dir]
+  const moved = (again) => movingDesk(dir, { quoteRates: [was], firmRates: [now], again })
+
+  test(`${dir}: quotes that stall are given up on at the price's deadline`, async () => {
+    const s = moved(() => new Promise(() => {}))
+    let timer
+    const q = await Promise.race([askDesk(s, dir, { quoteFirmMs: 300, btcOnlyFirmMs: 300, quoteReadMs: 60000 }),
+      new Promise((resolve) => { timer = setTimeout(resolve, 5000, 'still waiting') })])
+    clearTimeout(timer)
+    assert.notEqual(q, 'still waiting')
+    // The quote itself may answer at its deadline just before the letting go.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(q.ok, false)
+    assert.equal(s.reads, 2)
+    assert.equal(s.signal.aborted, true, 'the read given up on is aborted')
+    assert.equal(s.firms, 1)
+    assert.equal(s.released(), 1)
+    assert.deepEqual(s.cancelled, s.made)
+  })
+
+  for (const [what, again] of [
+    ['no quotes', () => ({ quotes: [] })],
+    ['nothing', () => null],
+    ['an error', () => { throw new Error('down') }],
+    ['a zero rate', (s) => ({ quotes: [s.level([0, 1])] })],
+    ['a zero denominator', (s) => ({ quotes: [s.level([3, 0])] })],
+    ['a negative rate', (s) => ({ quotes: [s.level([-3, -1])] })],
+    ['a maximum under its minimum', (s) => ({ quotes: [s.level([3, 1], { min_give: '200000', max_give: '1000' })] })],
+    ['a negative minimum', (s) => ({ quotes: [s.level(now, { min_give: '-5' })] })],
+    ['an unreadable minimum', (s) => ({ quotes: [s.level(now, { min_give: 'lots' })] })],
+    ['an empty minimum', (s) => ({ quotes: [s.level(now, { min_give: '' })] })],
+    ['a negative maximum', (s) => ({ quotes: [s.level(now, { max_give: '-5' })] })],
+    ['an unreadable maximum', (s) => ({ quotes: [s.level(now, { max_give: 'lots' })] })],
+  ]) {
+    test(`${dir}: quotes read again that answer ${what} leave the offer refused and let go of`, async () => {
+      const s = moved(again)
+      allLetGo(s, await askDesk(s, dir))
+      assert.equal(s.reads, 2, 'read once in a price, however often the desk is asked')
+    })
+  }
+
+  test(`${dir}: quotes read again in time stop the deadline's timer`, async () => {
+    const s = movingDesk(dir, { quoteRates: [was, now], firmRates: [now] })
+    const q = await askDesk(s, dir, { quoteFirmMs: 300, btcOnlyFirmMs: 300 })
+    assert.ok(q.ok, q.why)
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(s.signal.aborted, false)
+  })
+
+  test(`${dir}: a level read again far off the price feed is not taken`, async () => {
+    const s = movingDesk(dir, { quoteRates: [was, [was[0] * 10, was[1]]], firmRates: [[was[0] * 10, was[1]]] })
+    allLetGo(s, await askDesk(s, dir, { fairRate: () => was[1] / was[0] }))
+    assert.equal(s.reads, 2)
+  })
+}
+
+// The BTC trades alone: what the engine's own reading of the quotes never hands on.
+for (const dir of ['sell', 'buy']) {
+  const level = { rateNum: 3n, rateDen: 1n, minReceive: 1n, maxReceive: 1000000n }
+  for (const [what, refresh] of [
+    ['null', async () => null],
+    ['an error thrown at once', () => { throw new Error('down') }],
+    ['no array', async () => ({})],
+    ['a zero rate denominator', async () => [{ ...level, rateDen: 0n }]],
+    ['a zero rate numerator', async () => [{ ...level, rateNum: 0n }]],
+    ['a negative rate', async () => [{ ...level, rateNum: -3n, rateDen: -1n }]],
+    ['a negative minimum', async () => [{ ...level, minReceive: -1n }]],
+    ['no maximum', async () => [{ ...level, maxReceive: undefined }]],
+    ['a maximum under its minimum', async () => [{ ...level, minReceive: 200000n, maxReceive: 1000n }]],
+  ]) {
+    test(`${dir}: a refresh answering ${what} is refused and let go of`, async () => {
+      const [was, now] = MOVES[dir]
+      const s = movingDesk(dir, { quoteRates: [was], firmRates: [now] })
+      const T = btcTrades({ run: async (c, a) => s.lib.command(c, a), deps: { fetchJson: s.fetchJson, btc: s.btc }, put: (r) => r, log: () => {}, now: Date.now, settleStep: () => {}, maxFeePpm: 1000 })
+      const entry = { ...level, source: 'btc-gateway', id: 'm', maker: 'http://m', rateNum: BigInt(was[0]), rateDen: BigInt(was[1]), minReceive: 1000n }
+      const sell = dir === 'sell'
+      assert.equal(await T.firm(entry, sell ? X : 'BTC', sell ? 'BTC' : X, sell ? 200000n : 50000n, 500000n, { receive: 100000n }, null, null, refresh), null)
+      assert.equal(s.firms, 1)
+      assert.equal(s.released(), 1)
+      assert.equal(s.made.length, sell ? 1 : 0)
+      assert.deepEqual(s.cancelled, s.made)
+    })
+  }
+
+  test(`${dir}: an answer from the desk that cannot be read is let go of`, async () => {
+    const [was] = MOVES[dir]
+    const s = movingDesk(dir, { quoteRates: [was], firmRates: [was] })
+    const inner = s.lib.command
+    if (dir === 'sell') s.lib.command = (c, x) => c === 'lightning_pay_quote' ? null : inner(c, x)
+    else s.btc.decode = async () => null
+    allLetGo(s, await askDesk(s, dir))
+  })
+}
+
+test('buying with BTC: an invoice that runs short while the quotes are read again is refused and let go of', async () => {
+  const [was, now] = MOVES.buy
+  for (const passes of [0, 100_000]) {
+    let skew = 0
+    const s = movingDesk('buy', { quoteRates: [was], firmRates: [now], again: (d) => { skew = passes; return { quotes: [d.level(now)] } } })
+    // The desk's most, well within what is paid: the offer is never resized, so never asked again.
+    const level = s.level
+    s.level = (rate) => level(rate, { max_give: '50000' })
+    const expires = Math.floor(Date.now() / 1000) + 2400 + 50
+    s.btc.decode = async () => ({ sats: s.makerSats, payment_hash: H, expires_at: expires, min_final_cltv: 18 })
+    const q = await askDesk(s, 'buy', { now: () => Date.now() + skew })
+    assert.equal(s.reads, 2)
+    if (passes) allLetGo(s, q)
+    else { assert.ok(q.ok, q.why); assert.equal(s.firms, 1) }
+  }
+})
+
+test('selling for BTC: a ticket let go of after a wallet switch cancels its invoice where it was made', async () => {
+  const s = standIn()
+  let tag = 'a'
+  const cancelled = { a: [], b: [] }
+  const adapter = (w) => ({ ...s.btc, cancelInvoice: async (h) => { cancelled[w].push(h) } })
+  const adapters = { a: adapter('a'), b: adapter('b') }
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted(X, 'BTC'), store: s.store,
+    tag: () => tag, get btc () { return adapters[tag] } })
+  const q = await eng.quote({ payAsset: X, receiveAsset: 'BTC', amount: '200680' })
+  assert.ok(q.ok, q.why)
+  assert.ok(!Object.keys(q.choice.btc).includes('wallet'), 'the wallet is never copied or stored with the choice')
+  cancelled.a.length = 0
+  tag = 'b'
+  eng.drop(q.choice)
+  assert.deepEqual(cancelled, { a: [H], b: [] })
+})
+
+test('the page\'s fetchJson keeps a read uncached when it is handed only a signal', async () => {
+  const page = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  const body = /const r = await fetch\(url, (init && init\.body .*)\);\r?\n/.exec(page)[1]
+  const options = new Function('init', 'USER_READ_TIMEOUT_MS', 'return ' + body)
+  const signal = new AbortController().signal
+  assert.deepEqual(options({ signal }, 1000), { cache: 'no-store', signal })
+  assert.equal(options(undefined, 1000).cache, 'no-store')
+  assert.equal(options({ method: 'POST', body: '{}' }, 1000).headers['content-type'], 'application/json')
 })
