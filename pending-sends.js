@@ -25,21 +25,34 @@ export const PENDING_MOST_MS = 3 * 3600_000
 const keyOf = (tag) => PENDING_SENDS_KEY + '.' + tag
 const endsKey = (tag) => PENDING_ENDS_KEY + '.' + tag
 
-export function pendingSends (store, tag) {
-  try { const v = JSON.parse(store.getItem(keyOf(tag)) || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
+// The array kept under `key`, its entries that are objects; [] for a missing or unreadable one.
+function records (store, key) {
+  try { const v = JSON.parse(store.getItem(key) || '[]'); return Array.isArray(v) ? v.filter((r) => r && typeof r === 'object') : [] } catch { return [] }
 }
+export function pendingSends (store, tag) { return records(store, keyOf(tag)) }
 function save (store, tag, list) {
-  try { if (list.length) store.setItem(keyOf(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(keyOf(tag)); else store.setItem(keyOf(tag), '[]') } catch (e) { throw e }
+  if (list.length) store.setItem(keyOf(tag), JSON.stringify(list)); else if (store.removeItem) store.removeItem(keyOf(tag)); else store.setItem(keyOf(tag), '[]')
+}
+// The same, where the store refusing it (full) must not stop what follows: the durable store is
+// still written.
+function trySave (store, tag, list) {
+  try { save(store, tag, list) } catch (e) { console.warn('[send] local record not written:', e?.message ?? e) }
+}
+// The ids of removed payments kept in the store; none for an unreadable list.
+function keptDead (store, tag) {
+  try { const v = JSON.parse(store.getItem(keyOf(tag) + '.deleted') || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
 }
 // Send IDs are never reused. Retain in-memory tombstones after deletion so an
 // older hydration already in flight cannot reinsert a completed payment.
 const deleted = new WeakMap()
 function dead(store, tag) {
   let tags = deleted.get(store); if (!tags) deleted.set(store, tags = new Map())
-  if (!tags.has(tag)) tags.set(tag, new Set(JSON.parse(store.getItem(keyOf(tag) + '.deleted') || '[]')))
+  if (!tags.has(tag)) tags.set(tag, new Set(keptDead(store, tag)))
   return tags.get(tag)
 }
-function saveDead(store, tag) { store.setItem(keyOf(tag) + '.deleted', JSON.stringify([...dead(store, tag)])) }
+function saveDead(store, tag, ids = [...dead(store, tag)]) {
+  try { store.setItem(keyOf(tag) + '.deleted', JSON.stringify(ids)) } catch (e) { console.warn('[send] removal not written:', e?.message ?? e) }
+}
 export function putPending (store, tag, rec) {
   const snapshot = { ...rec }
   const cache = () => {
@@ -59,13 +72,9 @@ export function putPending (store, tag, rec) {
 export function dropPending (store, tag, id) {
   dead(store, tag).add(id)
   saveDead(store, tag)
-  save(store, tag, pendingSends(store, tag).filter((r) => r.id !== id))
+  trySave(store, tag, pendingSends(store, tag).filter((r) => r.id !== id))
   return durable('readwrite', (os) => os.delete(keyOf(tag) + ':' + id)).then(committed => {
-    if (committed) {
-      const key = keyOf(tag) + '.deleted'
-      const remaining = JSON.parse(store.getItem(key) || '[]').filter(x => x !== id)
-      store.setItem(key, JSON.stringify(remaining))
-    }
+    if (committed) saveDead(store, tag, keptDead(store, tag).filter(x => x !== id))
   })
 }
 // The stage hook leaves.js calls (payCode / offboard `stage`): writes each stage of `rec` down
@@ -79,14 +88,14 @@ export function stageWriter (store, tag, rec) {
 export function takePending (store, tag, nowMs = Date.now(), live = new Set()) {
   const resume = [], dropped = []
   for (const r of pendingSends(store, tag)) {
-    if (!r || !r.id) continue
+    if (!r.id) continue
     if (live.has(r.id)) { resume.push(r); continue }
     // One being asked may have gone, however long ago: never said to have lapsed unsent.
     if (r.state !== 'waiting' && r.state !== 'moving') dropped.push({ ...r, why: 'asking' })
     else if (nowMs - Number(r.at || 0) > PENDING_MOST_MS) dropped.push({ ...r, why: 'lapsed' })
     else resume.push(r)
   }
-  save(store, tag, resume)
+  trySave(store, tag, resume)
   const cleanup = Promise.all(dropped.map(d => dropPending(store, tag, d.id).catch(() => {})))
   for (const d of dropped) noteEnd(store, tag, d, d.why === 'asking' ? 'unknown' : 'lapsed', nowMs)
   return { resume: resume.filter(r => !live.has(r.id)), dropped, cleanup }
@@ -105,9 +114,7 @@ export function samePending (store, tag, { asset, atoms, to }) {
 
 // The ends to say: `why` is 'refused' or 'lapsed' (nothing left the wallet), or 'unknown' (the
 // page closed while the library was asked; it may have gone).
-export function pendingEnds (store, tag) {
-  try { const v = JSON.parse(store.getItem(endsKey(tag)) || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
-}
+export function pendingEnds (store, tag) { return records(store, endsKey(tag)) }
 export function noteEnd (store, tag, rec, why, nowMs = Date.now()) {
   const list = pendingEnds(store, tag).filter((e) => e.id !== rec.id)
   list.push({ id: rec.id, kind: rec.kind, asset: rec.asset, atoms: String(rec.atoms), to: rec.to, why, at: nowMs })

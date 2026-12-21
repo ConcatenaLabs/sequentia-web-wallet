@@ -180,3 +180,59 @@ test('#747 strict commits gate stage painting; hydrate, deduplicate and delete b
     assert.deepEqual(await loadPending(fresh, 't'), [])
   } finally { globalThis.indexedDB = old }
 })
+
+// A store that takes nothing new, as a full one does.
+function fullStore () {
+  const s = memStore(), set = s.setItem
+  s.full = false
+  s.setItem = (k, v) => { if (s.full) throw Object.assign(new Error('the quota is exceeded'), { name: 'QuotaExceededError' }); set(k, v) }
+  return s
+}
+
+test('a full local store does not keep a payment from being removed from the durable one', async () => {
+  const { loadPending } = await import('./pending-sends.js')
+  const old = globalThis.indexedDB, rows = new Map()
+  globalThis.indexedDB = { open () {
+    const request = {}
+    queueMicrotask(() => {
+      request.result = { close () {}, transaction () {
+        const tx = { objectStore: () => ({
+          put (rec) { rows.set(rec.key, structuredClone(rec)); queueMicrotask(() => tx.oncomplete()) },
+          delete (key) { rows.delete(key); queueMicrotask(() => tx.oncomplete()) },
+          getAll () { const r = {}; queueMicrotask(() => { r.result = [...rows.values()]; r.onsuccess(); tx.oncomplete() }); return r },
+        }) }
+        return tx
+      } }
+      request.onsuccess()
+    })
+    return request
+  } }
+  try {
+    const store = fullStore(), at = Date.now()
+    for (const id of ['asked', 'also', 'kept']) await putPending(store, 't', { id, kind: 'code', asset: 'x', atoms: '5', to: 'arca', at, state: id === 'kept' ? 'waiting' : 'asking' })
+    store.full = true
+    const got = takePending(store, 't', at + 1000)
+    await got.cleanup
+    assert.deepEqual(got.resume.map((r) => r.id), ['kept'])
+    assert.deepEqual([...rows.values()].map((r) => r.id), ['kept'])
+    await dropPending(store, 't', 'kept')
+    assert.equal(rows.size, 0)
+    store.full = false
+    assert.deepEqual(await loadPending(store, 't'), [])
+  } finally { globalThis.indexedDB = old }
+})
+
+test('an unreadable list of removed payments, or a null record, stops nothing', async () => {
+  const { loadPending, pendingEnds } = await import('./pending-sends.js')
+  for (const bad of ['{', '{"a":1}', 'null', '7']) {
+    const store = memStore()
+    store.setItem('swk.leaves.pendingSends.t.deleted', bad)
+    store.setItem('swk.leaves.pendingSends.t', JSON.stringify([null, { id: 'a', state: 'waiting', at: Date.now() }]))
+    store.setItem('swk.leaves.pendingEnds.t', '[null]')
+    assert.deepEqual((await loadPending(store, 't')).map((r) => r.id), ['a'], bad)
+    assert.deepEqual(takePending(store, 't').resume.map((r) => r.id), ['a'])
+    await dropPending(store, 't', 'a')
+    assert.deepEqual(pendingSends(store, 't'), [])
+    assert.deepEqual(pendingEnds(store, 't'), [])
+  }
+})

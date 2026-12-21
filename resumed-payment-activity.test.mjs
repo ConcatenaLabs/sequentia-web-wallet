@@ -8,6 +8,7 @@ import { putPending, dropPending, loadPending, stageWriter, takePending, pending
 import { noteSent, noteAsked, noteEnded, dropAsked, orphanSends, unknownAddressPayments, findSent, instantLog, instantRows, addressPayments, setStages } from './instant-history.js'
 import { DEFAULT_WORDS, offboardOutcome, offboardEnds, arrivalMinutes, settleWords } from './default-arca.js'
 import { forbiddenIn } from './user-trade.js'
+import { mountLeaves, JOINED_KEY } from './leaves.js'
 
 const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
 // A function of the page's module: from its first line to the closing brace at the line's start.
@@ -82,9 +83,10 @@ function load (store, lib, tag = () => 'a') {
     renderBalance: () => {}, renderHistory: () => {}, markTold: () => {}, offboardNewsText: () => '',
     // No countdown of a review outlives its test.
     setInterval: () => 0, clearInterval: () => {},
+    bringWant: (h, atoms) => atoms, bringMinutes: () => 5,
     OFFBOARD_FOLLOW_MS: 0, document: { body: { contains: () => false }, createTextNode: (t) => node('text', '', t) }, performance: { now: () => Date.now() },
   }
-  const names = ['sendStage', 'sendEnded', 'sendRow', 'sendNotMade', 'offboardIds', 'sameOnItsWay', 'treeSendReview', 'offboardReview',
+  const names = ['movedInWithin', 'sendPaused', 'sendStage', 'sendEnded', 'sendRow', 'sendNotMade', 'offboardIds', 'sameOnItsWay', 'treeSendReview', 'offboardReview',
     'resumeSends', 'followAddressPayments', 'instantHistoryRows', 'btcArkHistKey', 'btcArkHistoryRows', 'instantItem']
   const src = 'const _sendsResumed = new Set(), _livePendingIds = new Map(); let _offboardFollowing = null;\n' +
     names.map(fn).join('\n') + '\nreturn { ' + names.join(', ') + ' };'
@@ -291,6 +293,226 @@ test('the same payment being sent now is not taken for the one whose end was not
   assert.deepEqual(instantLog(store, 'a').map((r) => [r.pay, r.stage]), [['old', 'unknown'], ['now', 'pending']])
   assert.equal(unknownAddressPayments(store, 'a').length, 1)
   assert.equal(unknownAddressPayments(store, 'a', Date.now() + 2 * 86_400_000).length, 0, 'looked for for a day')
+})
+
+// The real leaf wallet module over a stand-in worker: `send` is what the library answers to it.
+async function mounted (t, send) {
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.a', '1')
+  let time = 1_000_000
+  const worker = {
+    postMessage (m) {
+      let reply = { id: m.id, ok: true, value: {} }
+      if (m.op === 'exists') reply.value = true
+      else if (m.op !== 'open' && m.args && m.args.command) {
+        try { reply.value = { result: m.args.command === 'send' ? send() : m.args.command === 'settle_first' ? { ready: true } : [], start: {} } } catch (e) {
+          reply = { id: m.id, ok: false, error: { message: e.message, kind: e.kind } }
+        }
+      }
+      setImmediate(() => worker.onmessage({ data: reply }))
+    },
+    terminate () {},
+  }
+  const api = mountLeaves({ makeWorker: () => worker, store, walletTag: () => 'a', mnemonic: () => 'abandon', el: () => ({}), now: () => time,
+    sleep: async (ms) => { time += ms; await new Promise((resolve) => setImmediate(resolve)) }, tickMs: 3_600_000 }, null, null)
+  await api.start()
+  t.after(() => api.stop())
+  return { api, store }
+}
+
+test('a failure that is no refusal never makes the record "waiting": reopened hours later, neither sent again nor "Not sent"', async (t) => {
+  for (const kind of [undefined, 'unreachable', 'timeout']) {
+    const { api, store } = await mounted(t, () => { throw Object.assign(new Error('no answer from the server'), kind ? { kind } : {}) })
+    const at = Date.now() - PENDING_MOST_MS - 60_000
+    const rec = { id: 'w', kind: 'code', asset: X, atoms: '1000000', to: 'request', at, state: 'asking' }
+    await putPending(store, 'a', rec)
+    noteAsked(store, 'a', { pay: 'w', asset: X, atoms: '1000000' }, at)
+    const stages = [], write = stageWriter(store, 'a', rec)
+    await assert.rejects(api.payCode('request', 1_000_000n, X, (x) => { stages.push(x); return write(x) }), /no answer/)
+    assert.deepEqual(stages, ['asking'], String(kind))
+    assert.equal(pendingSends(store, 'a')[0].state, 'asking')
+    // The page closed here, before the record was dropped.
+    const lib = wallet()
+    const page = load(store, lib)
+    await page.reopen()
+    assert.equal(lib.sends, 0)
+    oneRow(page, DEFAULT_WORDS.rowMaybeSent)
+    assert.deepEqual(pendingEnds(store, 'a').map((e) => e.why), ['unknown'])
+  }
+})
+
+test('a refusal that is waited out does make the record "waiting"', async (t) => {
+  let asked = 0
+  const { api } = await mounted(t, () => { if (!asked++) throw Object.assign(new Error('settles first'), { kind: 'settle_first' }); return { transfer: 't' } })
+  const stages = []
+  await api.payCode('request', 1_000_000n, X, (x) => { stages.push(x) })
+  assert.deepEqual(stages, ['asking', 'waiting', 'asking'])
+})
+
+// A page over wallet A whose open wallet the test switches: `asked` holds what the library was
+// asked while another wallet was open.
+function switching (store, lib) {
+  const w = { tag: 'a', asked: [] }
+  for (const [name, f] of Object.entries(lib.api)) {
+    if (!['payCode', 'offboard', 'offboardQuote', 'sendQuote', 'own', 'bringIn', 'syncNow'].includes(name)) continue
+    lib.api[name] = (...args) => { if (w.tag !== 'a') w.asked.push(name); return f(...args) }
+  }
+  w.page = load(store, lib, () => w.tag)
+  return w
+}
+const waitingRec = (id, kind = 'code', more = {}) => ({ id, kind, asset: X, atoms: '1000000', to: kind === 'code' ? 'request' : 'tb1qdest', at: Date.now(), state: 'waiting', ...more })
+// Nothing of wallet A's is filed under B, and B's library was asked nothing of it.
+function untouched (w, store) {
+  assert.deepEqual(w.asked, [])
+  assert.deepEqual(instantLog(store, 'b'), [])
+  assert.deepEqual(pendingSends(store, 'b'), [])
+  assert.deepEqual(pendingEnds(store, 'b'), [])
+}
+
+test('switched while a resumed payment is refused or times out: its end is A\'s, the next one waits for A', async () => {
+  for (const [kind, why] of [['refused', 'refused'], ['timeout', 'unknown']]) {
+    const store = memStore()
+    await putPending(store, 'a', waitingRec('one'))
+    await putPending(store, 'a', waitingRec('two'))
+    let w
+    const lib = wallet({ send: async () => { w.tag = 'b'; throw refusal('no', kind) } })
+    w = switching(store, lib)
+    await w.page.reopen()
+    assert.equal(lib.sends, 1)
+    untouched(w, store)
+    assert.deepEqual(pendingEnds(store, 'a').map((e) => [e.id, e.why]), [['one', why]])
+    assert.deepEqual(pendingSends(store, 'a').map((r) => [r.id, r.state]), [['two', 'waiting']])
+    w.tag = 'a'
+    lib.send = async () => ({})
+    await w.page.reopen()
+    assert.equal(lib.sends, 2, 'made once its wallet is open again')
+    assert.deepEqual(pendingSends(store, 'a'), [])
+  }
+})
+
+test('switched between two resumed payments: the second is not asked of the other wallet', async () => {
+  const store = memStore()
+  await putPending(store, 'a', waitingRec('one'))
+  await putPending(store, 'a', waitingRec('two'))
+  let w
+  const lib = wallet({ send: async () => { w.tag = 'b'; return {} } })
+  w = switching(store, lib)
+  await w.page.reopen()
+  assert.equal(lib.sends, 1)
+  untouched(w, store)
+  assert.equal(instantLog(store, 'a').find((r) => r.pay === 'one').stage, undefined, 'the made one reads Sent, under A')
+  assert.deepEqual(pendingSends(store, 'a').map((r) => r.id), ['two'])
+})
+
+test('switched while the offboards are read for the snapshot: nothing is sent, resumed or live', async () => {
+  for (const live of [false, true]) {
+    const store = memStore()
+    if (!live) await putPending(store, 'a', waitingRec('one', 'address'))
+    let w
+    const lib = wallet()
+    lib.api.own = async () => { w.tag = 'b'; return [{ offboard: 'of-b' }] }
+    w = switching(store, lib)
+    if (live) await (await w.page.sendToAddress()).ok.onclick()
+    else await w.page.reopen()
+    assert.equal(lib.offboarded, 0, String(live))
+    untouched(w, store)
+    assert.deepEqual(pendingSends(store, 'a').map((r) => r.state), ['waiting'])
+    assert.ok(!(instantLog(store, 'a')[0].before || []).includes('of-b'))
+  }
+})
+
+test('switched before the library is asked: it is not asked, and the payment waits for its wallet', async () => {
+  for (const live of [false, true]) {
+    const store = memStore()
+    if (!live) await putPending(store, 'a', waitingRec('one'))
+    const lib = wallet()
+    let w
+    // The library's own wait for its turn, during which the wallet is switched.
+    lib.api.payCode = async (to, atoms, asset, stage) => { w.tag = 'b'; await stage('asking'); lib.sends++ }
+    w = { tag: 'a' }
+    w.page = load(store, lib, () => w.tag)
+    if (live) await (await w.page.send()).ok.onclick()
+    else await w.page.reopen()
+    assert.equal(lib.sends, 0)
+    assert.deepEqual(pendingSends(store, 'a').map((r) => r.state), ['waiting'])
+    assert.deepEqual(pendingEnds(store, 'a'), [])
+    assert.deepEqual(instantLog(store, 'b'), [])
+  }
+})
+
+test('switched while money is moved in: no quote and no payment from the other wallet, and the bound is kept', async () => {
+  for (const kind of ['code', 'address']) {
+    const store = memStore()
+    await putPending(store, 'a', waitingRec('one', kind, { state: 'moving', bound: '500' }))
+    let w
+    const lib = wallet()
+    lib.api.bringIn = async () => { w.tag = 'b'; return { boarded: {} } }
+    w = switching(store, lib)
+    await w.page.reopen()
+    assert.equal(lib.sends + lib.offboarded, 0)
+    untouched(w, store)
+    assert.deepEqual(pendingSends(store, 'a').map((r) => [r.state, r.bound]), [['moving', '500']])
+  }
+})
+
+test('switched during the sync or the read of offboards: nothing is matched or written from the other wallet', async () => {
+  for (const at of ['syncNow', 'own']) {
+    const store = memStore()
+    noteAsked(store, 'a', { pay: 'p', asset: X, atoms: '1000000', address: 'tb1qdest', before: [] })
+    noteEnded(store, 'a', 'p', 'unknown')
+    let w
+    const lib = wallet({ offboards: [{ offboard: 'of-b', asset: X, amount: '1000000', address: 'tb1qdest', state: 'paid' }] })
+    const was = lib.api[at]
+    lib.api[at] = async (...args) => { w.tag = 'b'; return was(...args) }
+    w = switching(store, lib)
+    await w.page.followAddressPayments({ sync: true })
+    untouched(w, store)
+    assert.equal(instantLog(store, 'a')[0].stage, 'unknown', at)
+    assert.equal(instantLog(store, 'a')[0].offboard, undefined, at)
+  }
+})
+
+test('two unknown payments that could own the one entry both stay unknown', () => {
+  const pay = { asset: X, atoms: '1000000', address: 'tb1qdest' }
+  const entry = { offboard: 'n', asset: X, amount: '1000000', address: 'tb1qdest', state: 'not_made' }
+  for (const second of [[], undefined]) {
+    const store = memStore()
+    for (const [id, before] of [['one', []], ['two', second]]) { noteAsked(store, 'a', { pay: id, ...pay, before }); noteEnded(store, 'a', id, 'unknown') }
+    assert.deepEqual(findSent(store, 'a', [entry]), [])
+    assert.deepEqual(instantLog(store, 'a').map((r) => [r.stage, r.offboard]), [['unknown', undefined], ['unknown', undefined]])
+  }
+  // An entry only one of them could own is still found.
+  const store = memStore()
+  noteAsked(store, 'a', { pay: 'one', ...pay, before: ['n'] }); noteEnded(store, 'a', 'one', 'unknown')
+  noteAsked(store, 'a', { pay: 'two', ...pay, before: [] }); noteEnded(store, 'a', 'two', 'unknown')
+  assert.deepEqual(findSent(store, 'a', [entry]).map((f) => f.pay), ['two'])
+})
+
+test('"already on its way" goes to an earlier unknown payment only when it is the one that entry can be', () => {
+  const pay = { asset: X, atoms: '1000000', address: 'tb1qdest' }
+  const already = { ...pay, later: true, offboard: 'n', pay: 'now', already: true }
+  const run = (befores) => {
+    const store = memStore()
+    befores.forEach((before, i) => { noteAsked(store, 'a', { pay: 'old' + i, ...pay, before }); noteEnded(store, 'a', 'old' + i, 'unknown') })
+    noteAsked(store, 'a', { pay: 'now', ...pay, before: ['n'] })
+    assert.equal(noteSent(store, 'a', already), true)
+    return instantLog(store, 'a').map((r) => [r.pay, r.stage, r.offboard])
+  }
+  assert.deepEqual(run([[]]), [['old0', 'pending', 'n']])
+  // It was there when that one was asked, or that one's entries were not read, or there are two.
+  assert.deepEqual(run([['n']]), [['old0', 'unknown', undefined], ['now', 'pending', 'n']])
+  assert.deepEqual(run([undefined]), [['old0', 'unknown', undefined], ['now', 'pending', 'n']])
+  assert.deepEqual(run([[], []]), [['old0', 'unknown', undefined], ['old1', 'unknown', undefined], ['now', 'pending', 'n']])
+})
+
+test('a null entry in the history does not stop the reopen', async () => {
+  const store = memStore()
+  store.setItem('swk.instantHist.a', JSON.stringify([null, 7, { kind: 'out', at: 1, pay: 'x', stage: 'unknown', address: 'tb1qdest', before: [] }]))
+  await putPending(store, 'a', waitingRec('one', 'code', { state: 'asking' }))
+  const page = load(store, wallet())
+  await page.reopen()
+  assert.ok(page.activity().some((r) => r.includes(DEFAULT_WORDS.rowMaybeSent)))
+  assert.deepEqual(findSent(store, 'a', []), [])
 })
 
 test('the new words are plain', () => {

@@ -2179,15 +2179,16 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // the next round for leaves no plan names: plan_release, then sync until that round is
   // final and the new leaves are held. Every other answer and refusal is the library's.
   // `stage`, when given, hears 'asking' before each time the library is asked to pay (it may then
-  // sign), and 'waiting' while the payment waits for a round with nothing signed for it: a page
-  // that keeps a payment across a closed page asks again only one that was 'waiting'.
+  // sign), and 'waiting' only on a refusal this waits out, which signed nothing: a page that keeps
+  // a payment across a closed page asks again only one that was 'waiting'. Any other failure (no
+  // answer among them) leaves it 'asking': the library may have paid.
   async function paying (command, args, stage = null) {
     let notLive = 0
     let notLiveSince = null
+    const waiting = async () => { if (typeof stage === 'function') await stage('waiting') }
     for (let i = 0; ; i++) {
       if (typeof stage === 'function') await stage('asking')
       try { return await run(command, args) } catch (e) {
-        if (typeof stage === 'function') await stage('waiting')
         // A coin just moved in that the wallet reads final and the operator does not yet ("pending,
         // not live": its view of the chain a block behind the wallet's, at anchor depth 0): asked
         // again every few seconds, up to NOT_LIVE_MS, after reading the wallet again. Never shown.
@@ -2198,6 +2199,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
             const waited = Math.max(now() - notLiveSince, notLive * NOT_LIVE_EVERY_MS)
             throw new LeafError({ kind: 'refused', code: 'not_live_gave_up', message: DEFAULT_WORDS.notLiveGaveUp(Math.round(waited / 60_000)) })
           }
+          await waiting()
           if (notLiveSince == null) notLiveSince = now()
           notLive++
           if (notLive === 1) log(`[leaves] ${command}: the operator does not call the coin live yet; asked again in a moment`)
@@ -2213,6 +2215,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
           const leaves = (S.coins && S.coins.length ? S.coins : (await run('coins')) || [])
             .filter((c) => c.asset === args.asset && c.state === 'live').map((c) => c.leaf_id)
           if (!leaves.length) throw e
+          await waiting()
           S.releasing = { coins: leaves, asset: args.asset, since: now(), command, why: 'depth' }
           render()
           try {
@@ -2240,6 +2243,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
           // Cut into a few coins of the asset (`spread`, the same fee): what is paid or traded next goes
           // from one while another is in a round.
           const ask = coins ? { coins, spread: true } : { asset: e.asset, spread: true }
+          await waiting()
           S.releasing = { coins: coins || [], asset: e.asset, since: now(), command, why: 'settle' }
           // The refusal says how long already (the library's reading, as `settle_first` gives it).
           { const n = nextFinalBy(null, e, now()); if (n) { S.releasing.wait = n; S.releasing.finalBy = n.finalBy } }
@@ -2255,6 +2259,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
         // back for each side, and the payment asked again once that round is final. Care leaves
         // channels alone meanwhile, and for a while after, so it does not put the side back.
         if (e instanceof LeafError && e.kind === 'in_channel' && e.close && e.close.length && i < RELEASE_TRIES) {
+          await waiting()
           S.releasing = { coins: e.close, asset: e.asset, since: now(), command, why: 'channel' }
           S.channelsHeldUntil = now() + RELEASE_WAIT_MS
           render()
@@ -2275,6 +2280,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
           try { cs = (await run('coins')) || cs; S.coins = cs } catch {}
           const held = inRoundCoins(cs, payAsset)
           if (held.length) {
+            await waiting()
             S.releasing = { coins: held, asset: payAsset, since: now(), command, why: 'round' }
             render()
             log(`[leaves] ${command}: waits for the round that refreshes ${held.length} coin(s) of its asset, then goes ahead`)
@@ -2283,6 +2289,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
           }
         }
         if (!(e instanceof LeafError) || e.kind !== 'planned' || !e.release || !e.release.length || i >= RELEASE_TRIES) throw e
+        await waiting()
         S.releasing = { coins: e.release, asset: e.asset, since: now(), command }
         render()
         try {

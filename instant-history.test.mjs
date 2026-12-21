@@ -1,7 +1,7 @@
 // instant-history.js: History's rows for payments made and received in seconds, and for trades.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { noteArrival, noteSent, instantLog, instantRows, tradeRows } from './instant-history.js'
+import { noteArrival, noteSent, noteAsked, noteEnded, instantLog, instantRows, tradeRows } from './instant-history.js'
 
 const U = 'aa'.repeat(32), G = 'bb'.repeat(32)
 function memStore () {
@@ -47,4 +47,26 @@ test('only trades that moved something have a row', () => {
   const t = (state, extra = {}) => ({ id: state, at: 1, state, ticket: { payAsset: U, receiveAsset: G, amountIn: '1', amountOut: '2', fees: [] }, ...extra })
   const rows = tradeRows([t('confirming'), t('failed'), t('returned'), t('sent'), t('waiting'), t('settled'), t('returned', { id: 'paid', feesPaid: [{ asset: U, atoms: '5' }] }), t('confirming', { id: 'unsure', uncertain: true }), { state: 'sent' }])
   assert.deepEqual(rows.map((r) => r.trade.id + ':' + r.kind), ['sent:swap', 'waiting:swap', 'settled:swap', 'paid:returned', 'unsure:swap'])
+})
+
+test('a payment written for the first time when it is made keeps its id', () => {
+  const s = memStore()
+  assert.equal(noteSent(s, 't', { asset: U, atoms: 10n, pay: 'p' }, 1000), true)
+  assert.equal(instantLog(s, 't')[0].pay, 'p')
+})
+
+test('a full store gives up the older half of the ended rows, and says when the row is still not written', () => {
+  const s = memStore(), set = s.setItem
+  for (let i = 0; i < 4; i++) noteSent(s, 't', { asset: U, atoms: 10n, pay: 'sent' + i }, i)
+  noteAsked(s, 't', { pay: 'open', asset: U, atoms: 10n }, 10)
+  let room = 5
+  s.setItem = (k, v) => { if (JSON.parse(v).length > room) throw new Error('quota'); set(k, v) }
+  assert.equal(noteSent(s, 't', { asset: U, atoms: 10n, pay: 'new' }, 20), true)
+  assert.deepEqual(instantLog(s, 't').map((r) => r.pay), ['sent2', 'sent3', 'open', 'new'])
+  room = 0
+  assert.equal(noteSent(s, 't', { asset: U, atoms: 10n, pay: 'none' }, 30), false)
+  assert.equal(noteAsked(s, 't', { pay: 'none', asset: U, atoms: 10n }, 30), false)
+  assert.equal(noteArrival(s, 't', { leaf_id: 'l', asset: U, value: '5' }, 30), false)
+  assert.equal(noteEnded(s, 't', 'open', 'unknown'), false)
+  assert.equal(instantLog(s, 't').length, 4, 'what was written stays')
 })
