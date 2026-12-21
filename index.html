@@ -759,7 +759,7 @@
 
   <!-- import -->
   <div class="card hide" id="importView">
-    <label class="lbl">Recovery phrase (12 or 24 words, or an Electrum seed)</label>
+    <label class="lbl">Recovery phrase (12, 15, 18, 21, or 24 words, or an Electrum seed)</label>
     <textarea id="importPhrase" rows="3" placeholder="abandon abandon abandon …"></textarea>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="btnDoImport">Import</button>
@@ -2577,7 +2577,12 @@ async function loadPrices(){
   try{
     const d = await fetch('/prices', {cache:'no-store'}).then(r=>r.json());
     const m = {};
-    for(const [t,v] of Object.entries(d)){ const p=(v&&typeof v==='object')?v.price:v; if(p>0) m[t.toUpperCase()]=p; }
+    for(const [t,v] of Object.entries(d)){
+      const k=t.toUpperCase();
+      if(v&&typeof v==='object'&&v.alias_of) _REF_ALIASES[k]=String(v.alias_of).toUpperCase();
+      const p=(v&&typeof v==='object')?v.price:v;
+      if(p>0) m[k]=p;
+    }
     if(Object.keys(m).length){ PRICES = m; _pricesTs = Date.now(); try{ localStorage.setItem('swk.pricesCache', JSON.stringify(m)); localStorage.setItem('swk.pricesTs', String(_pricesTs)); }catch{} }   // keep last-good; cache value + timestamp for honest staleness next load
     try{ initRefSelector(); }catch{}
     try{ if(typeof renderBalance==='function') renderBalance(); }catch{}
@@ -2594,11 +2599,13 @@ setInterval(()=>{ try{ updateRateStaleBadge(); }catch{} }, 30*1000);
 function priceTicker(hex){ if(hex==='BTC') return 'BTC'; if(hex===POLICY_HEX) return 'SEQ'; return assetMeta(hex).ticker; }
 // USD price for a ticker, tolerating BTC feed-key drift so Bitcoin is always valued whichever
 // key the feed uses (tBTC today; WBTC/BTC historically). PRICES keys are UPPER-CASED in loadPrices.
-const _BTC_KEYS = ['BTC', 'TBTC', 'WBTC'];
+const _BTC_KEYS = ['BTC', 'TBTC', 'WBTC', 'SBTC'];
+const _REF_ALIASES = { 'USDC.E':'USDC', 'EURC.E':'EURC', TSEQ:'SEQ' };
+function refTicker(t){ const u=String(t).toUpperCase(); return _BTC_KEYS.includes(u) ? 'BTC' : (_REF_ALIASES[u] || u); }
 function _btcUsd(){ for(const k of _BTC_KEYS){ if(PRICES[k]>0) return PRICES[k]; } return null; }
-function priceFor(t){ if(!t) return null; const u=String(t).toUpperCase(); if(PRICES[u]>0) return PRICES[u]; return _BTC_KEYS.includes(u) ? _btcUsd() : null; }
+function priceFor(t){ if(!t) return null; const u=String(t).toUpperCase(); if(PRICES[u]>0) return PRICES[u]; if(_BTC_KEYS.includes(u)) return _btcUsd(); const canonical=refTicker(u); for(const k of [canonical, ...Object.keys(_REF_ALIASES)]){ if(refTicker(k)===canonical && PRICES[k]>0) return PRICES[k]; } return null; }
 // USD, then BTC (the other chain, never last), then every other priced asset in the feed's order.
-function refOptions(){ const s=new Set(['USD']); if(_btcUsd()) s.add('BTC'); for(const t of Object.keys(PRICES)) s.add(_BTC_KEYS.includes(t)?'BTC':t); return [...s]; }
+function refOptions(){ const s=new Set(['USD']); if(_btcUsd()) s.add('BTC'); for(const t of Object.keys(PRICES)) s.add(refTicker(t)); return [...s]; }
 function priceOf(ref){ return ref==='USD' ? 1 : priceFor(ref); }
 // True when the chosen reference currency has no price and we are showing USD instead.
 function refUnpriced(){ return REF!=='USD' && !(priceOf(REF)>0); }
@@ -2633,6 +2640,7 @@ function setRef(r){ REF=r; try{ localStorage.setItem('seqRefCcy', r); }catch{} i
 // USD + every priced asset, always including the current choice; wired once.
 function initRefSelector(){
   const sel=$('refCcySel'); if(!sel) return;
+  REF=refTicker(REF);
   const opts=refOptions(); if(!opts.includes(REF)) opts.push(REF);
   sel.innerHTML=''; for(const o of opts){ const op=el('option'); op.value=o; op.textContent=refName(o); if(o===REF) op.selected=true; sel.appendChild(op); }
   if(!sel._wired){ sel._wired=true; sel.onchange=()=>setRef(sel.value); }
@@ -3366,7 +3374,8 @@ async function offboardReview(r, onDone){
   const m0 = assetMeta(r.asset);
   const atoms = parseAtoms(r.amtS, m0.precision||0);
   if(atoms<=0n) throw new Error('amount must be greater than zero');
-  const address = r.addr.trim();
+  const address = (r.addr || '').trim();
+  if(!address) throw new Error('enter a recipient address');
   // Part of it still arriving (the library's `settle_first`): reviewed at once, and the payment
   // settles it first and then goes (leaves.js paying), with no quote to hold it to: its fee is
   // shown once it is sent, within the wallet's own bound, and it takes one settlement longer.
@@ -4433,6 +4442,7 @@ function buildWollet(phrase, kind){
 // Electrum seed (one BIP39 phrase in 4096 carries the segwit version prefix), so only then ask.
 function importSeedKind(phrase){
   const p = phrase.trim().replace(/\s+/g,' ');
+  if(!p) throw new Error('Enter your recovery phrase');
   // A kit built before Electrum seeds has no electrumSeedType: every phrase is then BIP39.
   const etype = typeof Signer.electrumSeedType === 'function' ? Signer.electrumSeedType(p) : null;
   if(!etype) return 'bip39';
@@ -11441,7 +11451,9 @@ $('btnConfirm').onclick=()=>openWallet(forgetPendingPhrase());
 $('btnCancelCreate').onclick=()=>{ forgetPendingPhrase(); views('welcome'); };
 $('btnImport').onclick=()=>{ $('importErr').textContent=''; $('importPhrase').value=''; views('importView'); };
 $('btnCancelImport').onclick=()=>views('welcome');
-$('btnDoImport').onclick=async()=>{ try{ const f=$('importPhrase'); const m=f.value; const kind=importSeedKind(m); if(!kind) return; await openWallet(m, kind); f.value=''; }
+$('btnDoImport').onclick=async()=>{ const f=$('importPhrase'); const m=f.value;
+  if(!String(m||'').trim()){ $('importErr').textContent='Enter your recovery phrase'; return; }
+  try{ const kind=importSeedKind(m); if(!kind) return; await openWallet(m, kind); f.value=''; }
   catch(e){ $('importErr').textContent='Invalid phrase: '+(e?.message??e); } };
 
 $('btnSync').onclick=sync;
