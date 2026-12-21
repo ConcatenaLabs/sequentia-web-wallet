@@ -89,11 +89,10 @@ const validRec = (v) => v && typeof v === 'object' && typeof v.pubkey === 'strin
 export const GONE = 'released:';
 const shaOf = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
-// How long a connection waits for another's write while the store opens, before the service
-// serves (an export and a resolve wait so throughout): only a reader's tool can hold one then.
-export const BUSY_MS = 5_000;
+// Fail immediately on contention, including while opening, exporting or resolving.
+export const BUSY_MS = 0;
 const isBusy = (e) => !!e && (e.errcode === 5 || e.errcode === 6 || /database (table )?is locked/.test(String(e.message)));
-// A connection to the store's file that waits for others' writes.
+// A connection to the store file that never waits for another writer.
 function connect (lib, file) {
   const db = new lib.DatabaseSync(file);
   db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
@@ -173,10 +172,8 @@ function sqliteStore (sqlite, opts) {
   try {
     db = connect(sqlite, sqlitePathOf(opts.storePath));
     const st = openedStore(db, opts);
-    // Serving: a write that meets a lock fails its request at once (the head of this file).
-    db.exec('PRAGMA busy_timeout = 0');
     const close = st.close;
-    st.close = () => { close(); try { lock.close(); } catch {} };
+    st.close = () => { try { close(); } finally { try { lock.close(); } catch {} } };
     return st;
   } catch (e) { try { if (db) db.close(); } catch {} try { lock.close(); } catch {} throw e; }
 }

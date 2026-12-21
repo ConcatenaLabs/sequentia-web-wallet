@@ -3030,7 +3030,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     head.appendChild(el('span', 'grow mono-inline', short(co.leaf_id)))
     head.appendChild(el('span', 'amt', amt(co.asset, co.value)))
     d.appendChild(head)
-    d.appendChild(kv('State', co.standing && co.standing !== co.state ? `${co.state} (${co.standing})` : co.state))
+    d.appendChild(kv('State', co.standing && co.standing !== co.state ? `${co.state} (${co.standing === 'spent_elsewhere' ? 'held aside' + (co.spent_elsewhere_until != null ? ', until ' + when(co.spent_elsewhere_until, s.now) : '') : co.standing})` : co.state))
     d.appendChild(kv('Kind', co.kind + (co.rests_on_board ? ', rests on a board' : '')))
     d.appendChild(kv('Expiry', when(co.expiry, s.now)))
     d.appendChild(kv('Exit deadline', when(co.exit_deadline, s.now)))

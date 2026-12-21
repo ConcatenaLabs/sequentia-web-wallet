@@ -19,7 +19,7 @@ test('the feed key SEQ reads as the chain\'s ticker; the rest as they are', () =
 })
 
 test('BTC follows USD; options, hints and the value column use the name', () => {
-  const refOptions = new Function('PRICES', '_BTC_KEYS', '_btcUsd', 'return ' + fn('refOptions'))({ EURX: 1, TBTC: 60000, SEQ: 0.4 }, ['BTC', 'TBTC', 'WBTC'], () => 60000)
+  const refOptions = new Function('PRICES', html.slice(html.indexOf('const _BTC_KEYS ='), html.indexOf('// True when the chosen reference')) + '\nreturn refOptions')({ EURX: 1, TBTC: 60000, SEQ: 0.4 })
   assert.deepEqual(refOptions(), ['USD', 'BTC', 'EURX', 'SEQ'])
   assert.match(html, /op\.value=o; op\.textContent=refName\(o\);/)
   assert.match(html, /d\.appendChild\(el\('span','bt-ref',' '\+refName\(rv\.ref\)\)\);/)

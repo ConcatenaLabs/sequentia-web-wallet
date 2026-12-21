@@ -566,3 +566,23 @@ test('the cap on names counts the names in use, not the released ones', async ()
     assert.equal(await n.reg(KEYS.x, 'first'), 409, 'and the released name is still nobody else\'s');
   } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('#816: opening under contention fails immediately and releases the writer lock', SQLITE, () => {
+  const dir = tmp(), file = path.join(dir, 'lnaddr-names.json');
+  const lib = createRequire(import.meta.url)('node:sqlite');
+  openNameStore({ storePath: file }).close();
+  const db = new lib.DatabaseSync(sqlitePathOf(file));
+  try {
+    db.exec("DELETE FROM meta WHERE k = 'imported'; BEGIN IMMEDIATE");
+    const started = Date.now();
+    assert.throws(() => openNameStore({ storePath: file }), /locked/);
+    assert.ok(Date.now() - started < 500, 'opening must not block for seconds');
+    db.exec('ROLLBACK');
+    const store = openNameStore({ storePath: file });
+    store.put('alice', { pubkey: 'key', at: 1 });
+    store.close();
+    store.close();
+    const reopened = openNameStore({ storePath: file });
+    try { assert.equal(reopened.get('alice').pubkey, 'key'); } finally { reopened.close(); }
+  } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
