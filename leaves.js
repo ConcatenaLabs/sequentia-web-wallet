@@ -889,7 +889,7 @@ export function catchUpAfterSync (w, { sync, now }) {
   w = catchUpWait(w, { mailbox: sync && sync.mailbox, now })
   if (!w) return { wait: null, arrived: [] }
   const c = sync && sync.caught_up
-  const ran = !!c && typeof c === 'object'
+  const ran = !!c && typeof c === 'object' && c.error == null
   const counted = { ...w, attemptAt: now, tries: w.tries + (caughtUpWhole(sync) ? 1 : 0), nulls: ran ? 0 : w.nulls + 1 }
   const found = new Map(listed(ran ? c.restored : null).filter((r) => r && r.leaf_id).map((r) => [String(r.leaf_id), r]))
   return take(counted, found, now)

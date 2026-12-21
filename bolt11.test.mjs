@@ -84,4 +84,12 @@ assert.equal(bolt11AmountMsat('lnsqt3m1p'), 300000000n);
 assert.equal(bolt11AmountMsat('lnsqrt1p'), null, 'an amountless invoice');
 assert.equal(bolt11MinFinalCltv(build('lnsqrt1m', [[1, toGroups(H)], [29, toGroups(GOLD)]])), 18);
 console.log('ok: amounts on lntsqt/lnsqt/lnsqrt; the CLTV default');
+
+// #857: h is type 23, exactly 52 groups; malformed fields are skipped and the first valid one wins.
+for (const checksum of [true, false]) {
+  const invoice = build('lntb5u', [[1, toGroups(H)], [23, toGroups(GOLD).slice(0, 51)], [23, toGroups(SILV)], [23, toGroups(GOLD)]]);
+  assert.equal(decodeBolt11(invoice, { checksum }).descriptionHash, SILV);
+  assert.equal(decodeBolt11(build('lntb5u', [[1, toGroups(H)], [23, [0]]]), { checksum }).descriptionHash, null);
+}
+
 console.log('ALL PASS');

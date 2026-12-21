@@ -386,12 +386,13 @@ export function mountLightningToArk (deps) {
 
   // ---- assets: each channel pays a Lightning receive of the wallet's own leaf wallet ----
   async function receives () {
-    try { return (await deps.leaves.run('lightning_receives', {})) || {} } catch (e) { why('assets: the leaf wallet did not list its receives: ' + ((e && e.message) || e)); return {} }
+    try { return (await deps.leaves.run('lightning_receives', {})) || {} } catch (e) { why('assets: the leaf wallet did not list its receives: ' + ((e && e.message) || e)); throw e }
   }
   async function setMoving (rcv) {
+    const coins = await readCoins()
     S.lastReceives = rcv
     const s = load()
-    const next = movingOf(rcv, (await deps.leaves.coins()) || [], new Set(s.paid), now())
+    const next = movingOf(rcv, coins || [], new Set(s.paid), now())
     for (const a of [...S.movingFrom.keys()]) if (!next.has(a)) S.movingFrom.delete(a)
     const same = next.size === S.movingAssets.size && [...next].every(([a, v]) => S.movingAssets.get(a) === v)
     const ended = [...S.movingAssets.keys()].filter((a) => !next.has(a))
@@ -484,7 +485,7 @@ export function mountLightningToArk (deps) {
       // Refused before anything left the channel (no route, the daily limit): the receive is given
       // up, and nothing is moving.
       update((s) => { s.paid = s.paid.filter((h) => h !== hash); s.givenUp = tail([...s.givenUp, hash]) })
-      await setMoving(await receives())
+      try { await setMoving(await receives()) } catch {}
       throw e
     }
     try { await deps.refreshChannels() } catch {}
@@ -585,10 +586,26 @@ export function mountLightningToArk (deps) {
     if (c != null && typeof c !== 'object' && big(c) >= big(b.sats)) { S.btcArkHas = b.hash; return true }
     return false
   }
+  // Async providers are refreshed by upkeep, never by synchronous render calls.
+  let coinsSnapshot = null, coinsAsk = null, asyncCoins = false
+  function readCoins () {
+    if (coinsAsk) return coinsAsk
+    const c = deps.leaves.coins()
+    if (!c || typeof c.then !== 'function') { coinsSnapshot = c; return c }
+    asyncCoins = true
+    coinsAsk = Promise.resolve(c).then((coins) => { coinsSnapshot = coins; return coins })
+      .finally(() => { coinsAsk = null })
+    return coinsAsk
+  }
   function liveMoving (kind) {
     if (S.lastReceives && deps.leaves && deps.leaves.coins) {
-      let c = null; try { c = deps.leaves.coins() } catch {}
-      if (Array.isArray(c)) return movingOf(S.lastReceives, c, new Set(load().paid), now()).get(kind) ?? null
+      if (!asyncCoins) {
+        try {
+          const c = readCoins()
+          if (c && typeof c.then === 'function') c.catch(() => {})
+        } catch {}
+      }
+      if (Array.isArray(coinsSnapshot)) return movingOf(S.lastReceives, coinsSnapshot, new Set(load().paid), now()).get(kind) ?? null
     }
     return S.movingAssets.get(kind) ?? null
   }

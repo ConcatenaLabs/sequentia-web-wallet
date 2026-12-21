@@ -456,3 +456,61 @@ test('BTC: the emptied channel is closed only on a read taken after the move, ne
   assert.ok(V.logs.some((l) => /not read since the move yet/.test(l)), V.logs.join('\n'))
 })
 
+
+test('#853: refused receives preserve a moving channel until a healthy read', async () => {
+  const W = page()
+  await W.m.tickAssets()
+  const moving = W.m.moving(USDX)
+  assert.ok(moving > 0n)
+  const run = W.deps.leaves.run
+  W.deps.leaves.run = async () => { throw new Error('worker restarting') }
+  W.channels = [usdxCh({ balance_units: 50_000_010, spendable_units: 0 })]
+  W.advance(60_000)
+  await W.m.tickAssets()
+  assert.equal(W.m.moving(USDX), moving)
+  assert.equal(W.closes.length, 0)
+  W.deps.leaves.run = run
+  W.receives = {}
+  await W.m.tickAssets()
+  assert.equal(W.m.moving(USDX), null)
+  assert.equal(W.closes.length, 1)
+})
+
+test('#851: synchronous renders do not ask an async coins provider repeatedly', async () => {
+  const W = page()
+  let calls = 0
+  W.deps.leaves.coins = async () => { calls++; return W.coins }
+  await W.m.tickAssets()
+  const before = calls
+  for (let i = 0; i < 20; i++) { W.m.moving(USDX); W.m.channelPart(USDX, 100n) }
+  await Promise.resolve()
+  assert.equal(calls, before)
+  await W.m.tickAssets()
+  assert.ok(calls > before, 'upkeep refreshes the snapshot')
+  W.deps.leaves.coins = async () => { calls++; throw new Error('offline') }
+  await W.m.tickAssets()
+  const failed = calls
+  W.m.moving(USDX)
+  assert.equal(calls, failed)
+})
+
+test('assets: a failed receives refresh preserves daily-limit backoff', async () => {
+  const W = page({ channels: [usdxCh()] })
+  const run = W.deps.leaves.run
+  let refuseRead = false
+  W.deps.leaves.run = async (cmd, args) => {
+    if (cmd === 'lightning_receives' && refuseRead) throw new Error('read unavailable')
+    return run(cmd, args)
+  }
+  W.payImpl = async () => { refuseRead = true; throw new Error('over the daily limit') }
+  await W.m.tickAssets()
+  assert.equal(W.paid.length, 1)
+  assert.ok(W.logs.some((l) => /over the daily limit/.test(l)))
+  refuseRead = false
+  W.advance(RETRY_MS + 1)
+  await W.m.tickAssets()
+  assert.equal(W.paid.length, 1)
+  W.advance(LIMIT_WAIT_MS)
+  await W.m.tickAssets()
+  assert.equal(W.paid.length, 2)
+})

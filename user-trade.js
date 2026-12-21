@@ -99,6 +99,21 @@ export const REPRICE_MOST_MS = 60_000
 export const REPRICE_AGAIN_MS = 30_000
 // How many offers of one trade may be gone (each priced again at once) before it is returned.
 export const GONE_MOST = 3
+// Share a pending read regardless of its age; cache successful answers from settlement.
+export function operatorInfoCache (read, now = () => Date.now()) {
+  let ask = null
+  return () => {
+    if (!ask || (!ask.pending && now() - ask.at > 5000)) {
+      const entry = { pending: true, at: 0 }
+      ask = entry
+      entry.p = Promise.resolve().then(read).then((info) => {
+        entry.pending = false; entry.at = now(); return info
+      }, () => { if (ask === entry) ask = null; return null })
+    }
+    return ask.p
+  }
+}
+
 // Whether refusal `e` says a coin the wallet held (`held`, the leaf ids it held before the step)
 // is spent already: the operator's `double_spend`, naming the coin.
 export function spentElsewhere (e, held) {
@@ -448,9 +463,12 @@ export function tradeStateWord (r, now = Date.now()) {
   // Settling in a round: the wait stated (settleMin, set when the settle started), and past it by
   // SETTLE_LATE_MS that it takes longer, as a payment settling first says it. A minutes count since
   // the trade was sent would read as a promise it is not.
-  if (settling && r.settleMin) {
+  const asked = held && r.settleMin && r.settleSince != null && !(r.settleState || []).length
+  if ((settling || asked) && r.settleMin) {
     const doneBy = (r.settleSince || r.sentAt || r.at || now) + r.settleMin * 60_000
-    if (now > doneBy + SETTLE_LATE_MS) return W.receivedSlow
+    // A round starting after the row's original slow mark cannot restart its promise.
+    const slowAt = (r.sentAt || r.at || now) + SLOW_SETTLE_MIN * 60_000
+    if (now > doneBy + SETTLE_LATE_MS || (r.settleSince >= slowAt && now >= slowAt)) return W.receivedSlow
     // Past the stated wait and not yet late: "within about 6 min" is no longer true.
     return now > doneBy ? W.receivedDue : W.receivedWithin(r.settleMin)
   }
@@ -893,11 +911,7 @@ export function createEngine (deps) {
 
   // One `info` serves every caller for five seconds, those asking at the same time included: the
   // library runs one command at a time, and a quote asks from several candidates at once.
-  let infoAsk = null
-  function operatorInfo () {
-    if (!infoAsk || now() - infoAsk.at > 5000) infoAsk = { at: now(), p: run('info').catch(() => null) }
-    return infoAsk.p
-  }
+  const operatorInfo = operatorInfoCache(() => run('info'), now)
   async function operatorRoom (asset) {
     const info = await operatorInfo()
     const a = ((info && info.server_info && info.server_info.assets) || []).find((x) => x && x.asset === asset)
