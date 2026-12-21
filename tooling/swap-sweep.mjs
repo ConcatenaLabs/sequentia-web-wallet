@@ -4,14 +4,15 @@
 // (lsp/leaf-maker.mjs) and a wallet left running (wallet-upkeep.mjs) run one pass of it on every pass
 // of their upkeep, from the first.
 //
-// Looked at: an offer of the wallet's own still `open`, and an acceptance of its own still
-// `accepted`. The library says nothing of when either was made, so each is cancelled `ttlMs` (an
-// offer's life, `offer_ttl_seconds`) after this process first saw it: one made just before a restart
-// can still be taken, and one under way is left its time. Left alone as well: a swap `keep` names
-// (an offer the maker still holds open, or one it is completing), and an offer one of whose coins is
-// `sending` (its completion's transfer is asked and not answered yet). For an acceptance the
-// library's `swap_cancel` settles that itself: it answers `done` when the maker completed it, and
-// does not cancel while it cannot tell.
+// Looked at: an offer of the wallet's own still `open`, and nothing else. Cancelling one costs
+// nothing: its coins were only held. An acceptance of its own still `accepted` is left alone: taking
+// those coins back is a respend, which pays a fee, and nothing unattended spends one.
+//
+// The library says nothing of when an offer was made, so each is cancelled `ttlMs` (an offer's life,
+// `offer_ttl_seconds`) after this process first saw it: one made just before a restart can still be
+// taken. Left alone as well: a swap `keep` names (an offer the maker still holds open, or one it is
+// completing), and an offer one of whose coins is `sending` (its completion's transfer is asked and
+// not answered yet). Both are asked in the same turn of the library as the cancel (cancelOffer).
 export const OFFER_TTL_MS = 300_000
 // A listing reads every swap the store ever held, and the library runs one command at a time: after
 // one slower than SLOW_LIST_MS the next waits RELIST_MS. What the last listing found is still
@@ -28,10 +29,28 @@ export function offerLeaves (text) {
   } catch { return [] }
 }
 
-// `command(name, args)`: a library command. `took()`: how long the library ran the listing just
+// Cancels the offer `swap`, whose coins are `leaves`, in one turn of the library. `atomic(fn)` runs
+// fn(command) with no other command between its own, so no acceptance is completed between the look
+// at the coins and the cancel; and `keep(swap)` is asked again after that look, with nothing awaited
+// before `swap_cancel`, so one that arrived while the coins were read is seen. An offer whose coins
+// do not read is left while any coin is `sending`.
+// -> swap_cancel's answer, or { held: 'kept' | 'sending' | 'unread', error? } when it was not asked.
+export function cancelOffer ({ atomic, swap, leaves = [], keep = () => false }) {
+  return atomic(async (command) => {
+    if (keep(swap)) return { held: 'kept' }
+    let coins
+    try { coins = await command('coins', { held: true, brief: true }) } catch (e) { return { held: 'unread', error: e } }
+    if ((coins || []).some((c) => c && c.state === 'sending' && (c.held_for === swap || !leaves.length || leaves.includes(c.leaf_id)))) return { held: 'sending' }
+    if (keep(swap)) return { held: 'kept' }
+    return command('swap_cancel', { swap })
+  })
+}
+
+// `command(name, args)`: a library command. `atomic(fn)`: cancelOffer's turn; without one the caller
+// must itself run nothing else during a pass (wallet-upkeep.mjs's ticks run between trades). `took()`: how long the library ran the listing just
 // answered (else from the call to its answer, the wait in a queue included).
-export function createSwapSweep ({ command, now = () => Date.now(), ttlMs = OFFER_TTL_MS, relistMs = RELIST_MS, slowMs = SLOW_LIST_MS, took = null, keep = () => false, onCancel = () => {}, log = () => {} }) {
-  let found = new Map()   // swap -> { role, offer, since }
+export function createSwapSweep ({ command, atomic = (fn) => fn(command), now = () => Date.now(), ttlMs = OFFER_TTL_MS, relistMs = RELIST_MS, slowMs = SLOW_LIST_MS, took = null, keep = () => false, onCancel = () => {}, log = () => {} }) {
+  let found = new Map()   // swap -> { offer, since }
   let nextList = 0
   let unsupported = false
 
@@ -47,8 +66,8 @@ export function createSwapSweep ({ command, now = () => Date.now(), ttlMs = OFFE
     nextList = ms > slowMs ? now() + relistMs : 0
     const next = new Map()
     for (const s of answer || []) {
-      if (!s || !s.swap || !((s.role === 'maker' && s.state === 'open') || (s.role === 'taker' && s.state === 'accepted'))) continue
-      next.set(s.swap, { role: s.role, offer: s.offer, since: found.has(s.swap) ? found.get(s.swap).since : now() })
+      if (!s || !s.swap || s.role !== 'maker' || s.state !== 'open') continue
+      next.set(s.swap, { offer: s.offer, since: found.has(s.swap) ? found.get(s.swap).since : now() })
     }
     found = next
   }
@@ -57,27 +76,19 @@ export function createSwapSweep ({ command, now = () => Date.now(), ttlMs = OFFE
   async function pass () {
     if (!unsupported && now() >= nextList) await list()
     const due = [...found].filter(([id, s]) => now() - s.since >= ttlMs && !keep(id))
-    if (!due.length) return 0
-    // The coins whose transfer is unanswered; null when they could not be read, and no offer is
-    // then cancelled.
-    let sending = null
-    if (due.some(([, s]) => s.role === 'maker')) {
-      try { sending = new Set(((await command('coins', { held: true, brief: true })) || []).filter((c) => c && c.state === 'sending').map((c) => c.leaf_id)) } catch (e) { log('[swaps] coins:', e && e.message) }
-    }
     let cancelled = 0
     for (const [id, s] of due) {
-      if (s.role === 'maker' && (!sending || offerLeaves(s.offer).some((l) => sending.has(l)))) continue
-      // Asked again: an acceptance may have arrived while the pass ran.
-      if (keep(id)) continue
       const short = String(id).slice(0, 12)
       try {
-        const r = await command('swap_cancel', { swap: id })
+        const r = await cancelOffer({ atomic, swap: id, leaves: offerLeaves(s.offer), keep })
+        // Left for now, and looked at again at the next pass.
+        if (r && r.held) { if (r.held === 'unread') log('[swaps] coins:', r.error && r.error.message); continue }
         if (r && r.done) { found.delete(id); continue }
-        // The acceptance stands for now (the library says why): asked again a lifetime later.
+        // The library says why it stands for now: asked again a lifetime later.
         if (r && r.cancelled === false) { s.since = now(); log('[swaps]', short, 'not cancelled yet:', r.note || r.error); continue }
         found.delete(id)
         cancelled++
-        log('[swaps] cancelled', short, s.role === 'maker' ? '(an offer nobody took)' : '(an acceptance nobody completed)')
+        log('[swaps] cancelled', short, '(an offer nobody took)')
         onCancel(id)
       } catch (e) {
         if (/is done|no swap/.test(String(e && e.message))) { found.delete(id); continue }

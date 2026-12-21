@@ -6,8 +6,9 @@
 // lowest node until they are refreshed: until then the operator's fronted value for that node
 // stays out. The page refreshes them; a wallet that only trades never would.
 //
-// Each tick also cancels the swaps left unfinished (swap-sweep.mjs): coins held for an acceptance
-// no maker completed, or an offer nobody took, `offerTtlMs` after this run first saw it.
+// Each tick also cancels an offer of the wallet's own that nobody took (swap-sweep.mjs), `offerTtlMs`
+// after this run first saw it. An acceptance no maker completed is left: taking its coins back pays a
+// fee.
 //
 //   const u = createUpkeep({ command: (name, args) => w.command(name, args), log })
 //   setInterval(() => serial(u.tick), 15_000)   // each tick runs between the wallet's trades

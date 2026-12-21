@@ -138,7 +138,8 @@
 // "Working coins"), cut inside rounds, and quotes no more than such a coin pays.
 // An offer the library still holds open that this run holds no more (made before a restart, or one
 // whose cancel failed) is cancelled `offer_ttl_seconds` after this run first saw it, so its coins
-// come back (swap-sweep.mjs).
+// come back (swap-sweep.mjs). That cancel and the one of an expired offer in its list are each one turn
+// of the library, and neither is asked of an offer being completed or with a coin still `sending`.
 // A coin of a round is refreshed again only when it is merged (past `max_coins`): every refresh of
 // a coin of a round keeps the operator's capital out until the node it leaves comes back.
 import { createServer } from 'node:http'
@@ -146,7 +147,7 @@ import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { leafLibraryThread } from '../leaf-node.mjs'
-import { createSwapSweep } from '../swap-sweep.mjs'
+import { createSwapSweep, cancelOffer } from '../swap-sweep.mjs'
 import { spendableFrom } from '../../user-trade.js'
 import { requestSource } from './network-source.mjs'
 import { btcDesk } from './leaf-maker-btc.mjs'
@@ -1687,8 +1688,10 @@ async function main () {
   if (rester) log('the resting desk is open, its listings signed by', rester.makerPub)
 
   async function swapState (id, first = false) { return swapStates(await cmd('swaps', swapsArgs([id]), first), [id]).get(id) }
+  // A turn of the library that no other command enters, for a cancel (cancelOffer).
+  const atomic = (fn) => w.atomic((command) => fn((name, args) => command(name, commandArgs(args, false))))
   // The offers the library holds open that `firm` does not (swap-sweep.mjs).
-  const sweep = createSwapSweep({ command: cmd, log, ttlMs: (cfg.offer_ttl_seconds ?? 300) * 1000, took: () => lastRan.get('swaps') ?? null,
+  const sweep = createSwapSweep({ command: cmd, atomic, log, ttlMs: (cfg.offer_ttl_seconds ?? 300) * 1000, took: () => lastRan.get('swaps') ?? null,
     keep: (id) => firm.has(id) || completing.has(id), onCancel: (id) => forgetChange(id) })
 
   // The upkeep leaves the library free at least as long as its last pass held it (the library's
@@ -1818,7 +1821,15 @@ async function main () {
           const f = firm.get(id)
           if (!f) continue
           if (states.get(id) !== 'open') { firm.delete(id); continue }
-          if (t > f.expires) { try { await cmd('swap_cancel', { swap: id }); forgetChange(id) } catch (e) { log('cancel', id, e.message) } firm.delete(id); changed = true }
+          if (t <= f.expires) continue
+          // Left in the list, and asked again at the next pass, while it is being completed or a coin
+          // of it is `sending`. One that left the list meanwhile was completed or released.
+          try {
+            const r = await cancelOffer({ atomic, swap: id, leaves: f.leaves, keep: (x) => completing.has(x) || !firm.has(x) })
+            if (r && r.held) { if (r.held === 'unread') log('cancel', id, r.error && r.error.message); continue }
+            forgetChange(id)
+          } catch (e) { log('cancel', id, e.message) }
+          firm.delete(id); changed = true
         }
       }
       try { if (await sweep.pass()) changed = true } catch (e) { log('swaps:', e.message) }

@@ -2,7 +2,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createUpkeep, UPKEEP_SYNC_MS, UPKEEP_REFRESH_MS } from './wallet-upkeep.mjs'
-import { OFFER_TTL_MS, SLOW_LIST_MS, RELIST_MS } from './swap-sweep.mjs'
+import { createSwapSweep, OFFER_TTL_MS, SLOW_LIST_MS, RELIST_MS } from './swap-sweep.mjs'
+import { libraryQueue } from './leaf-node.mjs'
 
 test('a wallet left running syncs every minute and refreshes what it received every two', async () => {
   let t = 1_000_000
@@ -54,29 +55,32 @@ function store (swaps, coins = [], answer = {}) {
 }
 const left = (swap, role, state, leaf = swap) => ({ swap, role, state, ...(role === 'maker' ? { offer: offerOf(leaf) } : {}) })
 
-test('swaps an earlier run left are cancelled an offer\'s life after this one first sees them', async () => {
+test('offers an earlier run left are cancelled an offer\'s life after this one first sees them; an acceptance never', async () => {
   let t = 1_000_000
   const s = store([left('mine', 'maker', 'open'), left('taken', 'taker', 'accepted'), left('over', 'maker', 'done'),
     left('off', 'taker', 'cancelled'), left('home', 'maker', 'returning')])
   const u = createUpkeep({ command: s.command, now: () => t })
   await u.tick()
   t += OFFER_TTL_MS - 1; await u.tick()
-  assert.deepEqual(s.cancelled, [], 'each may still be taken or completed')
+  assert.deepEqual(s.cancelled, [], 'it may still be taken')
   // One made since: its own life runs from the pass that first sees it.
-  s.swaps.push(left('new', 'taker', 'accepted'))
+  s.swaps.push(left('new', 'maker', 'open'))
   t += 1; await u.tick()
-  assert.deepEqual(s.cancelled, ['mine', 'taken'])
+  assert.deepEqual(s.cancelled, ['mine'])
   t += OFFER_TTL_MS - 1; await u.tick()
-  assert.deepEqual(s.cancelled, ['mine', 'taken'], 'the new one is left until its time')
+  assert.deepEqual(s.cancelled, ['mine'], 'the new one is left until its time')
   t += 1; await u.tick()
-  assert.deepEqual(s.cancelled, ['mine', 'taken', 'new'])
+  assert.deepEqual(s.cancelled, ['mine', 'new'])
+  t += 10 * OFFER_TTL_MS; await u.tick()
+  assert.deepEqual(s.cancelled, ['mine', 'new'], 'the acceptance is the person\'s to take back: it costs a fee')
+  assert.equal(s.swaps.find((x) => x.swap === 'taken').state, 'accepted')
 })
 
-test('a swap under way is not cancelled: an unanswered transfer, or an acceptance the library says stands', async () => {
+test('an offer under way is not cancelled: an unanswered transfer, or one the library says stands', async () => {
   let t = 0
   let asked = 0
   const coins = [{ leaf_id: 'c1', state: 'sending' }]
-  const s = store([left('sending', 'maker', 'open', 'c1'), left('stands', 'taker', 'accepted'), left('paid', 'taker', 'accepted')], coins, {
+  const s = store([left('sending', 'maker', 'open', 'c1'), left('stands', 'maker', 'open'), left('paid', 'maker', 'open')], coins, {
     stands: () => { asked++; return { cancelled: false, acceptance_stands: true, unknown: true } },
     paid: () => ({ cancelled: false, done: true }),
   })
@@ -90,6 +94,87 @@ test('a swap under way is not cancelled: an unanswered transfer, or an acceptanc
   t += OFFER_TTL_MS; await u.tick()
   assert.equal(asked, 2)
   assert.deepEqual(s.cancelled, ['sending'], 'cancelled once its coin waits for no answer')
+})
+
+test('a cancel the library refuses does not stop the offers after it', async () => {
+  let t = 0
+  const lines = []
+  const s = store([left('a', 'maker', 'open'), left('broken', 'maker', 'open'), left('b', 'maker', 'open'), left('c', 'maker', 'open')], [],
+    { broken: () => { throw new Error('the operator cannot be reached') } })
+  const u = createUpkeep({ command: s.command, now: () => t, log: (...a) => lines.push(a.join(' ')) })
+  await u.tick()
+  t = OFFER_TTL_MS; await u.tick()
+  assert.deepEqual(s.cancelled, ['a', 'b', 'c'])
+  assert.equal(lines.filter((l) => /cancel broken the operator cannot be reached/.test(l)).length, 1)
+})
+
+// The sweep over the maker's real queue (leaf-node.mjs libraryQueue), where a taker's command goes
+// ahead of the upkeep's. `during(name)` runs while the library runs a command.
+function queued (swaps, coins = []) {
+  const ran = [], keeping = new Set(), hooks = { during: null }
+  const lib = store(swaps, coins)
+  const q = libraryQueue(async (job) => {
+    const { name, args } = job.args
+    ran.push(name)
+    if (hooks.during) await hooks.during(name)
+    return { ok: true, value: await lib.command(name, args) }
+  }, { followMs: 0 })
+  const command = (name, args, first = false) => q.call('command', { name, args }, first)
+  const atomic = (fn) => q.atomic((call) => fn((name, args) => call('command', { name, args })))
+  let t = 0
+  const sweep = createSwapSweep({ command, atomic, now: () => t, keep: (id) => keeping.has(id) })
+  return { ...lib, ran, keeping, hooks, q, command, sweep, due: () => { t += OFFER_TTL_MS } }
+}
+// An acceptance as the maker answers it: the swap is named at once, then its command goes first.
+const accept = (m, id) => { m.keeping.add(id); return m.command('swap_complete', { swap: id }, true) }
+
+test('an acceptance that jumps the queue ahead of the sweep\'s cancel is seen in the cancel\'s own turn', async () => {
+  const m = queued([left('mine', 'maker', 'open')])
+  await m.sweep.pass()
+  m.due()
+  let finish, taken
+  const running = new Promise((r) => { finish = r })
+  m.hooks.during = (name) => (name === 'slice' ? running : null)
+  const slice = m.command('slice', {})
+  const pass = m.sweep.pass()          // its listing waits behind the slice
+  m.hooks.during = (name) => {
+    // The listing runs; the sweep's turn is queued only after it, behind the acceptance.
+    if (name === 'swaps') taken = accept(m, 'mine')
+  }
+  finish()
+  await Promise.all([slice, pass])
+  await taken
+  assert.deepEqual(m.cancelled, [])
+  assert.ok(!m.ran.includes('swap_cancel'), m.ran.join(' '))
+})
+
+test('an acceptance that arrives while the cancel\'s turn reads the coins stops the cancel, and enters no turn', async () => {
+  const m = queued([left('mine', 'maker', 'open')])
+  await m.sweep.pass()
+  m.due()
+  let taken
+  m.hooks.during = (name) => { if (name === 'coins' && !taken) taken = accept(m, 'mine') }
+  assert.equal(await m.sweep.pass(), 0)
+  await taken
+  assert.deepEqual(m.ran.slice(-2), ['coins', 'swap_complete'])
+  assert.deepEqual(m.cancelled, [])
+})
+
+test('no command runs between the look at the coins and the cancel; a coin sending since the listing keeps it', async () => {
+  const coins = []
+  const m = queued([left('a', 'maker', 'open'), left('b', 'maker', 'open')], coins)
+  await m.sweep.pass()
+  m.due()
+  const others = []
+  m.hooks.during = (name) => {
+    if (name === 'coins') others.push(m.command('firm', {}, true))
+    // b's completion is asked while a is cancelled: its own turn reads the coins again.
+    if (name === 'swap_cancel') coins.push({ leaf_id: 'b', state: 'sending' })
+  }
+  await m.sweep.pass()
+  await Promise.all(others)
+  assert.deepEqual(m.ran.slice(1), ['swaps', 'coins', 'swap_cancel', 'firm', 'coins', 'firm'])
+  assert.deepEqual(m.cancelled, ['a'])
 })
 
 test('a library that lists no swaps is asked once, and the rest of the upkeep goes on', async () => {
