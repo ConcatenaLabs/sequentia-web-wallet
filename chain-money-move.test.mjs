@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { mountLeaves, JOINED_KEY } from './leaves.js'
+import { makeChainHooks } from './trade-chain.js'
 import { minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, boardMinutes, settleWords } from './default-arca.js'
 import { loadPending, putPending, dropPending, stageWriter, samePending, pendingSends, takePending } from './pending-sends.js'
 
@@ -185,7 +186,8 @@ function page (leavesApi, at) {
   const modals = []
   const store = at.store || memStore()
   const deps = { _livePendingIds: new Map(),
-    leavesApi, minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, settleWords,
+    leavesApi, makeChainHooks, minimumPaymentRefusal, DEFAULT_WORDS, sendableNow, codeRoute, codeMost, settleWords,
+    availableFor: () => at.chain, arkRoom: () => null,
     putPending, dropPending, stageWriter, samePending, renderHistory: () => {},
     settleLine: () => DEFAULT_WORDS.settling, settleAhead: () => DEFAULT_WORDS.settling,
     devMode: () => false, isOampAsset: () => false,
@@ -209,7 +211,7 @@ function page (leavesApi, at) {
     chainHeld: () => at.chain, chainSpendable: () => at.chain, chainMovable: () => at.movable, feeMarginAtoms: () => at.margin, bringMargin: () => at.bound,
     bringWant: (h, atoms) => atoms + at.bound, bringMinutes: () => 5,
   }
-  const names = ['codeWay', 'treeSendReview', 'movedInWithin', 'bringWait', 'sendStage', 'sendEnded', 'sameOnItsWay']
+  const names = ['_chainHooks', 'codeWay', 'treeSendReview', 'movedInWithin', 'bringWait', 'sendStage', 'sendEnded', 'sameOnItsWay']
   const src = names.map(fn).join('\n') + '\nreturn { ' + names.join(', ') + ' };'
   const f = new Function(...Object.keys(deps), src)(...Object.values(deps))
   return { ...f, modals, store }
