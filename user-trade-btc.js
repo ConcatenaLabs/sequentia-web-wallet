@@ -153,6 +153,8 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     // The wallet read once: every step of these terms, and what lets go of them, is on the same one.
     const b = B()
     if (!b || !usable(entry)) return null
+    // What a candidate keeps of it, to let go of its invoice there. Not enumerable: never stored.
+    const onWallet = (parts) => Object.defineProperty(parts, 'wallet', { value: b })
     const step = (k) => { if (onStep) try { onStep(k) } catch {} }
     let size = sized
     // Lets go of the offer and the invoice in hand, when there are any.
@@ -227,7 +229,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
             continue
           }
           return { source: entry.source, id: entry.id, entry, receive: sats, give: spends, dir: 'sell',
-            fees: [{ asset: payAsset, atoms: spends - big(q.amount) }], btc: { invoice: inv, offer: o, quote: q, settle: sc } }
+            fees: [{ asset: payAsset, atoms: spends - big(q.amount) }], btc: onWallet({ invoice: inv, offer: o, quote: q, settle: sc }) }
         }
         return null
       }
@@ -241,17 +243,25 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
         held = () => release(entry.maker, o && o.swap)
         step('check')
         try { d = await b.decode(o.invoice) } catch (e) { log('[user trade] btc decode:', e.message); release(entry.maker, o.swap); return null }
-        const left = d.expires_at - now() / 1000
         const needed = INVOICE_LEFT_SECONDS + 1800
+        const expired = () => {
+          const left = d.expires_at - now() / 1000
+          if (left >= needed) return false
+          log(`[user trade] btc invoice expiry: left=${left} required=${needed}`)
+          return true
+        }
         const amountBad = big(d.sats) !== big(o.want)
-        const expiryBad = !(left >= needed)
         if (amountBad) log(`[user trade] btc invoice amount: invoice=${d.sats} want=${o.want}`)
-        if (expiryBad) log(`[user trade] btc invoice expiry: left=${left} required=${needed}`)
+        let expiryBad = expired()
         const fair = ceilDiv(give * entry.rateNum, entry.rateDen)
         let priceBad = big(o.want) > fair
         if (priceBad) {
           log(`[user trade] btc invoice price: want=${o.want} book=${fair}`)
-          if (!amountBad && !expiryBad) priceBad = !(await repriced(give, big(o.want)))
+          if (!amountBad && !expiryBad) {
+            priceBad = !(await repriced(give, big(o.want)))
+            // The invoice ran on while the quotes were read again.
+            if (!priceBad) expiryBad = expired()
+          }
         }
         if (amountBad || expiryBad || priceBad) {
           release(entry.maker, o.swap); return null
@@ -278,7 +288,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
         const fees = [{ asset: receiveAsset, atoms: big(rq.fee) + big(rq.claim_margins) + big(sq.fee) }]
         if (fee > 0n) fees.unshift({ asset: 'BTC', atoms: fee })
         return { source: entry.source, id: entry.id, entry, receive: big(sq.after), give: spends, dir: 'buy', fees,
-          btc: { offer: o, decoded: d, receiveQuote: rq, settle: sq, routeFee: fee, routeDelay } }
+          btc: onWallet({ offer: o, decoded: d, receiveQuote: rq, settle: sq, routeFee: fee, routeDelay }) }
       }
       return null
     }

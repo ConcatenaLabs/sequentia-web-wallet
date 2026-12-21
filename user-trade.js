@@ -933,10 +933,11 @@ export function createEngine (deps) {
     const left = until - Date.now()
     if (!(left > 0) || desks.has(maker)) return null
     desks.add(maker)
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null
     let timer
-    const late = new Promise((resolve) => { timer = setTimeout(resolve, left, null) })
+    const late = new Promise((resolve) => { timer = setTimeout(() => { resolve(null); if (ctrl) ctrl.abort() }, left) })
     try {
-      const q = await Promise.race([deps.fetchJson(maker + '/v1/quotes'), late])
+      const q = await Promise.race([deps.fetchJson(maker + '/v1/quotes', ctrl ? { signal: ctrl.signal } : undefined), late])
       if (!q || Date.now() >= until) return null
       return makerEntries(maker, q.quotes, { payAsset, receiveAsset }).filter((e) => nearFeed(e, payAsset, receiveAsset))
     } finally { clearTimeout(timer) }
@@ -1297,14 +1298,15 @@ export function createEngine (deps) {
   }
 
   // Lets go of a priced choice that is not taken: the maker's held offer, and the wallet's own
-  // Bitcoin invoice for it.
+  // Bitcoin invoice for it, on the wallet that made it.
   function drop (c, btc = deps.btc) {
     if (!c) return
     if (c.source === 'composed') { drop(c.first, btc); return }
     if (c.offer) release(c.entry.maker, c.offer.swap)
     if (c.btc) {
       btcT.release(c.entry.maker, c.btc.offer && c.btc.offer.swap)
-      if (c.btc.invoice && btc) Promise.resolve(btc.cancelInvoice(c.btc.invoice.payment_hash)).catch(() => {})
+      const wallet = c.btc.wallet || btc
+      if (c.btc.invoice && wallet) Promise.resolve(wallet.cancelInvoice(c.btc.invoice.payment_hash)).catch(() => {})
     }
   }
 

@@ -34,8 +34,10 @@ export const HOLDS_KEY = 'swk.btcln.holds'
 
 export function hostedBtcLightning ({ lsp, nodeKey, connect, spendable, receivable, decode, store, tag, random, sha256, now = () => Date.now(), log = () => {} }) {
   const key = () => HOLDS_KEY + '.' + (tag ? tag() : 'default')
-  const holds = () => { try { return JSON.parse(store.getItem(key()) || '{}') } catch { return {} } }
-  const keep = (h, rec) => { const all = holds(); all[h] = rec; store.setItem(key(), JSON.stringify(all)) }
+  const holds = (at = key()) => { try { return JSON.parse(store.getItem(at) || '{}') } catch { return {} } }
+  const keep = (h, rec, at = key()) => { const all = holds(at); all[h] = rec; store.setItem(at, JSON.stringify(all)) }
+  // Where each hold made here is kept: the wallet may be switched before it is let go of.
+  const made = new Map()
   const node = async () => { await connect(); return nodeKey() }
 
   function read (invoice) {
@@ -56,15 +58,17 @@ export function hostedBtcLightning ({ lsp, nodeKey, connect, spendable, receivab
       // side locked meanwhile.
       const node_key = await node()
       if (receivable && big(await receivable()) < big(sats)) throw new Error('the node cannot receive that much now')
+      const at = key()
       const preimage = random(32)
       const h = hex(await sha256(preimage))
+      made.set(h, at)
       // Kept before the node is asked: a hold whose preimage the wallet lost could never be settled.
-      keep(h, { preimage: hex(preimage), sats: String(sats), at: now() })
+      keep(h, { preimage: hex(preimage), sats: String(sats), at: now() }, at)
       const r = await lsp.invoice({ node_key, amount: Number(sats), payment_hash: h, bolt11: true, expiry, description })
       if (!r || !r.bolt11) throw new Error('the node made no invoice for the hold')
       const d = read(r.bolt11)
       if (d.payment_hash !== h || d.sats !== big(sats)) throw new Error('the node\'s invoice is not the hold asked for')
-      keep(h, { ...holds()[h], invoice: r.bolt11, expires_at: d.expires_at })
+      keep(h, { ...holds(at)[h], invoice: r.bolt11, expires_at: d.expires_at }, at)
       return { invoice: r.bolt11, payment_hash: h, expires_at: d.expires_at }
     },
 
@@ -100,8 +104,9 @@ export function hostedBtcLightning ({ lsp, nodeKey, connect, spendable, receivab
 
     // A hold of a trade that will not happen is never settled.
     async cancelInvoice (hash) {
-      const rec = holds()[hash]
-      if (rec && !rec.settled) keep(hash, { ...rec, cancelled: true })
+      const at = made.get(hash) || key()
+      const rec = holds(at)[hash]
+      if (rec && !rec.settled) keep(hash, { ...rec, cancelled: true }, at)
     },
 
     // Pays an invoice, at most `maxFeeSats` in routing fees and `maxDelay` blocks of lock.

@@ -26,7 +26,7 @@ function setup (over = {}) {
     payQuote: async () => ({ route_found: true, fee_msat: 1001, delay: 52 }),
   }
   const btc = hostedBtcLightning({ lsp, nodeKey: async () => 'btc:02aa', connect: async () => {}, spendable: async () => 5000000, receivable: async () => over.receivable ?? 10000000n,
-    decode: (s) => decodeBolt11(s, { checksum: true }), store, tag: () => 't',
+    decode: (s) => decodeBolt11(s, { checksum: true }), store, tag: over.tag || (() => 't'),
     random: (n) => new Uint8Array(randomBytes(n)), sha256: (b) => new Uint8Array(createHash('sha256').update(b).digest()), now: () => 1496314658000 })
   return { btc, calls, hold, store }
 }
@@ -75,6 +75,16 @@ test('settled only when the whole amount is held with blocks to spare; never onc
   Object.assign(hold, { state: 'accepted', received_msat: Number(SATS) * 1000, htlc_expiry: 150 })
   assert.equal((await btc.invoiceStatus(inv.payment_hash)).status, 'expired')
   assert.ok(!calls.some((c) => c[0] === 'settle'), 'a cancelled hold is never settled')
+})
+
+test('a hold let go of after the wallet is switched is cancelled where it was made', async () => {
+  let tag = 't'
+  const { btc, store } = setup({ tag: () => tag })
+  const inv = await btc.invoice({ sats: SATS })
+  tag = 'u'
+  await btc.cancelInvoice(inv.payment_hash)
+  assert.equal(JSON.parse(store.getItem('swk.btcln.holds.t'))[inv.payment_hash].cancelled, true)
+  assert.equal(store.getItem('swk.btcln.holds.u'), null)
 })
 
 test('a hold the node forgot is registered again', async () => {

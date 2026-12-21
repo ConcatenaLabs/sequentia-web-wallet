@@ -5865,7 +5865,7 @@ function initUserComposer(){
     // silent maker costs the price one source rather than holding it for good. A POST is left to
     // run: a firm offer or an acceptance can take minutes, and is only asked of a maker that quoted.
     fetchJson: async (url, init)=>{
-      const r = await fetch(url, init ? { ...init, headers: { 'content-type':'application/json' } } : { cache:'no-store', signal: AbortSignal.timeout(USER_READ_TIMEOUT_MS) });
+      const r = await fetch(url, init && init.body ? { ...init, headers: { 'content-type':'application/json' } } : { cache:'no-store', signal: AbortSignal.timeout(USER_READ_TIMEOUT_MS), ...init });
       const j = await r.json().catch(()=>({}));
       // A refusal carries the answer whole (a maker's "offer gone" names what it made instead).
       if(!r.ok){ const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.body = j; throw e; }
