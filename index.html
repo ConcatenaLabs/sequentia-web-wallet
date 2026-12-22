@@ -905,6 +905,7 @@
           <label class="lbl" id="nameLbl">Your payment name</label>
           <p class="sub" id="nameTip" style="margin:0 0 8px"></p>
           <div class="mono hide" id="nameAddr"></div>
+          <p class="sub hide" id="nameMark" style="margin:6px 0 0"></p>
           <div class="recv-amt-row hide" id="nameForm"><input id="nameInput" class="mono" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" style="flex:1 1 auto;min-width:0"><span class="sub" id="nameDomain" style="align-self:center;white-space:nowrap"></span></div>
           <div class="row" style="margin-top:8px">
             <button class="primary" id="btnNameGet">Get a name</button>
@@ -1904,7 +1905,7 @@ import { chainOf } from './covenant-fill-host.js';
 import { initCoinJoin, setCoinjoinBase, status as cjStatusApi, availableLanes, mix as cjMix, mixBitcoin as cjMixBtc } from './coinjoin.js';
 import { takeMarketWalk } from './swap.js';
 import { decodeBolt11 } from './bolt11.js';
-import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, namePinClick, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
+import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, namePinClick, namePinMark, readNamePinStore, namePinOf, storedNamePin, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
 import { lnHistoryRows, swapLine as lnSwapLine, railLine as lnRailLine, plainLine as lnPlainLine } from './ln-history.js';
 import { displayPair } from './swap.js';
 import { esc, multiTxTrades, lnTradeHistory, initSwap, renderSwap, scanLostOrders, resumeCrossMakers, resumeCovenantOrders, resumePegIns, resumePegOuts, resumeMixedSwap, resumeSell, resumeBuy, resumeBridged, resumeSubswap, hasBuyInFlight, hasBridgeInFlight, hasSubswapInFlight, companionWollet, applyCompanionUpdate, resetCompanion, setConfidentialReceive, confidentialReceive, logTrade, partitionHidden, setAssetHidden, isAssetHidden, walletTag as swapWalletTag } from './swap.js';
@@ -5499,19 +5500,25 @@ let lnAddr = null, _nameKey = null, _nameEditing = false, _nameBusy = false;
 const LNADDR_MIN_SAT = 1000n, LNADDR_MAX_SAT = 1_000_000n;
 function lnaddrDomain(){ return String(window.SEQ_LNADDR_DOMAIN || '').toLowerCase(); }
 // The key each payment name was paid at, per wallet, written when that payment is confirmed.
-// A store that cannot be read throws: a lookup then sends nothing, rather than treating the name
-// as one this wallet has never paid. The pins of one review are passed to that review, with this
-// store, and written when that review is confirmed.
+// A store that cannot be read, or a saved value that is not a key, throws: a lookup then sends
+// nothing, rather than treating the name as one this wallet has never paid. The pins of one
+// review are passed to that review, with this store, and written when that review is confirmed.
 function namePins(){
   const k='swk.lnaddr.pins.'+walletTag();
-  const all=()=>{
-    const raw=localStorage.getItem(k);
-    if(raw==null || raw==='') return {};
-    const m=JSON.parse(raw);
-    if(!m || typeof m!=='object' || Array.isArray(m)) throw new Error('The names you have paid could not be read.');
-    return m;
+  const all=()=> readNamePinStore(localStorage.getItem(k));
+  return {
+    get: (a)=> namePinOf(all(), a),
+    set: (a, p)=>{ const m=all(); m[a]=storedNamePin(p); localStorage.setItem(k, JSON.stringify(m)); },
   };
-  return { get: (a)=> all()[a] || null, set: (a, p)=>{ const m=all(); m[a]=p; localStorage.setItem(k, JSON.stringify(m)); } };
+}
+// This wallet's own mark: the first four bytes of its name key, shown beside the name.
+function ownNameMark(){
+  try{
+    const p=bip39Phrase();
+    if(!p) return '';
+    if(!_nameKey || _nameKey.phrase!==p) _nameKey={ phrase:p, k:nameKey(p) };
+    return namePinMark(_nameKey.k.pub);
+  }catch{ return ''; }
 }
 function initLnAddress(){
   if(lnAddr || !lnaddrDomain() || !window.SEQ_LSP_URL || !bip39Phrase()) return;
@@ -5595,6 +5602,9 @@ function renderNameBox(){
   $('nameTip').textContent = checking ? '' : name ? (dev ? NAME_WORDS.devTip : NAME_WORDS.tip) : refused === 'busy' ? NAME_WORDS.newBusy : NAME_WORDS.none;
   $('nameAddr').textContent = name ? lnAddr.display() : '';
   $('nameAddr').classList.toggle('hide', !name || _nameEditing);
+  const mark = name && !_nameEditing ? ownNameMark() : '';
+  const markEl=$('nameMark');
+  if(markEl){ markEl.textContent = mark ? NAME_WORDS.yourMark(mark) : ''; markEl.classList.toggle('hide', !mark); }
   $('nameBox').style.marginTop = dev ? '18px' : '0';
   $('nameForm').classList.toggle('hide', !_nameEditing);
   $('nameDomain').textContent = '@'+lnaddrDomain();
@@ -10670,12 +10680,23 @@ function modalRows(rows){
   const st=el('div','status'); act.appendChild(ok); act.appendChild(no); c.appendChild(act); c.appendChild(st);
   m.appendChild(c); document.body.appendChild(m);
   no.onclick=()=>m.remove();
-  // Pins passed to this review, on the store of the wallet that looked the name up. Written when
-  // Confirm is pressed, before the caller's handler signs or sends. A store that cannot be read,
+  // Pins passed to this review, on the store of the wallet that looked the name up. A name not
+  // paid before shows its key's mark here. The key is written when Confirm is pressed, before the
+  // caller's handler signs or sends. A store that cannot be read, a saved value that is not a key,
   // or a key another confirmation stored, is shown and the click stops.
-  if(rows.pins && rows.pins.length) ok.addEventListener('click', (ev)=>{
-    namePinClick({ pins: rows.pins, store: rows.store }, ev, (text)=>{ st.className='status err'; st.textContent=text; });
-  }, true);
+  if(rows.pins && rows.pins.length){
+    const seen=new Set();
+    for(const p of rows.pins){
+      if(!p || !p.address || seen.has(p.address)) continue;
+      seen.add(p.address);
+      let line='';
+      try{ line=NAME_WORDS.firstPay(p.address, namePinMark(p.key)); }catch{ line=''; }
+      if(line) c.appendChild(el('p','sub name-pin', line));
+    }
+    ok.addEventListener('click', (ev)=>{
+      namePinClick({ pins: rows.pins, store: rows.store }, ev, (text)=>{ st.className='status err'; st.textContent=text; });
+    }, true);
+  }
   return {m, ok, st};
 }
 // What a person sees once the network has accepted their transaction: a green check, the same
