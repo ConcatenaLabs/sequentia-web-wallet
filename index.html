@@ -824,7 +824,7 @@
           <summary>About your Lightning balances</summary>
           <ul class="sub ln-help">
             <li>Moving an asset to Lightning pays the amount into a channel on your hosted node.</li>
-            <li>Your device signs only channel updates it has checked.</li>
+            <li>Your device signs only channel updates it has checked and approves each payment only within the daily payment limit set on it.</li>
             <li>An asset is movable when the funding transaction of the Lightning channel can pay a fee in that asset or another you hold, accepted by a block producer.</li>
           </ul>
           <p class="sub"><a href="#" data-help="faq-ln-sides">How sending and receiving over Lightning work</a> · <a href="#" data-help="faq-room">What room to receive costs</a></p>
@@ -1658,7 +1658,7 @@
       <div class="card faq dev-only">
         <label class="lbl">Lightning</label>
         <details id="faq-ln-keys"><summary>Where is my Lightning balance, and who holds the keys?</summary>
-          <p>Each asset you move to Lightning is in a channel of a Lightning node the service hosts for you. That node holds no keys. Your browser derives them from your recovery phrase and signs every channel update after checking it.</p>
+          <p>Each asset you move to Lightning is in a channel of a Lightning node the service hosts for you. That node holds no keys. Your browser derives them from your recovery phrase and signs every channel update after checking it, and it approves each payment only within a daily payment limit set on it. The node takes requests only from your browser: each one is signed with a key of your phrase.</p>
           <p>The service cannot move your coins on its own, with one exception. An operator who runs both your hosted node and the node your channel is with could, together, publish an old state of the channel. Keep on Lightning what you would trust the service with.</p>
           <p>Keep one tab of the wallet open at a time: two tabs are two signers for the same channels.</p>
         </details>
@@ -1813,7 +1813,13 @@
   // (what the device does and does not protect against: seqln.js). NO key or
   // mnemonic is placed here: the browser derives the two device keys from the
   // phrase the user types. The host pubkeys are the hosted proxies' pinned Noise
-  // responder identities; the bearer token is an interim shared testnet-demo token.
+  // responder identities. The bearer token is the same in every copy of this page
+  // and identifies nobody: a request that names one of the wallet's hosted nodes is
+  // signed with that node's device key (lsp-auth.js), and the service acts on a
+  // node only for its own device.
+  // The device signers' payment limit is their default: 1,000 reference units (US
+  // dollars on the testnet) a day, held in each asset at the rate the page gives
+  // them (ln-limit.js). Set window.SEQ_LN_PAYMENT_LIMITS only to change it.
   window.SEQ_LSP_URL               = 'https://sequentiatestnet.com/lsp';
   window.SEQ_LSP_TOKEN             = 'b5b1-d848ec96d29c01d2ff1db6cf';
   window.SEQ_LSP_WS_ASSET          = 'wss://sequentiatestnet.com/lsp-ws-asset';
@@ -1910,8 +1916,10 @@ import { initSeqln, connectDevice as lnConnectDevice, disconnectDevice as lnDisc
   seqlnChannelInbound, seqlnInboundQuote, seqlnNodeInvoice, seqlnInvoiceStatus, seqlnNodeSettle, seqlnNodeReceive, seqlnNodeHistory, seqlnSwapNote, seqlnNodePay, seqlnNodePayHash, seqlnNodePayStatus, seqlnNodePayQuote, seqlnJobStatus, seqlnJobStatusRaw, seqlnBridgeFront, seqlnBridgeAsset, seqlnBridgeHold,
   seqlnChannels, seqlnFunding, fundChannel, fundChannelDirect, resumeFundChannel, approveCloseDestination, provisionAndConnect, waitNodeReady, provisionedState, signerRefusals,
   predatingChannels, dismissPredating, idleDismissed, creditNotes,
-  disconnectProvisioned, deviceTransportPubkey, registerOwnStatusKeys, closeChannelLsp, setOwnCloseScripts } from './seqln.js';
+  disconnectProvisioned, deviceTransportPubkey, registerOwnStatusKeys, closeChannelLsp, setOwnCloseScripts,
+  setPaymentRates, seqlnPaymentLimits, setDeviceKeyResolver, forgetDeviceKeys } from './seqln.js';
 import { seqlnInboundSettle } from './seqln.js';
+import { lnRatesFor, lnLimitRefusal, lnLimitReference } from './ln-limit.js';
 import { lnDeriveNode, lnDeriveAsset } from './seqln-keys.js';
 import { noteFor, openRequest, makeOpenGuard, forgottenChannels, outpointOf } from './lnupgrade.js';
 import { creditLines } from './lncredit.js';
@@ -2480,6 +2488,7 @@ async function fetchFeeRates(){
     // stale (only the assets priced at first paint — often just tSEQ). Refresh both pickers now.
     try{ populateFeeAssets(); }catch{}
     try{ populateIssueFeeAssets(); }catch{}
+    pushLnRates();
     const first = !FEE_RATES_READ;
     FEE_RATES_READ = true; FEE_RATES_FAILED = false;
     try{ renderStakingGate(); }catch{}
@@ -2497,6 +2506,15 @@ async function fetchFeeRates(){
 // /feerates is keyed by ticker ("OILX") plus "bitcoin" (=tSEQ); the rest of the wallet keys
 // fee rates by hex. Resolve a hex's published-rate entry by hex OR by its ticker.
 function feeRateEntry(hex){ return feeRates[hex] || feeRates[assetMeta(hex).ticker]; }
+// Give the device signers the rates their daily Lightning payment limit is held at (ln-limit.js):
+// the node's rate for every asset this wallet can name, and Bitcoin's from its price. Without
+// them a signer holds every asset to the few atoms it allows one it cannot value.
+function pushLnRates(){
+  try{
+    const hexes = [POLICY_HEX, ...Object.keys(labels()), ...Object.keys(REGISTRY_ASSETS), ...Object.keys(DEFAULT_ASSETS)];
+    setPaymentRates(lnRatesFor(hexes, (h)=>{ const e=feeRateEntry(h); return e && e.rate; }, _btcUsd()));
+  }catch(e){ console.warn('[ln] payment rates:', e?.message??e); }
+}
 function feeRateFor(hex){
   const e = feeRateEntry(hex);
   const r = e && e.rate;
@@ -2585,7 +2603,7 @@ async function loadPrices(){
       const p=(v&&typeof v==='object')?v.price:v;
       if(p>0) m[k]=p;
     }
-    if(Object.keys(m).length){ PRICES = m; _pricesTs = Date.now(); try{ localStorage.setItem('swk.pricesCache', JSON.stringify(m)); localStorage.setItem('swk.pricesTs', String(_pricesTs)); }catch{} }   // keep last-good; cache value + timestamp for honest staleness next load
+    if(Object.keys(m).length){ PRICES = m; _pricesTs = Date.now(); try{ pushLnRates(); }catch{} try{ localStorage.setItem('swk.pricesCache', JSON.stringify(m)); localStorage.setItem('swk.pricesTs', String(_pricesTs)); }catch{} }   // keep last-good; cache value + timestamp for honest staleness next load
     try{ initRefSelector(); }catch{}
     try{ if(typeof renderBalance==='function') renderBalance(); }catch{}
     try{ refreshAllRefHints(); }catch{}
@@ -5693,7 +5711,7 @@ function initLnToArk(){
       claimable: ()=> btcArk && btcArk.isOpen() ? btcArk.figures().claimable : null },
     leaves: { isOpen: ()=> !!leavesApi && leavesApi.isOpen(), info: ()=> leavesApi.info(), coins: ()=> leavesApi.coins() || [],
       run: (c, a)=> leavesApi.own(c, a), refresh: ()=> leavesApi.refreshSoon() },
-    allowance: async (kind)=> allowanceAtoms(window.SEQ_LN_PAYMENT_LIMITS || { reference: null }, kind, lnSignerRate(kind)),
+    allowance: async (kind)=> allowanceAtoms(seqlnPaymentLimits(), kind, lnSignerRate(kind)),
     closeFee: async (kind)=> lnCloseFeeEstimate(kind),
     close: (p)=> lnCloseToWallet(p),
     seen: (kind, txid)=> lnCloseSeen(kind, txid),
@@ -6248,6 +6266,18 @@ function lnNodeIdentity(phrase, node){
     deviceSigningSeed: seedOv || derived.signingSeed,
   };
 }
+// The device transport key of one of this wallet's own hosted nodes, by the node's key at the
+// service (`btc:<pubkey>`, `seq:<asset id>:<pubkey>`): the key that signs the wallet's requests
+// for that node (seqln.js setDeviceKeyResolver), derived from the phrase as its signer's is.
+function lnDeviceKeyFor(nodeKey){
+  const phrase = bip39Phrase();
+  if(!phrase) return null;
+  const k = String(nodeKey||'').toLowerCase();
+  if(k.startsWith('btc:')) return lnNodeIdentity(phrase,'btc').deviceTransportPrivkey;
+  const m = /^seq:([0-9a-f]{64}):/.exec(k) || /^([0-9a-f]{64})$/.exec(k);
+  return m ? lnDeriveAsset(phrase, m[1]).transportPrivkey : null;
+}
+setDeviceKeyResolver(lnDeviceKeyFor);
 // Which hosted nodes this wallet is wired to (a node is live when its wss relay +
 // host pubkey are set; the legacy vars map to the asset slot).
 function lnEnabledNodes(){
@@ -6310,6 +6340,7 @@ function lnStatusPill(){
   }catch{}
 }
 function initLightning(phrase){
+  forgetDeviceKeys();                // the keys that sign for this wallet's nodes are derived from its own phrase
   initSeqln();                       // reads window.SEQ_LSP_URL/_TOKEN + per-node _WS_ASSET/_BTC + _HOST_PUBKEY_ASSET/_BTC (legacy _WS/_HOST_PUBKEY -> asset)
   onSeqlnStatus(() => { lnStatusPill(); try{ renderUpgradeNote(); }catch{} try{ renderCreditNote(); }catch{} });
   lnStatusPill();
@@ -9841,6 +9872,7 @@ function plainErr(e){ const m=(e?.message??String(e)); return balanceShortText(m
 function prettyErr(e, spend){
   const m=(e?.message??String(e));
   { const short=balanceShortText(m, spend); if(short) return short; }
+  { const lim=lnLimitRefusal(m, lnLimitReference(seqlnPaymentLimits())); if(lim) return lim; }   // over the device's daily Lightning limit
   // A node's refusal of a transaction, by its reject code (node-reject.js).
   const refused=nodeRejectText(m);
   if(refused){ try{ console.warn('[prettyErr] node refused:', m); }catch{} return refused; }

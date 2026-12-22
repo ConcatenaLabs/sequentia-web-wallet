@@ -56,7 +56,8 @@ function body (req) {
 
 async function proxy (req, res, target, auth) {
   const headers = {}
-  for (const h of ['content-type', 'authorization']) if (req.headers[h]) headers[h] = req.headers[h]
+  // The wallet signs a request that names one of its hosted nodes (lsp-auth.js): those headers go with it.
+  for (const h of ['content-type', 'authorization', 'x-seqln-device-key', 'x-seqln-timestamp', 'x-seqln-nonce', 'x-seqln-signature']) if (req.headers[h]) headers[h] = req.headers[h]
   // A wallet that names no node credential (default mode's, as on the public page, whose proxy
   // adds its own; it may send an empty one) is given the harness node's.
   const named = headers.authorization && Buffer.from(headers.authorization.replace(/^Basic\s+/i, ''), 'base64').toString() !== ':'
