@@ -2,8 +2,9 @@
 // `name@domain` goes through. Under node --test.
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { NAME_WORDS, nameProblem, nameKey, signedDigest, signWith, verifySig, parseLnAddress, lnurlMetadata, resolveLnAddress, NAME_KEY_PATH, signCode, verifyCode, codeId, requestUntil, PAY_MARGIN_S, metadataHash, invoiceFitsMetadata } from './lnaddr.js';
+import { NAME_WORDS, nameProblem, nameKey, signedDigest, signWith, verifySig, parseLnAddress, lnurlMetadata, resolveLnAddress, commitNamePin, commitPaymentPins, namePinClick, NAME_KEY_PATH, signCode, verifyCode, codeId, requestUntil, PAY_MARGIN_S, metadataHash, invoiceFitsMetadata } from './lnaddr.js';
 import { buildPayCode, readPayCode, bech32mEncode } from './pay-code.js';
 import { decodeBolt11 } from './bolt11.js';
 import { HDKey, mnemonicToSeedSync, schnorr } from './btc.js';
@@ -222,10 +223,14 @@ test('the payer checks the signature, keeps the key it paid, and drops a spent o
   const at = (body, status = 200) => table({ [U]: [status, body] });
   const go = (fetch, extra = {}) => resolveLnAddress({ ...OURS, text: 'alice@sequentiatestnet.com', asset: 'BTC', fetch, pins, nowS: () => now, ...extra });
 
-  // Signed by the name's key: paid as it is, and the key is kept.
+  // Signed by the name's key: paid as it is. The key is not written until the payment is confirmed.
   let r = await go(at({ ok: true, pubkey: k.pub, ...signCode(k.priv, D, 'alice', code), fresh: true }));
-  assert.deepEqual(r, { code, fresh: true, reused: false });
+  assert.deepEqual(r, { code, fresh: true, reused: false, pin: { address: 'alice@sequentiatestnet.com', key: k.pub } });
+  assert.equal(pinsMap.has('alice@sequentiatestnet.com'), false);
+  commitNamePin(pins, r.pin);
   assert.equal(pinsMap.get('alice@sequentiatestnet.com'), k.pub);
+  r = await go(at({ ok: true, pubkey: k.pub, ...signCode(k.priv, D, 'alice', code), fresh: true }));
+  assert.equal(r.pin, undefined, 'a name already paid does not ask to be pinned again');
 
   // A service handing out its own address: under the name's key it does not verify; under a key
   // of its own it is refused once the payer has paid the name before.
@@ -249,9 +254,86 @@ test('the payer checks the signature, keeps the key it paid, and drops a spent o
 
   // Too many lookups from one network.
   await assert.rejects(go(at({ status: 'ERROR', reason: NAME_WORDS.busy }, 429)), (e) => e.message === NAME_WORDS.busy);
+
+  // A store that cannot be read is not a first payment.
+  let sets = 0;
+  const broken = { get () { throw new Error('disk'); }, set () { sets++; } };
+  await assert.rejects(go(at({ ok: true, pubkey: k.pub, ...signCode(k.priv, D, 'alice', code), fresh: true }), { pins: broken }), (e) => e.message === NAME_WORDS.pinsUnreadable);
+  assert.equal(sets, 0);
+  assert.throws(() => commitNamePin(broken, { address: 'alice@sequentiatestnet.com', key: k.pub }), (e) => e.message === NAME_WORDS.pinsUnreadable);
+  assert.equal(sets, 0);
+  // Confirming the same key again writes nothing more. A different key is not stored over it.
+  const before = pinsMap.get('alice@sequentiatestnet.com');
+  commitNamePin(pins, { address: 'alice@sequentiatestnet.com', key: before });
+  assert.equal(pinsMap.get('alice@sequentiatestnet.com'), before);
+  assert.throws(() => commitNamePin(pins, { address: 'alice@sequentiatestnet.com', key: thief.pub }), (e) => e.message === NAME_WORDS.changed);
+  assert.equal(pinsMap.get('alice@sequentiatestnet.com'), before);
+});
+
+test('the page commits a name pin when the payment is confirmed', () => {
+  const page = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const pins = page.slice(page.indexOf('function namePins()'));
+  assert.match(pins.slice(0, 800), /JSON\.parse\(raw\)/);
+  assert.doesNotMatch(pins.slice(0, 800), /catch\{ return \{\} \}/);
+  assert.doesNotMatch(pins.slice(0, 800), /catch\(e\)/);
+  assert.doesNotMatch(page, /_namePinsPending/);
+  const modal = page.slice(page.indexOf('function modalRows('), page.indexOf('function showSent('));
+  assert.match(modal, /rows\.pins && rows\.pins\.length/);
+  assert.match(modal, /namePinClick\(\{ pins: rows\.pins, store: rows\.store \}/);
+  assert.match(modal, /\}, true\)/);
+  const review = page.slice(page.indexOf("$('btnReview').onclick"), page.indexOf("$('btnReview').onclick") + 12000);
+  assert.match(review, /const pinStore=namePins\(\)/);
+  assert.match(review, /pins: pinStore/);
+  assert.match(review, /store: pinStore/);
+  assert.match(review, /treeSendReview\(rows\[0\], reset, undefined, nameHold\)/);
+  assert.match(review, /pins: nameHold && nameHold\.pins, store: nameHold && nameHold\.store, plain/);
+  const speed = page.slice(page.indexOf('async function btcSpeedDialog('), page.indexOf('async function btcSpeedDialog(') + 1500);
+  assert.doesNotMatch(speed, /nameHold|rows\.pins/);
+  const ln = readFileSync(new URL('./lnaddr.js', import.meta.url), 'utf8');
+  const lookup = ln.slice(ln.indexOf('export async function resolveLnAddress'), ln.indexOf('export function commitNamePin'));
+  assert.doesNotMatch(lookup, /pins\.set/);
+});
+
+test('confirm writes only the pins it was given, and signs nothing when that fails', () => {
+  const key = 'ab'.repeat(32);
+  const pin = { address: 'alice@sequentiatestnet.com', key };
+  const mine = new Map(), other = new Map();
+  const store = (m) => ({ get: (a) => m.get(a) ?? null, set: (a, k) => m.set(a, k) });
+  const press = (hold) => {
+    let signed = false;
+    const ev = { stopImmediatePropagation () { this.stopped = true; }, preventDefault () {} };
+    let shown = '';
+    const ok = namePinClick(hold, ev, (t) => { shown = t; });
+    if (ok && !ev.stopped) signed = true;
+    return { signed, shown };
+  };
+  const held = press({ pins: [pin], store: store(mine) });
+  assert.equal(held.signed, true);
+  assert.equal(mine.get(pin.address), key);
+  assert.equal(other.has(pin.address), false, 'another wallet\'s store is not written');
+  const bare = press(null);
+  assert.equal(bare.signed, true);
+  assert.equal(other.size, 0, 'a dialog given no pins writes nothing');
+  let writes = 0;
+  const broken = { get () { throw new Error('disk'); }, set () { writes++; } };
+  const failed = press({ pins: [pin], store: broken });
+  assert.equal(failed.signed, false);
+  assert.equal(failed.shown, NAME_WORDS.pinsUnreadable);
+  assert.equal(writes, 0);
+  const unwritable = { get () { return null; }, set () { throw new Error('quota exceeded'); } };
+  const writeFailed = press({ pins: [pin], store: unwritable });
+  assert.equal(writeFailed.signed, false);
+  assert.equal(writeFailed.shown, 'quota exceeded');
+  const prior = new Map([[pin.address, 'ff'.repeat(32)]]);
+  const clash = press({ pins: [pin], store: store(prior) });
+  assert.equal(clash.signed, false);
+  assert.equal(clash.shown, NAME_WORDS.changed);
+  assert.equal(prior.get(pin.address), 'ff'.repeat(32));
+  assert.equal(commitPaymentPins({ pins: [], store: store(other) }), undefined);
+  assert.equal(other.size, 0);
 });
 
 test('the new words name no protocol', () => {
-  for (const k of ['showFull', 'change', 'newBusy', 'showName', 'fullTip', 'unsigned', 'changed', 'busy', 'getName', 'getting', 'useWords', 'noWordName', 'choose', 'none'])
+  for (const k of ['showFull', 'change', 'newBusy', 'showName', 'fullTip', 'unsigned', 'changed', 'pinsUnreadable', 'busy', 'getName', 'getting', 'useWords', 'noWordName', 'choose', 'none'])
     assert.deepEqual(forbiddenIn(NAME_WORDS[k]), [], k);
 });

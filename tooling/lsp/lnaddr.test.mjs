@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeLnaddr, OFFLINE } from './lnaddr.mjs';
 import { readStoreNames, sqlitePathOf, sqliteAvailable } from './lnaddr-store.mjs';
-import { nameKey, signedDigest, signWith, mountLnAddress, resolveLnAddress, metadataHash, lnurlMetadata } from '../../lnaddr.js';
+import { nameKey, signedDigest, signWith, mountLnAddress, resolveLnAddress, commitNamePin, metadataHash, lnurlMetadata } from '../../lnaddr.js';
 import { createHash } from 'node:crypto';
 import { decodeBolt11 } from '../../bolt11.js';
 import { buildPayCode, readPayCode } from '../../pay-code.js';
@@ -404,7 +404,17 @@ test('end to end with a stock: closed, a payer still gets new codes; open, the w
     // Closed: ten payers, ten different signed codes; the eleventh gets the last again, without
     // its single-use part.
     const seen = new Set();
-    for (let i = 0; i < STOCK_SIZE; i++) { const r = await look(); assert.equal(r.reused, false); seen.add(readPayCode(r.code).ark); }
+    let pinned = false;
+    for (let i = 0; i < STOCK_SIZE; i++) {
+      const r = await look();
+      if (!pinned) {
+        assert.equal(pins.has('alice@sequentiatestnet.com'), false, 'a lookup does not keep the key');
+        assert.equal(r.pin && r.pin.key, k.pub);
+        commitNamePin(pinStore, r.pin);
+        pinned = true;
+      }
+      assert.equal(r.reused, false); seen.add(readPayCode(r.code).ark);
+    }
     assert.equal(seen.size, STOCK_SIZE);
     const eleventh = await look();
     assert.equal(eleventh.reused, true); assert.equal(readPayCode(eleventh.code).sequentia, null);
@@ -421,7 +431,7 @@ test('end to end with a stock: closed, a payer still gets new codes; open, the w
     assert.equal(wallet.stock().handed.length, STOCK_SIZE, 'the handed-out ones are remembered');
     const r = await look();
     assert.equal(r.fresh, true);
-    // The key was kept from the first lookup.
+    // The key was kept when the first payment was confirmed.
     assert.equal(pins.get('alice@sequentiatestnet.com'), k.pub);
   } finally { wallet.stop(); await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
 });

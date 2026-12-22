@@ -178,7 +178,7 @@ test('the words are plain, and the page wires the rule into Send and Receive', (
   assert.match(html, /window\.SEQ_ASSET_LN_MAX_USD === undefined\) window\.SEQ_ASSET_LN_MAX_USD = null;/)
   assert.doesNotMatch(html, /SEQ_LN_CAPACITY_SHARE/)
   assert.match(html, /const d = payCodeRoute\(r\.addr, r\.asset, atoms\);/)
-  assert.match(html, /if\(await assetLightningReview\(r, reset, again\)\) return;/)
+  assert.match(html, /if\(await assetLightningReview\(r, reset, again, nameHold\)\) return;/)
   assert.match(html, /leavesApi\.command\('lightning_pay', \{ invoice: r\.addr, asset: r\.asset, shown: q \}\)/)
   assert.match(html, /leavesApi\.command\('lightning_receive', \{ asset, amount: String\(atoms\), description: 'Receive' \}\)/)
   // The tree first: a code of the payer's own operator never goes over Lightning.

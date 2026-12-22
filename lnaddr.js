@@ -25,10 +25,12 @@
 // finds, each signed by the name's key (`signCode`). The service hands each out once; the payer's
 // wallet checks the signature against the key published beside the name, and refuses a code that
 // fails, so a service that is broken into can withhold codes but never hand out an address of its
-// own. The payer's wallet also keeps the key it first paid a name at (`pins`), and refuses a code
-// under another key, which catches a service that publishes a key of its own for a name already
-// paid. When the stock runs out, the service hands out the most recent code again (`reused`); the
-// payer then pays it without its single-use Sequentia part, at its address or its ark address.
+// own. The payer's wallet also keeps the key it paid a name at (`pins`). That key is written when
+// the payment is confirmed, not when the name is looked up, and a code under another key is
+// refused, which catches a service that publishes a key of its own for a name already paid. A
+// store that cannot be read stops the payment. When the stock runs out, the service hands out
+// the most recent code again (`reused`); the payer then pays it without its single-use Sequentia
+// part, at its address or its ark address.
 //
 // No DOM: it runs under Node (lnaddr.test.mjs), and tooling/lsp/lnaddr.mjs imports it.
 import { HDKey, mnemonicToSeedSync, schnorr, sha256 } from './btc.js';
@@ -80,6 +82,7 @@ export const NAME_WORDS = Object.freeze({
   // What Send says when a name's code does not check out. Nothing is sent.
   unsigned: 'This name gave a receive code its wallet did not sign, so nothing was sent. Ask the recipient for their full code.',
   changed: 'This name now belongs to another wallet than the one you paid before, so nothing was sent. Ask the recipient for their full code.',
+  pinsUnreadable: 'The names you have paid could not be read, so nothing was sent.',
   busy: 'Too many lookups from your network. Try again in a minute.',
   newBusy: 'Too many names were made from your network just now. Try again in a few minutes.',
   devLabel: 'Lightning address',
@@ -199,9 +202,12 @@ async function getJson (fetchFn, url, timeoutMs, statusOnError = false) {
 //   another domain: BTC only, over LNURL-pay, an invoice of exactly `msat` (`{ invoice }`).
 // `decode` is bolt11.js's decodeBolt11: the invoice must be for Bitcoin and for the amount asked.
 // `pins` is { get(address) -> key hex | null, set(address, key hex) }, kept by the payer's wallet.
+// A read that throws is a failure: the name is not treated as unpaid. The key is not written here.
+// When the name is not pinned yet, the answer carries `pin` ({ address, key }) for the payer to
+// commit once the payment is confirmed (`commitNamePin`).
 // A code handed out before (`reused`), or whose Sequentia part lapses within PAY_MARGIN_S, comes back
 // without that single-use part: it is paid at its address or its ark address.
-// -> { code, fresh, reused } | { invoice }, or throws a sentence the page shows.
+// -> { code, fresh, reused, pin? } | { invoice }, or throws a sentence the page shows.
 export async function resolveLnAddress ({ text, asset, msat = null, domain, base, decode, pins = null, fetch: fetchFn = (...a) => fetch(...a), timeoutMs = 20_000, nowS = () => Date.now() / 1000 }) {
   const a = parseLnAddress(text);
   if (!a) throw new Error('not a payment name');
@@ -213,17 +219,22 @@ export async function resolveLnAddress ({ text, asset, msat = null, domain, base
     const addr = `${a.name}@${a.domain}`;
     const pub = String(j.pubkey || '').toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(pub) || !verifyCode(pub, a.domain, a.name, j)) throw new Error(NAME_WORDS.unsigned);
-    let pinned = null; try { pinned = pins ? pins.get(addr) : null; } catch {}
+    let pinned = null;
+    if (pins) {
+      try { pinned = pins.get(addr); }
+      catch { throw new Error(NAME_WORDS.pinsUnreadable); }
+    }
     if (pinned && pinned !== pub) throw new Error(NAME_WORDS.changed);
     let c; try { c = readPayCode(j.code); } catch { c = null; }
     if (!c || !(c.address || c.ark || c.sequentia)) throw new Error(NAME_WORDS.unsigned);
-    if (!pinned && pins) { try { pins.set(addr, pub); } catch {} }
     const until = requestUntil(j.code);
     const stale = c.sequentia && (j.reused || (until != null && until - nowS() < PAY_MARGIN_S));
     // Without its single-use part: what is left of the signed code, rebuilt from its own parts.
     if (stale && !c.address) throw new Error(OFFLINE_WORDS);
     const code = stale ? buildPayCode({ address: c.address, ark: c.ark || undefined }) : j.code;
-    return { code, fresh: !!j.fresh && !j.reused, reused: !!j.reused };
+    const out = { code, fresh: !!j.fresh && !j.reused, reused: !!j.reused };
+    if (!pinned && pins) out.pin = { address: addr, key: pub };
+    return out;
   }
   if (asset !== 'BTC') throw new Error('This address takes BTC only.');
   if (msat == null || BigInt(msat) <= 0n) throw new Error('Enter an amount.');
@@ -246,6 +257,43 @@ export async function resolveLnAddress ({ text, asset, msat = null, domain, base
   if (d.amountMsat == null || BigInt(d.amountMsat) !== want) throw new Error('The address answered with an invoice for another amount.');
   if (!invoiceFitsMetadata(d, p.metadata, { requireHash: false })) throw new Error('The address answered with an invoice for something other than this payment.');
   return { invoice: pr };
+}
+
+// Write the key a confirmed payment went to. A read that throws stops the write. A different key
+// already stored is left as it is. The same key already stored is left as it is. A missing key is
+// written. Safe to call twice for one confirmation.
+export function commitNamePin (pins, pin) {
+  if (!pins || !pin || !pin.address || !pin.key) return;
+  const addr = String(pin.address);
+  const key = String(pin.key).toLowerCase();
+  let pinned;
+  try { pinned = pins.get(addr); }
+  catch { throw new Error(NAME_WORDS.pinsUnreadable); }
+  if (pinned && pinned !== key) throw new Error(NAME_WORDS.changed);
+  if (pinned === key) return;
+  pins.set(addr, key);
+}
+
+// Store every pin of the payment about to be signed, on the store the lookup used.
+// No pin: nothing is written. A store that cannot be read, or a key another
+// confirmation already stored, throws, and no later pin is written.
+export function commitPaymentPins (hold) {
+  if (!hold || !hold.pins || !hold.pins.length) return
+  if (!hold.store || typeof hold.store.get !== 'function') throw new Error(NAME_WORDS.pinsUnreadable)
+  for (const p of hold.pins) commitNamePin(hold.store, p)
+}
+
+// The confirm click. The pins are stored before the payment is signed or sent.
+// A failure stops that click and is shown; the payment does not go on.
+export function namePinClick (hold, ev, show) {
+  try { commitPaymentPins(hold) }
+  catch (e) {
+    if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation()
+    if (ev && ev.preventDefault) ev.preventDefault()
+    if (show) show(e && e.message ? e.message : String(e))
+    return false
+  }
+  return true
 }
 
 // The page's side: registering and releasing its name, and while it holds one, the link that

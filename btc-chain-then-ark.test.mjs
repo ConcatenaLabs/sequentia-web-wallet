@@ -39,7 +39,7 @@ test('an address is paid from the Bitcoin address first, in both modes', () => {
   assert.match(r, /const parts = splitPay\(sats, chainCap, arkCap, BTC_DUST\);/)
   // A receive code is paid in seconds from the ark first; its address only for what that lacks.
   assert.match(r, /const parts = chainAddr \? splitPay\(sats, arkCap, chainCap, BTC_DUST\) : null;/)
-  assert.match(html, /if\(await btcArkSendReview\(btcRows\[0\], reset, sendFee \? sendFee\.perKvb\/1000 : 0\)\) return;/)
+  assert.match(html, /if\(await btcArkSendReview\(btcRows\[0\], reset, sendFee \? sendFee\.perKvb\/1000 : 0, nameHold\)\) return;/)
 })
 
 test('a payment in two parts is reviewed whole, and the ark pays only once the other part is signed', () => {

@@ -36,9 +36,10 @@
 //        state, leg } (leg 'htlc-2' or 'htlc-1', once chosen).
 //   POST /v1/btc/paid {swap}           a nudge: the wallet paid; the maker follows at once.
 //   POST /v1/btc/release {swap}        a firm offer nobody took.
-//   POST /v1/btc/invoice {swap}        (the maker gives an asset, the swap locked) a new Bitcoin
-//        invoice under the same hash and for the same amount when the one given runs out within
-//        half an hour: -> { swap, invoice, expires_at }
+//   POST /v1/btc/invoice {swap}        (the maker gives an asset, the swap locked) the invoice the
+//        wallet holds, while it has more than half an hour to run; a new one under the same hash
+//        and for the same amount only while the price is still held, one invoice lifetime from the
+//        offer: -> { swap, invoice, expires_at }
 //   GET  /v1/btc/swap/<id>             -> { swap, state }
 //
 // Its configuration, under the maker's own: "btc": { "rpc": "/…/lightning-rpc" (its node's socket),
@@ -66,7 +67,7 @@ import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { clnRpc, clnBitcoinWallet } from '../cln-rpc.mjs'
-import { needSeconds, EXTRA_BLOCKS, INVOICE_LEFT_SECONDS } from '../../user-trade-btc.js'
+import { needSeconds, EXTRA_BLOCKS, INVOICE_LEFT_SECONDS, LOCK_PAY_SLACK_SECONDS } from '../../user-trade-btc.js'
 import { perAsset, ladderOf, slicesOf, ladderQuotes, walkWant } from './leaf-maker-ladder.mjs'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
@@ -77,7 +78,8 @@ const OPEN = new Set(['offered', 'locking', 'locked', 'paying', 'claiming'])
 // again, so the wallet's next lock pays it.
 const LOCKING_SECONDS = 120
 // How long an invoice of the desk's runs (`invoice_seconds` overrides it): long enough for the
-// usual wait for the asset to be final, and renewed under the same hash past that (`reinvoice`).
+// usual wait for the asset to be final. A new invoice under the same hash is made only within one
+// such lifetime of the offer (`reinvoice`); after that the price is no longer held.
 const INVOICE_SECONDS = 4 * 3600
 // After a BTC payment to a wallet failed, how long the desk waits before it pays again.
 const PAY_AGAIN_MS = 30000
@@ -87,6 +89,23 @@ const UNKNOWN_INVOICE = /incorrect_or_unknown_payment_details|doesn't know invoi
 // request's `min_timeout`), as the library's own swap does: the wallet's lock is then held even
 // if the maker's lock lands a while after it was asked.
 export const LOCK_SPARE_SECONDS = 3600
+// The furthest `min_timeout` the desk will lock to, measured from now. A wallet's lockMinTimeout
+// (user-trade-btc.js) is its chain median, the route it pays (a long one is 60 blocks), its exit
+// delay, twice the operator's unroll, ten minutes and the pay slack. An exit delay is a count of
+// 512-second units: a wallet takes 36 to 48 hours, which is 254 to 338 units, not 36 units. The
+// chain's median may sit two hours ahead of this clock. The ceiling is the long route, the 48
+// hour exit, the operator's hour of unroll taken twice, and that skew. A normal swap lands inside
+// it. One past it is refused, so a taker cannot choose a lock of many days.
+const UNIT_SECONDS = 512
+const LOCK_ROUTE_CLTV = 60
+const LOCK_EXIT_HOURS = 48
+const LOCK_EXIT_UNITS = Math.ceil(LOCK_EXIT_HOURS * 3600 / UNIT_SECONDS)
+const LOCK_UNROLL_SECONDS = 3600
+const LOCK_CLOCK_SKEW_SECONDS = 2 * 3600
+export function latestLockMinTimeout (nowSeconds = Date.now() / 1000) {
+  const now = Math.floor(Number(nowSeconds))
+  return now + LOCK_CLOCK_SKEW_SECONDS + needSeconds(LOCK_ROUTE_CLTV) + LOCK_EXIT_UNITS * UNIT_SECONDS + 2 * LOCK_UNROLL_SECONDS + 600 + LOCK_PAY_SLACK_SECONDS
+}
 
 // Whether the operator, by its `info`, co-signs locks between two holders (`htlc-2`).
 export function operatorLocks (info) {
@@ -94,12 +113,15 @@ export function operatorLocks (info) {
   return Array.isArray(l) && l.includes('htlc-2')
 }
 
-// Whether `req` is a lock request for swap `s` (the maker's hash, asset and amount), with the
-// earliest timeout it takes: the reason when not.
-export function lockRequestRefusal (req, s) {
+// Whether `req` is a lock request for swap `s` (the maker's hash, asset and amount), with an
+// earliest timeout the desk will hold coins for: the reason when not. `nowSeconds` is the desk's
+// clock, so a test can pin the bound.
+export function lockRequestRefusal (req, s, nowSeconds = Date.now() / 1000) {
   if (!req || typeof req !== 'object' || req.kind !== 'arca-lock-request') return 'the lock request is not one'
   if (req.payment_hash !== s.hash || req.asset !== s.give_asset || String(req.value) !== String(s.give)) return 'the lock request is not for this swap'
-  if (!(Number(req.min_timeout) > 0)) return 'the lock request names no earliest timeout'
+  const min = Number(req.min_timeout)
+  if (!(Number.isFinite(min) && min > 0)) return 'the lock request names no earliest timeout'
+  if (min > latestLockMinTimeout(nowSeconds)) return 'the lock request asks to hold the coins past the time this trade can take'
   return null
 }
 
@@ -137,7 +159,7 @@ export function checkBtcConfig (b) {
 // `opInfo()`, when given: the operator's `info` as last read (null while unread), which says
 // whether it co-signs locks. `postOp(path, body)`, when given: a POST to the operator, for the
 // preimage of a lock the desk made (`/v1/lock_preimage`, which anyone may post).
-export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPaid = null, opInfo = null, postOp = null }) {
+export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPaid = null, opInfo = null, postOp = null, now = () => Date.now() }) {
   const b = checkBtcConfig(cfg.btc)
   if (!b) return null
   const lockingMs = Number(b.locking_seconds ?? LOCKING_SECONDS) * 1000
@@ -192,15 +214,51 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     const r = liveRates().get(give + ':' + want)
     return r ? { ...p, ...r } : null
   }
+  // An offered swap still holds its price. One whose offer has run out does not, unless the desk
+  // already took a payment for it and is paying that (a retry keeps `accepted`).
+  const holdsPrice = (s) => s.state !== 'offered' || s.accepted || !(Date.now() > s.expires)
   // What open swaps hold: sats the maker owes, atoms it has offered.
   const reserved = () => {
     const out = new Map()
     for (const s of swaps.values()) {
-      if (!OPEN.has(s.state)) continue
+      if (!OPEN.has(s.state) || !holdsPrice(s)) continue
       if (s.give_asset === 'BTC' && ['offered', 'paying'].includes(s.state)) out.set('BTC', (out.get('BTC') || 0n) + big(s.give))
       if (s.give_asset !== 'BTC' && ['offered', 'locking'].includes(s.state)) out.set(s.give_asset, (out.get(s.give_asset) || 0n) + big(s.give))
     }
     return out
+  }
+  // Offers nobody took, past their price: the coins come back. A payment the desk already took
+  // (`accepted`) is left for step, which pays it or records that it failed.
+  function lapseOffered () {
+    let changed = false
+    for (const s of swaps.values()) {
+      if (s.state !== 'offered' || s.accepted || !(Date.now() > s.expires)) continue
+      s.state = 'lapsed'
+      changed = true
+      if (s.give_asset !== 'BTC') node.cancelInvoice(s.hash).catch(() => {})
+    }
+    if (changed) save()
+  }
+  // Open swaps in one direction: the desk gives BTC, or the desk wants BTC. An offer past its
+  // price is not one of them. The two directions do not share a count.
+  function openReservations (givingBtc) {
+    const out = []
+    for (const s of swaps.values()) {
+      if (!OPEN.has(s.state) || !holdsPrice(s)) continue
+      if (givingBtc ? s.give_asset === 'BTC' : s.want_asset === 'BTC') out.push(s)
+    }
+    return out
+  }
+  // The same unpaid-reservation caps in either direction. The inventory share applies only when
+  // the desk gives an asset (its coins); BTC it gives is already bounded by its balance.
+  function reservationRefusal (givingBtc, source, give, spendable, margin, asset) {
+    lapseOffered()
+    const open = openReservations(givingBtc)
+    const src = source || 'unknown'
+    if (open.filter((s) => (s.source || 'unknown') === src).length >= (b.max_open_locks_per_source ?? 2)) return [429, { error: 'unpaid lock limit reached for this source' }]
+    if (open.length >= (b.max_open_locks_total ?? 32)) return [429, { error: 'total unpaid lock limit reached' }]
+    if (!givingBtc && give > remainingLockShare(asset, spendable, margin)) return [429, { error: 'unpaid locks would exceed the desk inventory share' }]
+    return null
   }
 
   // Locked coins have left spendable; offered and locking coins are still in it.
@@ -250,6 +308,7 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
   }
 
   function quotes (spendable, margin) {
+    lapseOffered()
     const held = reserved(), out = []
     for (const p0 of b.pairs || []) {
       const sl = slicesFor(p0, spendable, margin, held)
@@ -263,22 +322,10 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     const p = p0 ? pairOf(p0.give, p0.want) : null
     if (!p) return [404, { error: 'the maker quotes no such pair' }]
     const give = big(body.give)
-    // Offers reserve capacity before a buyer asks for a lock. Count locked coins too,
-    // until settlement or a confirmed refund releases them.
-    if (p.want === 'BTC') {
-      let expired = false
-      for (const s of swaps.values()) {
-        if (s.want_asset === 'BTC' && s.state === 'offered' && Date.now() > s.expires) {
-          s.state = 'lapsed'; expired = true
-          node.cancelInvoice(s.hash).catch(() => {})
-        }
-      }
-      if (expired) save()
-      const open = [...swaps.values()].filter((s) => s.want_asset === 'BTC' && OPEN.has(s.state))
-      if (open.filter((s) => (s.source || 'unknown') === source).length >= (b.max_open_locks_per_source ?? 2)) return [429, { error: 'unpaid lock limit reached for this source' }]
-      if (open.length >= (b.max_open_locks_total ?? 32)) return [429, { error: 'total unpaid lock limit reached' }]
-      if (give > remainingLockShare(p.give, spendable, margin)) return [429, { error: 'unpaid locks would exceed the desk inventory share' }]
-    }
+    // Offers reserve capacity before a buyer asks for a lock, in either direction. Count locked
+    // coins too, until settlement or a confirmed refund releases them.
+    const capped = reservationRefusal(p.give === 'BTC', source, give, spendable, margin, p.give)
+    if (capped) return capped
     const sl = slicesFor(p0, spendable, margin)
     const w = sl && give >= sl.min ? walkWant(sl.slices, give) : null
     if (!w) return [409, { error: 'the maker does not hold that much now', quote: sl ? ladderQuotes(p0.give, p0.want, sl.slices, sl.min).pop() : null }]
@@ -299,7 +346,7 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
       try { r = await cmd('lightning_receive', { asset: p.want, amount: String(want), hash: d.payment_hash, description: 'trade' }, true) }
       catch (e) { const h = capOf(e.message); if (h != null) caps.set(p.want, { headroom: h, at: Date.now() }); throw e }
       const s = { swap: id, give_asset: 'BTC', want_asset: p.want, give: String(give), want: String(want), hash: d.payment_hash, invoice_btc: body.invoice,
-        min_final_cltv: d.min_final_cltv, route_delay: rt.delay, route_fee: String(rt.fee), invoice_x: r.invoice, state: 'offered', at: Date.now(), expires: Date.now() + ttl * 1000 }
+        min_final_cltv: d.min_final_cltv, route_delay: rt.delay, route_fee: String(rt.fee), invoice_x: r.invoice, source: source || 'unknown', state: 'offered', at: Date.now(), expires: Date.now() + ttl * 1000 }
       swaps.set(id, s); save()
       log('btc firm', id, 'gives', String(give), 'sat for', String(want), p.want.slice(0, 8))
       return [200, { swap: id, invoice: r.invoice, give: String(give), want: String(want), expires_at: Math.floor(s.expires / 1000) }]
@@ -429,10 +476,23 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     if (!s.own_preimage) return [409, { error: 'this swap\'s invoice cannot be renewed: it was made before the desk kept its preimages', state: s.state }]
     if (s.state !== 'locked') return [409, { error: `the swap is ${s.state}`, state: s.state }]
     const d = await node.decode(s.invoice_btc)
-    if (d.expires_at - Date.now() / 1000 > 1800) return [200, { swap: s.swap, invoice: s.invoice_btc, expires_at: d.expires_at }]
+    if (d.expires_at - now() / 1000 > 1800) return [200, { swap: s.swap, invoice: s.invoice_btc, expires_at: d.expires_at }]
+    // One invoice lifetime from the offer. The first renewal, asked while the original invoice is
+    // inside its last half hour, still falls in this window. A later one would keep the old price.
+    // The status call and the drop are awaited, so the window is read again after each of them and
+    // immediately before a replacement is asked: past it, nothing new is minted. An invoice that
+    // can still be paid is left as it is.
+    const life = Number(b.invoice_seconds ?? INVOICE_SECONDS)
+    const heldUntil = Math.floor(Number(s.at) / 1000) + life
+    const priceHeld = () => now() / 1000 <= heldUntil
+    const current = () => [200, { swap: s.swap, invoice: s.invoice_btc, expires_at: d.expires_at }]
+    const lapsed = () => [409, { error: 'the price is no longer held', state: s.state }]
+    if (!priceHeld()) return lapsed()
     const st = await node.invoiceStatus(s.hash)
     if (st.status === 'paid') return [409, { error: 'the invoice is paid', state: s.state }]
+    if (!priceHeld()) return d.expires_at - now() / 1000 > 0 ? current() : lapsed()
     await node.dropUnpaidInvoice(s.hash)
+    if (!priceHeld()) return lapsed()
     const inv = await node.invoice({ sats: big(s.want), description: 'trade', expiry: b.invoice_seconds ?? INVOICE_SECONDS, preimage: s.own_preimage })
     if (inv.payment_hash !== s.hash) return [500, { error: 'the new invoice is under another hash' }]
     s.invoice_btc = inv.invoice; save()
@@ -491,6 +551,7 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
       // A swap settled: the trade it made goes to the market's trade log.
       if (was !== 'done' && s.state === 'done' && onTrade) onTrade(s)
     }
+    lapseOffered()
     save()
   }
 
@@ -558,7 +619,20 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
       if (rcv.state === 'failed') { s.state = 'void'; log('btc swap', s.swap, 'void:', rcv.reason || ''); return }
       if (s.state === 'offered') {
         if (s.retry_at && Date.now() < s.retry_at) return
-        if (rcv.state !== 'issuing') { if (Date.now() > s.expires + 3600 * 1000 && rcv.state === 'waiting') s.state = 'lapsed'; return }
+        // The price runs out with the offer. A payment the desk had not already taken, seen only
+        // after that, is not paid: nothing is posted, and the operator's hold returns it. One
+        // still waiting lapses, so the sats are free at the offer's end.
+        if (!s.accepted && Date.now() > s.expires) {
+          if (rcv && rcv.state && rcv.state !== 'waiting' && rcv.state !== 'failed') {
+            s.state = 'void'
+            log('btc swap', s.swap, 'void: the price was no longer held when the payment arrived')
+            return
+          }
+          s.state = 'lapsed'
+          return
+        }
+        if (!rcv || rcv.state !== 'issuing') return
+        if (!s.accepted) { s.accepted = true; save() }
         // Only the library's refusal says the leaf will never do; an operator that does not answer
         // now (a restart) is asked again at the next pass, the wallet's payment held meanwhile.
         const need = needSeconds(s.route_delay || s.min_final_cltv)
@@ -638,13 +712,19 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
   }
 
   let firmTurn = Promise.resolve()
+  // BTC the desk gives is admitted on its own queue. A slow receive must not hold up an offer of
+  // an asset, and two offers of BTC must not both pass the reservation cap.
+  let giveTurn = Promise.resolve()
   const route = async (method, p, body, spendable, margin, source = 'unknown') => {
     if (method === 'GET' && p.startsWith('/v1/btc/swap/')) { const s = swaps.get(p.slice('/v1/btc/swap/'.length)); return [s ? 200 : 404, s ? { swap: s.swap, state: s.state } : { error: 'no such swap' }] }
     if (method !== 'POST') return null
     if (p === '/v1/btc/firm') {
-      if (body.want_asset !== 'BTC') return firm(body, await spendable(), margin, source)
-      const next = firmTurn.then(async () => firm(body, await spendable(), margin, source))
-      firmTurn = next.catch(() => {})
+      const queue = body.give_asset === 'BTC' ? 'give' : body.want_asset === 'BTC' ? 'firm' : null
+      if (!queue) return firm(body, await spendable(), margin, source)
+      const turn = queue === 'give' ? giveTurn : firmTurn
+      const next = turn.then(async () => firm(body, await spendable(), margin, source))
+      if (queue === 'give') giveTurn = next.catch(() => {})
+      else firmTurn = next.catch(() => {})
       return next
     }
     if (p === '/v1/btc/lock') return lock(body)

@@ -23,7 +23,9 @@
 //                                  renews them, and a quote never waits on the library
 //   POST /v1/firm {give_asset, want_asset, give}  -> { swap, offer, give, want, expires_at }: an in-tree swap
 //                                  offer of the leaf library's (`swap_offer`), its coins held until it is
-//                                  completed, released or lapses (`offer_ttl_seconds`), priced by walking
+//                                  completed, released or lapses (`offer_ttl_seconds`). Offers still held are
+//                                  capped per source and in total (`max_open_firm_per_source`,
+//                                  `max_open_firm_total`). Priced by walking
 //                                  the ladder's levels: never above ceil(give × the rate of any quote
 //                                  whose max_give carries `give`)
 //   POST /v1/accept {swap, accept} -> { swap, state: 'done' }: completes the swap (`swap_complete`, the
@@ -86,7 +88,8 @@
 //                                                (leaf-maker-ladder.mjs). Without it, one level of
 //                                                all it holds
 //     "fee_margin": "2000",                      atoms of each asset kept back for a swap's fees
-//     "offer_ttl_seconds": 300, "sync_seconds": 20, "settle_seconds": 600,
+//     "offer_ttl_seconds": 300, "max_open_firm_per_source": 2, "max_open_firm_total": 32,
+//     "sync_seconds": 20, "settle_seconds": 600,
 //     "slice_ms": 1000,                          optional: the maker syncs on a loop of its own, in
 //     "sync_pass_bound_ms": 300000,              slices of `slice_ms` (0: in whole calls), the rest of
 //                                                its upkeep running between two slices; a sync pass
@@ -1299,12 +1302,30 @@ export function steadyRate (key, prev, next, jumps) {
   return next
 }
 
+// How many firm offers may stand at once: per source (an address's network), and in total. An offer
+// stays in the count until it is taken, released or swept, because its coins stay held until then.
+export function firmReservationRefusal (offers, source, limits = {}) {
+  const per = limits.max_open_firm_per_source ?? 2
+  const total = limits.max_open_firm_total ?? 32
+  const rows = []
+  for (const item of offers || []) rows.push(item && item.give_asset != null ? item : (item && item[1]) || item)
+  if (rows.length >= total) return 'total firm offer limit reached'
+  const src = source || 'unknown'
+  let n = 0
+  for (const f of rows) if ((f && f.source || 'unknown') === src) n++
+  if (n >= per) return 'firm offer limit reached for this source'
+  return null
+}
+
 export function checkConfig (c) {
   if (!c || typeof c !== 'object') throw new Error('the configuration is not an object')
   if (!c.wallet || REFUSED_WALLETS.test(String(c.wallet))) throw new Error(`refused: the maker runs only a wallet of its own, never a service or treasury wallet (${JSON.stringify(c.wallet)})`)
   for (const k of ['mnemonic_file', 'store_dir', 'listen']) if (!c[k]) throw new Error(`the configuration names no ${k}`)
   if (REFUSED_WALLETS.test(String(c.mnemonic_file)) || REFUSED_WALLETS.test(String(c.store_dir))) throw new Error('refused: the phrase or store is a service or treasury wallet\'s')
   if (!c.operator || !c.operator.server || !c.operator.node_url) throw new Error('the configuration names no operator')
+  for (const key of ['max_open_firm_per_source', 'max_open_firm_total']) {
+    if (c[key] != null && (!Number.isSafeInteger(c[key]) || c[key] < 1)) throw new Error(`${key} must be a positive integer`)
+  }
   for (const p of c.pairs || []) {
     if (!/^[0-9a-f]{64}$/.test(p.give) || !/^[0-9a-f]{64}$/.test(p.want) || p.give === p.want) throw new Error('a pair names two asset ids')
     if (!p.price && !(big(p.rate_num) > 0n && big(p.rate_den) > 0n)) throw new Error('a pair\'s rate is two positive integers, or "price": true with the configuration\'s price feed')
@@ -1368,6 +1389,16 @@ export const GONE_KEEP_MS = 15 * 60 * 1000
 export function goneAnswer (swap, e, again) {
   return { error: String((e && e.message) || 'the operator refused the completion'), swap: String(swap), gone: true,
     code: (e && e.code) || null, whose: (e && e.whose) || null, coin: (e && e.coin) || null, ...(again ? { offer: again } : {}) }
+}
+
+// Admit one firm offer (`admit` runs `work` by itself). A rejection from the terms or from
+// swap_offer is `fail`'s answer, the HTTP error, not a rejection left for the process.
+export async function firmOfferResponse (admit, work, fail) {
+  try {
+    return await admit(work)
+  } catch (e) {
+    return fail(e)
+  }
 }
 
 async function main () {
@@ -1628,7 +1659,16 @@ async function main () {
   if (desk) setInterval(() => { desk.stepNow().catch((e) => log('btc:', e.message)) }, Number(cfg.btc.step_seconds ?? 2) * 1000)
   if (desk) log('the BTC desk is open')
 
-  const firm = new Map()   // swap -> { give_asset, give, expires }
+  const firm = new Map()   // swap -> { give_asset, give, expires, source }
+  // Firm offers are admitted one at a time, so two at once cannot both pass the cap.
+  let firmAdmit = Promise.resolve()
+  const admitFirm = async (fn) => {
+    const prev = firmAdmit
+    let release
+    firmAdmit = new Promise((ok) => { release = ok })
+    await prev
+    try { return await fn() } finally { release() }
+  }
   const gone = new Map()   // swap whose completion the operator refused -> { body, at }
   const completing = new Map()   // swap -> acceptances of it being answered now
   const gaveUp = new Map()    // leaf -> when the maker gave it up in a round (a cut or a settle)
@@ -2032,14 +2072,17 @@ async function main () {
         const r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0, requestSource(req))
         if (r) { if (p === '/v1/btc/paid') tick(); return send(res, r[0], r[1]) }
       }
-      if (p === '/v1/firm') {
+      if (p === '/v1/firm') return await firmOfferResponse(admitFirm, async () => {
         const asked = Date.now()
+        const src = requestSource(req)
+        const cap = firmReservationRefusal(firm.values(), src, cfg)
+        if (cap) return send(res, 429, { error: cap })
         const t = await firmTerms(b)
         if (t.refused) return send(res, t.refused[0], t.refused[1])
         const { pair, give, want } = t
         const o = await cmd('swap_offer', { give_asset: pair.give, give: String(give), want_asset: pair.want, want: String(want) }, true)
         const expires = Date.now() + (cfg.offer_ttl_seconds ?? 300) * 1000
-        firm.set(o.swap, { give_asset: pair.give, give, want_asset: pair.want, want, expires, leaves: leavesOf(o), made: madeBy(o, pair.want, want) })
+        firm.set(o.swap, { give_asset: pair.give, give, want_asset: pair.want, want, expires, source: src, leaves: leavesOf(o), made: madeBy(o, pair.want, want) })
         // Its coins held for the offer from now on, and read again at once, ahead of the queue (a
         // quote's 90 s hold lets only such commands run), which corrects the book (#659).
         noteChange('offered', leavesOf(o), [], o.swap)
@@ -2047,7 +2090,7 @@ async function main () {
         log('firm', o.swap.slice(0, 12), 'gives', String(give), pair.give.slice(0, 8), 'for', String(want), pair.want.slice(0, 8),
           'in', Date.now() - asked, 'ms')
         return send(res, 200, { swap: o.swap, offer: o.offer, give: String(give), want: String(want), expires_at: Math.floor(expires / 1000) })
-      }
+      }, (e) => { throw e })
       if (p === '/v1/accept') {
         const id = String(b.swap)
         completing.set(id, (completing.get(id) || 0) + 1)
@@ -2080,13 +2123,16 @@ async function main () {
               const t = await firmTerms({ give_asset: f.give_asset, want_asset: f.want_asset, give: String(f.give) })
               const want = t.refused ? null : againWant(f.want, t.want)
               if (want == null) log('no new offer for', String(b.swap).slice(0, 12) + ':', t.refused ? t.refused[1].error : `the price moved (${t.want} for ${f.want} asked before)`)
-              else {
+              else again = await admitFirm(async () => {
+                const src = f.source || requestSource(req)
+                const cap = firmReservationRefusal(firm.values(), src, cfg)
+                if (cap) { log('no new offer for', String(b.swap).slice(0, 12) + ':', cap); return null }
                 const o = await cmd('swap_offer', { give_asset: f.give_asset, give: String(f.give), want_asset: f.want_asset, want: String(want) }, true)
                 const expires = Date.now() + (cfg.offer_ttl_seconds ?? 300) * 1000
-                firm.set(o.swap, { ...f, want, expires, leaves: leavesOf(o), made: madeBy(o, f.want_asset, want) })
+                firm.set(o.swap, { ...f, source: src, want, expires, leaves: leavesOf(o), made: madeBy(o, f.want_asset, want) })
                 noteChange('offered', leavesOf(o), [], o.swap)
-                again = { swap: o.swap, offer: o.offer, give: String(f.give), want: String(want), expires_at: Math.floor(expires / 1000) }
-              }
+                return { swap: o.swap, offer: o.offer, give: String(f.give), want: String(want), expires_at: Math.floor(expires / 1000) }
+              })
             } catch (x) { log('no new offer for', String(b.swap).slice(0, 12) + ':', x.message) }
           }
           readHoldings(true).catch(() => {})
