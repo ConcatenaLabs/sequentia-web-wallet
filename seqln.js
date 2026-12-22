@@ -13,7 +13,7 @@
 // The two legs settle atomically on one preimage. Both hosted nodes are KEYLESS
 // (no hsm_secret): the browser device is the sole signer for BOTH. It signs only
 // commitments it has validated and approves each payment only within its payment
-// limit set for the asset, when a page sets one (SEQ_LN_PAYMENT_LIMITS). That does not protect the user
+// limit for the asset (DEFAULT_PAYMENT_LIMIT, or a page's SEQ_LN_PAYMENT_LIMITS). That does not protect the user
 // from an operator who runs both the hosted node and its channel peer: the node
 // still collects the device's signature on each commitment before the device
 // revokes it (the preempt slot), so the two together could broadcast a revoked
@@ -28,6 +28,11 @@
 //   2. seqlnGetStatus() / seqlnSwap()  — the LSP HTTP client (plain fetch, so it
 //      is fully testable in Node and mirrors the SEQ_SEQOB_URL global pattern).
 //
+// Every request that names one of the wallet's hosted nodes is signed with that
+// node's device transport key (lsp-auth.js): the service acts on a node only for
+// its own device, so the token below, which every copy of the wallet holds,
+// commands nobody's node.
+//
 // This module holds NO app/DOM references; index.html derives the per-node keys
 // (seqln-keys.js), wires status into the UI, and swap.js reaches it through the
 // `ln` bridge (beside xswap/xrswap/xmaker).
@@ -35,10 +40,14 @@
 
 import { makeNoteStore, channelFate } from './lnupgrade.js';
 import { makeCreditStore } from './lncredit.js';
+import { signRequest, requestNodeKeys, deviceOfNodeKey, devicePubkeyOf, PROVISION_PATH } from './lsp-auth.js';
 
 const W = (typeof window !== 'undefined') ? window : {};
-// No limit on Lightning payments: the signer's own default reference limit, lifted.
-const NO_PAYMENT_LIMIT = Object.freeze({ reference: null });
+// What the device lets its hosted nodes pay unless a page says otherwise: 1,000 reference units
+// (10^11 reference atoms) a day, held in each asset at its rate (setPaymentRates), which is the
+// signer's own default and the limit the phone wallet sets. It bounds what a day's payments can
+// take from a channel whoever asks the node to pay.
+export const DEFAULT_PAYMENT_LIMIT = Object.freeze({ reference: 100_000_000_000, period: 86_400 });
 
 const DEFAULTS = {
   lspUrl: W.SEQ_LSP_URL
@@ -61,13 +70,15 @@ const DEFAULTS = {
   // The wasm signer SDK (vendored under /lightning). Dynamic-imported so a wallet
   // with LN unconfigured never loads the 1.5MB wasm.
   sdkPath: W.SEQ_LSP_SDK || './lightning/seqln-signer-sdk.js',
-  // The device's payment limits. None: the wallet sets no limit on what its
-  // Lightning payments may spend, so it lifts the signer's own default (1,000
-  // reference units a day) with `reference: null`. A page may set limits with
-  // window.SEQ_LN_PAYMENT_LIMITS: { default: atoms|null, period: seconds,
-  // assets: { <asset id>|'btc': atoms|null } }, `default` the same atoms of
-  // every asset, `assets` an asset's own limit in its atoms, null none.
-  paymentLimits: W.SEQ_LN_PAYMENT_LIMITS || NO_PAYMENT_LIMIT,
+  // The device's payment limits: { reference: reference atoms|null, default:
+  // atoms|null, period: seconds, assets: { <asset id>|'btc': atoms|null } }.
+  // The device approves a payment only within what its limit leaves for the
+  // period. Unset, DEFAULT_PAYMENT_LIMIT: 1,000 reference units a day, held in
+  // each asset at the rate the wallet gives it (setPaymentRates). A page may set
+  // its own with window.SEQ_LN_PAYMENT_LIMITS: `reference` another figure,
+  // `default` the same atoms of every asset, `assets` an asset's own limit in
+  // its atoms; null means no limit, and only a page that writes it has none.
+  paymentLimits: W.SEQ_LN_PAYMENT_LIMITS || DEFAULT_PAYMENT_LIMIT,
 };
 
 const NODES = ['asset', 'btc'];
@@ -95,7 +106,7 @@ const nodeState = { asset: freshNode(), btc: freshNode() };
 function cloneCfg(src) {
   return {
     lspUrl: src.lspUrl, token: src.token, sdkPath: src.sdkPath, sdk: src.sdk || null, wsBase: src.wsBase || null,
-    paymentLimits: src.paymentLimits || NO_PAYMENT_LIMIT,
+    paymentLimits: src.paymentLimits || DEFAULT_PAYMENT_LIMIT,
     nodes: {
       asset: { ...src.nodes.asset },
       btc: { ...src.nodes.btc },
@@ -126,7 +137,7 @@ export function initSeqln(opts = {}) {
   if (opts.sdkPath != null) CFG.sdkPath = opts.sdkPath;
   if (opts.sdk != null) CFG.sdk = opts.sdk;
   if (opts.wsBase != null) CFG.wsBase = opts.wsBase;
-  if (opts.paymentLimits !== undefined) CFG.paymentLimits = opts.paymentLimits;
+  if (opts.paymentLimits !== undefined) CFG.paymentLimits = opts.paymentLimits || DEFAULT_PAYMENT_LIMIT;
   if (opts.nodes) {
     for (const n of NODES) {
       if (opts.nodes[n]) CFG.nodes[n] = { ...CFG.nodes[n], ...opts.nodes[n] };
@@ -225,8 +236,31 @@ export function clearSignerRefusal(label) { _lastRefusal.delete(label); }
 function signerOpts(key) {
   const o = { channelStore: chStoreFor(key), onUntracked: onUntrackedFor(key), onReject: onRejectFor(key),
     onPredating: onPredatingFor(key), onCredit: onCreditFor(key) };
-  if (CFG.paymentLimits) o.paymentLimits = CFG.paymentLimits;
+  const lim = CFG.paymentLimits || DEFAULT_PAYMENT_LIMIT;
+  const rates = { ...payRates, ...(lim.rates || {}) };
+  o.paymentLimits = Object.keys(rates).length ? { ...lim, rates } : lim;
   return o;
+}
+// The payment limits the device signers are built with (the page's, or the default).
+export function seqlnPaymentLimits() { return CFG.paymentLimits || DEFAULT_PAYMENT_LIMIT; }
+
+// The rates the device converts its reference limit at ({ <asset id>|'btc': rate }, the node's
+// convention: reference atoms per 10^8 atoms), from the wallet's own feeds (ln-limit.js), never
+// from the hosted node. Given to every signer built after, and to every signer already running.
+// An asset without a rate is held to 10,000,000 of its own atoms a day.
+let payRates = {};
+export function setPaymentRates(rates) {
+  const prev = payRates;
+  payRates = { ...(rates || {}) };
+  const limRates = (CFG.paymentLimits && CFG.paymentLimits.rates) || {};
+  const update = { ...payRates, ...limRates };
+  for (const k of Object.keys(prev)) {
+    if (!(k in update)) update[k] = null;
+  }
+  const live = [...NODES.map((n) => nodeState[n].signer), ...Object.values(provNodes).map((p) => p.signer)];
+  for (const s of live) {
+    try { if (s) s.setPaymentLimits({ rates: update }); } catch {}
+  }
 }
 
 // Channels the device found in a store its predecessor wrote, which validated nothing: the
@@ -310,6 +344,7 @@ export async function connectDevice({
 
   if (!ws || !hostPub) { setPhase(node, 'unconfigured', 'no wss endpoint / host key'); return null; }
   if (!deviceSigningSeed || !deviceTransportPrivkey) { setPhase(node, 'unconfigured', 'no device identity'); return null; }
+  s.devicePub = registerDeviceKey(deviceTransportPrivkey);
   if (s.signer) return s.nodeId;   // already connected/connecting for this node
 
   setPhase(node, 'connecting', 'loading signer');
@@ -345,6 +380,9 @@ export function disconnectDevice(node) {
     const s = nodeState[n];
     try { s.signer?.disconnect(); } catch {}
     s.signer = null; s.connected = false; setPhase(n, 'idle', '');
+    const pub = s.devicePub;
+    s.devicePub = null;
+    dropUnusedDeviceKey(pub);
   }
 }
 
@@ -421,6 +459,7 @@ export async function connectProvisioned({ assetId, key, deviceSigningSeed, devi
   const s = provNodes[mapKey] || (provNodes[mapKey] = { signer: null, connected: false, nodeId: null, phase: 'idle', detail: '' });
   if (!wsUrl || !hostStaticPubkey) { s.phase = 'unconfigured'; s.detail = 'no wss endpoint / host key'; return null; }
   if (!deviceSigningSeed || !deviceTransportPrivkey) { s.phase = 'unconfigured'; s.detail = 'no device identity'; return null; }
+  s.devicePub = registerDeviceKey(deviceTransportPrivkey, mapKey);
   if (s.signer) return s.nodeId;
   s.phase = 'connecting';
   const mod = await loadSdk();
@@ -464,6 +503,8 @@ export async function provisionAndConnect({ chain = 'seq', assetId, deriveIdenti
   if (typeof deriveIdentity !== 'function') throw new Error('provisionAndConnect: deriveIdentity(assetId) is required');
   const id = deriveIdentity(assetId);
   const devicePubkey = await deviceTransportPubkey(id.transportPrivkey);
+  // The provision request is signed with this key, as every later request to the node is.
+  registerDeviceKey(id.transportPrivkey);
   const node = await provisionNode({ chain, asset: assetId, deviceTransportPubkey: devicePubkey, label });
   // The registry key the LSP routes /channel/deposit + /channel/open by. Prefer the key the
   // LSP returned; fall back to the asset id (seq) or the device-keyed form (btc) so a stub
@@ -487,7 +528,16 @@ export function provisionedState() {
 
 export function disconnectProvisioned(assetId) {
   const keys = assetId ? [String(assetId).toLowerCase()] : Object.keys(provNodes);
-  for (const k of keys) { const s = provNodes[k]; if (!s) continue; try { s.signer?.disconnect(); } catch {} s.signer = null; s.connected = false; s.phase = 'idle'; }
+  for (const k of keys) {
+    const s = provNodes[k];
+    if (!s) continue;
+    try { s.signer?.disconnect(); } catch {}
+    s.signer = null; s.connected = false; s.phase = 'idle';
+    const pub = s.devicePub;
+    s.devicePub = null;
+    nodeDevices.delete(k);
+    dropUnusedDeviceKey(pub);
+  }
 }
 
 // -- 2. LSP HTTP client (plain fetch; Node-testable) ---------------------------
@@ -506,9 +556,115 @@ export function disconnectProvisioned(assetId) {
 // bounded call, never by holding one open.
 const LSP_TIMEOUT_MS = 90_000;
 
-async function lspFetch(path, { allowNotOk = false, ...opts } = {}) {
-  const headers = { 'content-type': 'application/json', ...(opts.headers || {}) };
+// -- device keys: what signs the wallet's requests to the service -----------------
+// A hosted node answers only to its own device, so every request that names a node carries a
+// signature of that node's device transport key (lsp-auth.js). The keys are the ones the signers
+// connect with: each is remembered when its signer is built or its node provisioned, and
+// `setDeviceKeyResolver` gives the wallet's way to derive the key of any other node of its own
+// (a node it reads before connecting to it).
+const deviceKeys = new Map();        // device transport pubkey (hex) -> its private key (hex)
+const nodeDevices = new Map();       // a node key that names no device -> the pubkey it is pinned to
+const notOurs = new Set();           // node keys the resolver derived another device's key for
+let deviceKeyResolver = null;
+// How far this clock is from the service's, in seconds, once the service has said so.
+let clockOffsetS = 0;
+
+// Remember a device transport private key (64 hex), and with `nodeKey` the node it is for.
+// Returns its public key, as the service pins it.
+export function registerDeviceKey(transportPrivkey, nodeKey) {
+  const priv = String(transportPrivkey || '').toLowerCase();
+  const pub = devicePubkeyOf(priv);
+  deviceKeys.set(pub, priv);
+  const k = nodeKey ? String(nodeKey).toLowerCase() : '';
+  if (k && !deviceOfNodeKey(k)) nodeDevices.set(k, pub);
+  return pub;
+}
+// `fn(nodeKey) -> the node's device transport private key (64 hex), or null`: how the wallet
+// derives the key of one of its own nodes from its phrase (seqln-keys.js). Asked once per node.
+export function setDeviceKeyResolver(fn) {
+  deviceKeyResolver = typeof fn === 'function' ? fn : null;
+  notOurs.clear();
+}
+// Forget every device key held here (another wallet is opened in this page).
+export function forgetDeviceKeys() {
+  deviceKeys.clear(); nodeDevices.clear(); notOurs.clear(); clockOffsetS = 0;
+  for (const n of NODES) nodeState[n].devicePub = null;
+  for (const s of Object.values(provNodes)) if (s) s.devicePub = null;
+}
+// Drop a cached transport key once no connected fixed or provisioned node still uses it.
+function dropUnusedDeviceKey(pub) {
+  if (!pub) return;
+  for (const n of NODES) if (nodeState[n].devicePub === pub) return;
+  for (const s of Object.values(provNodes)) if (s && s.devicePub === pub) return;
+  deviceKeys.delete(pub);
+  for (const [k, v] of nodeDevices.entries()) if (v === pub) nodeDevices.delete(k);
+}
+
+// The private key that signs for node `nodeKey`, or null when this wallet does not hold it.
+function deviceKeyFor(nodeKey) {
+  const k = String(nodeKey || '').toLowerCase();
+  const named = deviceOfNodeKey(k) || nodeDevices.get(k) || null;
+  if (named && deviceKeys.has(named)) return deviceKeys.get(named);
+  if (!deviceKeyResolver || notOurs.has(k)) return null;
+  let priv = null;
+  try { priv = deviceKeyResolver(k); } catch { priv = null; }
+  if (typeof priv !== 'string' || !/^[0-9a-fA-F]{64}$/.test(priv)) return null;
+  const pub = devicePubkeyOf(priv);
+  // A key that names another device is not this wallet's node: nothing signs for it.
+  if (named && named !== pub) { notOurs.add(k); return null; }
+  deviceKeys.set(pub, priv.toLowerCase());
+  if (!named) nodeDevices.set(k, pub);
+  return priv.toLowerCase();
+}
+
+// The path and query the service receives for `path`: what follows its base URL once the
+// address is written the way a request sends it.
+function wireTarget(path) {
+  try {
+    const base = new URL(CFG.lspUrl), full = new URL(CFG.lspUrl + path);
+    const prefix = base.pathname.replace(/\/+$/, '');
+    return (full.pathname.startsWith(prefix) ? full.pathname.slice(prefix.length) : full.pathname) + full.search;
+  } catch { return path; }
+}
+
+// The headers of one request to the service: the token, and a signature of each device whose
+// node the request names (none for a request that names no node). `body` is the body's text.
+function lspHeaders(method, path, body) {
+  const headers = {};
   if (CFG.token) headers.authorization = `Bearer ${CFG.token}`;
+  try {
+    let parsed = null;
+    if (typeof body === 'string' && body) { try { parsed = JSON.parse(body); } catch { parsed = null; } }
+    const target = wireTarget(path);
+    const named = requestNodeKeys(target, parsed);
+    const keys = new Set();
+    for (const k of named.nodeKeys) { const priv = deviceKeyFor(k); if (priv) keys.add(priv); }
+    for (const pub of named.devices) {
+      // A node being provisioned: its key is the one the request names.
+      const priv = deviceKeys.get(pub)
+        || (named.path === PROVISION_PATH && parsed ? deviceKeyFor(parsed.chain === 'btc' ? `btc:${pub}` : `seq:${String(parsed.asset || '').toLowerCase()}:${pub}`) : null);
+      if (priv) keys.add(priv);
+    }
+    if (keys.size) Object.assign(headers, signRequest({ method, target, body, keys: [...keys], now: Date.now() / 1000 + clockOffsetS }));
+  } catch (e) {
+    // Unsigned, the service refuses the request and says why; signing never stops one being sent.
+    console.warn('[lsp] could not sign the request:', e && e.message);
+  }
+  return headers;
+}
+// The service refused a signature for its time and gave its own: keep the difference, so the next
+// signature carries the service's time. True when a new signature is worth one more try.
+function learnClock(status, answer) {
+  const a = answer && answer.auth;
+  if (status !== 401 || !a || a.reason !== 'timestamp' || !Number.isFinite(Number(a.server_time))) return false;
+  clockOffsetS = Number(a.server_time) - Date.now() / 1000;
+  return true;
+}
+
+async function lspFetch(path, { allowNotOk = false, ...opts } = {}) {
+  const method = String(opts.method || 'GET').toUpperCase();
+  const sign = () => ({ 'content-type': 'application/json', ...(opts.headers || {}), ...lspHeaders(method, path, opts.body) });
+  let headers = sign();
   // FEATURE-DETECT the timeout. AbortSignal.timeout is not available on older
   // browsers and some WebViews, and calling it there throws a TypeError — which,
   // because every caller of this function guards with a bare catch, would silently
@@ -527,9 +683,17 @@ async function lspFetch(path, { allowNotOk = false, ...opts } = {}) {
       timer = setTimeout(() => { try { ac.abort(); } catch {} }, ms);
     }
   }
-  let r;
+  let r, txt, j;
   try {
-    r = await fetch(CFG.lspUrl + path, signal ? { ...opts, headers, signal } : { ...opts, headers });
+    // A second try only for a signature the service refused for its time: it acted on nothing,
+    // and the new one carries the service's time (learnClock).
+    for (let attempt = 0; ; attempt++) {
+      r = await fetch(CFG.lspUrl + path, signal ? { ...opts, headers, signal } : { ...opts, headers });
+      txt = await r.text();
+      try { j = txt ? JSON.parse(txt) : {}; } catch { j = { ok: false, error: txt || 'bad json' }; }
+      if (attempt > 0 || !learnClock(r.status, j)) break;
+      headers = sign();
+    }
   } catch (e) {
     // Name the timeout for what it is. "The request timed out" is actionable; a bare
     // AbortError surfaced as an unexplained stall.
@@ -539,8 +703,6 @@ async function lspFetch(path, { allowNotOk = false, ...opts } = {}) {
   } finally {
     if (timer) clearTimeout(timer);
   }
-  const txt = await r.text();
-  let j; try { j = txt ? JSON.parse(txt) : {}; } catch { j = { ok: false, error: txt || 'bad json' }; }
   // opts.allowNotOk: for a STATUS read, `ok:false` is the answer, not an error.
   // See seqlnJobStatusRaw. Transport failures (a non-2xx with no body we can parse)
   // still throw, because those genuinely tell the caller nothing.
@@ -642,8 +804,15 @@ export async function seqlnInboundQuote({ asset, amount, node_key, months }) {
   const q = `/channel/inbound/quote?asset=${encodeURIComponent(asset)}&amount=${encodeURIComponent(amount)}`
     + (node_key ? `&node_key=${encodeURIComponent(node_key)}` : '')
     + (months ? `&months=${encodeURIComponent(months)}` : '');
-  const r = await fetch(CFG.lspUrl + q, { headers: CFG.token ? { authorization: `Bearer ${CFG.token}` } : {} });
-  try { return await r.json(); } catch { return { ok: false, reason: 'HTTP ' + r.status }; }
+  // It answers a refused amount as data, so it reads the answer itself; signed like any request
+  // that names a node, and once more with the service's time if that is what was refused.
+  let r = await fetch(CFG.lspUrl + q, { headers: lspHeaders('GET', q) });
+  let j; try { j = await r.json(); } catch { return { ok: false, reason: 'HTTP ' + r.status }; }
+  if (learnClock(r.status, j)) {
+    r = await fetch(CFG.lspUrl + q, { headers: lspHeaders('GET', q) });
+    try { j = await r.json(); } catch { return { ok: false, reason: 'HTTP ' + r.status }; }
+  }
+  return j;
 }
 // Register a HODL invoice by hash H on the user's OWN node (the DEVICE keeps P; the node/LSP never
 // learn it). Returns { payment_hash, bolt11:null, node_id, hodl:true } — the maker pays H BY HASH
@@ -949,12 +1118,6 @@ export async function seqlnFunding() {
   return st.funding || { btc: false, assets: [], provisioning: false };
 }
 
-// The provisioned per-asset hosted nodes (the dynamic "M" in "LN N/M"). Each is a
-// single-asset keyless SeqLN node keyed to this device.
-export async function seqlnNodes() {
-  return (await lspFetch('/node/list')).nodes || [];
-}
-
 // Provision (or re-attach) a hosted SeqLN node for `asset`, keyed to THIS device. SeqLN
 // nodes are single-asset, so moving a new asset into Lightning first needs its own node.
 // `deviceTransportPubkey` is the device's per-node Noise static pubkey (seqln-keys.js);
@@ -1180,7 +1343,7 @@ export async function resumeFundChannel({ chain, asset, amount, node, consolidat
 export default {
   initSeqln, seqlnConfigured, seqlnDeployed, seqlnState, onSeqlnStatus, seqlnAvailable,
   lnFinalityCopy, connectDevice, disconnectDevice, seqlnGetStatus, seqlnSwap,
-  seqlnChannels, seqlnFunding, seqlnNodes, provisionNode, fundChannel, fundChannelDirect,
+  seqlnChannels, seqlnFunding, provisionNode, fundChannel, fundChannelDirect,
   deviceTransportPubkey, connectProvisioned, provisionAndConnect, provisionedState, disconnectProvisioned,
-  nodeGetinfo, waitNodeReady,
+  nodeGetinfo, waitNodeReady, registerDeviceKey, setDeviceKeyResolver, forgetDeviceKeys, setPaymentRates,
 };

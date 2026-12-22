@@ -46,18 +46,30 @@
 //        keyless hosted SeqLN node for that asset, keyed to the device (the node pins the
 //        device pubkey). Returns {node_id, host_pubkey, ws_port, public_ws_path}. The
 //        wallet then attaches its on-device signer over the ws front and funds a channel.
-//   GET  /node/list -> the provisioned per-asset nodes (dynamic; the "M" in "LN N/M").
+//   GET  /node/list -> every provisioned node, for the operator alone (LSP_ADMIN_TOKEN): no
+//        wallet's token and no device's signature opens it.
 //
 // Topology: the real cross-chain shape uses TWO hosted nodes — an asset node
 // (holds the GOLD channel, Sequentia) and a BTC node (holds the BTC channel,
 // testnet4 real BTC-LN). The two legs settle atomically on one preimage. A
 // one-node stand-in (HOSTED_RPC alone) is still supported for backward compat.
 //
-// Auth: a single static bearer token (LSP_TOKEN). PRODUCTION: replace with
-// per-wallet auth (a RUNE / signed challenge bound to the device pubkey).
+// Auth, in two parts (device-auth.mjs, ../../lsp-auth.js):
+//   * The bearer token (LSP_TOKEN) is in every copy of the wallet: it keeps strangers' scripts
+//     off the service and identifies nobody.
+//   * A hosted node answers only to its own device. Every request that names a node (all of
+//     /node/*, and /swap, /channel/*, /status?nodes=, /nodes/list when they name one) is signed
+//     with that node's device transport key, the key the node was provisioned for: over the
+//     method, the path and query, the body's hash, a timestamp and a nonce taken once. A request
+//     signed by another device, or by none, is refused, and a node is reached only by its key.
+//   LSP_ALLOW_LEGACY_BEARER=1 lets the bearer token alone through, as before, while wallets that
+//   do not sign yet are still in use. It is off unless set, and says so in the log while it is on.
 //
 // Deploy config (env; machine-specific paths are REQUIRED, no laptop defaults):
 //   LSP_PORT, LSP_TOKEN
+//   LSP_ADMIN_TOKEN    the operator's own token for GET /node/list (at least 24 characters, not
+//                      LSP_TOKEN); unset => that endpoint answers 404
+//   LSP_ALLOW_LEGACY_BEARER  1 => requests naming a node pass on LSP_TOKEN alone (see Auth)
 //   LNCLI              path to lightning-cli
 //   HOSTED_ASSET_RPC   the asset (GOLD/Sequentia) hosted node's lightning-rpc
 //   HOSTED_BTC_RPC     the BTC (testnet4) hosted node's lightning-rpc
@@ -129,6 +141,7 @@ import { fileURLToPath } from 'node:url';
 import { zeroconfConfigLines, zeroconfRunning, roomFeeLabel, roomFeePaid } from './zeroconf.mjs';
 import { readNodeHistory, cleanNote, NOTE_STORE } from './node-history.mjs';
 import { makeLnaddr } from './lnaddr.mjs';
+import { makeDeviceAuth, makeAdminAuth } from './device-auth.mjs';
 
 function reqEnv(name) {
   const v = process.env[name];
@@ -140,6 +153,10 @@ const hostedRpcFallback = process.env.HOSTED_RPC || '';
 const CFG = {
   port: Number(process.env.LSP_PORT || 9981),
   token: process.env.LSP_TOKEN || 'devtoken-lsp',
+  // The operator's own token (GET /node/list) and the switch that lets a request naming a node
+  // through on LSP_TOKEN alone (device-auth.mjs). Only the exact value 1 turns the switch on.
+  adminToken: process.env.LSP_ADMIN_TOKEN || '',
+  allowLegacyBearer: process.env.LSP_ALLOW_LEGACY_BEARER === '1',
   lncli: reqEnv('LNCLI'),
   // Real cross-chain: two hosted nodes. HOSTED_RPC is a one-node fallback for both.
   hostedAssetRpc: process.env.HOSTED_ASSET_RPC || hostedRpcFallback,
@@ -953,7 +970,11 @@ function targetFor(chain, assetId, nodeKey) {
   if (chain === 'btc') return { rpc: CFG.hostedBtcRpc, peer: CFG.channelPeerBtc, provisioned: false };
   // seq: the demo GOLD node stays the canonical GOLD node (in active use).
   if (assetId && assetId === CFG.gold) return { rpc: CFG.hostedAssetRpc, peer: CFG.channelPeerAsset, provisioned: false };
-  if (PROV && assetId) {
+  // A provisioned node is pinned to its device and is reached only by its key, which the request
+  // gate checks against the device that signed (device-auth.mjs). Finding one by its asset alone
+  // would hand some device's node to a request that named none, so that happens only while
+  // LSP_ALLOW_LEGACY_BEARER keeps the service as it was.
+  if (PROV && assetId && CFG.allowLegacyBearer) {
     const rec = PROV.get(assetId);
     if (rec) return { rpc: rec.rpc, peer: rec.lp_peer || CFG.channelPeerProvisioned, provisioned: true, rec };
   }
@@ -4276,12 +4297,40 @@ function send(res, code, obj) {
   res.end(body);
 }
 const authed = (req) => (req.headers['authorization'] || '') === `Bearer ${CFG.token}`;
-function readBody(req) {
+// A request's body is read once, before any handler: a device's signature is over its bytes, and
+// the gate and the handler must read the same parse of them. -> the bytes, or null for a body
+// over the limit (the connection is dropped) or a request that broke off.
+const BODY_MAX = 1 << 20;
+function readRawBody(req) {
   return new Promise((resolve) => {
-    let b = ''; req.on('data', (c) => { b += c; if (b.length > 1 << 20) req.destroy(); });
-    req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve(null); } });
+    const chunks = []; let size = 0, done = false;
+    const end = (v) => { if (!done) { done = true; resolve(v); } };
+    req.on('data', (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > BODY_MAX) { end(null); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => end(Buffer.concat(chunks)));
+    req.on('error', () => end(null));
+    req.on('close', () => end(null));
   });
 }
+// The JSON of a body: {} for none, null for bytes that are not JSON.
+function parseBody(raw) {
+  if (!raw || !raw.length) return {};
+  try { return JSON.parse(raw.toString('utf8')); } catch { return null; }
+}
+// What a handler reads: the parse the gate read (the server sets it before any handler runs).
+function readBody(req) { return Promise.resolve(req.lspBody === undefined ? {} : req.lspBody); }
+
+// Who may act on a hosted node, and who may list them all (device-auth.mjs).
+const DEVICE_AUTH = makeDeviceAuth({
+  legacy: CFG.allowLegacyBearer,
+  deviceOfRecord: (nodeKey) => { const rec = PROV && PROV.getByKey(nodeKey); return rec ? rec.deviceTransportPubkey || null : null; },
+  log: (...a) => console.error(...a),
+});
+const ADMIN_AUTH = makeAdminAuth({ adminToken: CFG.adminToken, publicToken: CFG.token });
 
 // Read-only JSON-RPC to the Sequentia node (CFG.seqRpc = http://user:pass@host:port).
 // Used only by the public /anchor read below.
@@ -4437,7 +4486,34 @@ const server = http.createServer(async (req, res) => {
     try { return send(res, 200, await inboundStats()); }
     catch { return send(res, 502, { ok: false, error: 'stats unavailable' }); }
   }
+  // Every provisioned node at once is the operator's to read, with the operator's own token:
+  // the wallets' token and a device's signature open it no more than nothing does, and without
+  // an operator token the endpoint is not there. Checked before the wallets' token on purpose.
+  if (url.pathname === '/node/list') {
+    if (!ADMIN_AUTH.enabled) return send(res, 404, { ok: false, error: 'not found' });
+    if (!ADMIN_AUTH.allows(req.headers)) return send(res, 403, { ok: false, error: 'forbidden' });
+    if (req.method !== 'GET') return send(res, 404, { ok: false, error: 'not found' });
+    try {
+      const nodes = [];
+      // Refresh by KEY: several device-scoped nodes can share one asset id.
+      for (const rec of (PROV ? PROV.list() : [])) {
+        const r = await PROV.refresh(rec.key);
+        nodes.push({ key: r.key, chain: r.chain || 'seq', asset_id: r.asset_id, label: r.label, status: r.status, node_id: r.node_id,
+          host_pubkey: r.host_pubkey, ws_port: r.ws_port, public_ws_path: r.public_ws_path, network: r.network });
+      }
+      return send(res, 200, { ok: true, nodes });
+    } catch (e) { return send(res, 500, { ok: false, error: e.message }); }
+  }
   if (!authed(req)) return send(res, 401, { ok: false, error: 'unauthorized (Bearer token required)' });
+  // The body, once; then the gate: a request that names a node goes on only when that node's own
+  // device signed it (device-auth.mjs). Nothing below this line acts on a node for anyone else.
+  const rawBody = await readRawBody(req);
+  if (rawBody === null) return;
+  req.lspBody = parseBody(rawBody);
+  let gate;
+  try { gate = DEVICE_AUTH.check({ method: req.method, target: req.url, headers: req.headers, rawBody, body: req.lspBody }); }
+  catch (e) { return send(res, 500, { ok: false, error: e.message }); }
+  if (!gate.ok) return send(res, gate.status, gate.body);
   try {
     // ----- ORDER BOOK (sub-asset rail): the wallet gates its BUY/SELL toggles on live
     // resting liquidity, and users post their own resting offers (permissionless). Offers
@@ -5198,18 +5274,6 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return send(res, 400, { ok: false, error: String((e && e.message) || e) });
       }
-    }
-    // List the provisioned per-device nodes (with a live node-id refresh). Refresh by KEY:
-    // several device-scoped nodes can share one asset id, so each is refreshed on its own key.
-    if (req.method === 'GET' && url.pathname === '/node/list') {
-      if (!PROV) return send(res, 200, { ok: true, nodes: [] });
-      const nodes = [];
-      for (const rec of PROV.list()) {
-        const r = await PROV.refresh(rec.key);
-        nodes.push({ key: r.key, chain: r.chain || 'seq', asset_id: r.asset_id, label: r.label, status: r.status, node_id: r.node_id,
-          host_pubkey: r.host_pubkey, ws_port: r.ws_port, public_ws_path: r.public_ws_path, network: r.network });
-      }
-      return send(res, 200, { ok: true, nodes });
     }
     // "Move to Lightning": the hosted node's on-chain deposit address for a chain/asset.
     if (req.method === 'GET' && url.pathname === '/channel/deposit') {
@@ -6046,6 +6110,17 @@ setInterval(snapshotInboundStock, 3_600_000).unref();
 
 server.listen(CFG.port, '127.0.0.1', () => {
   console.error(`[lsp] listening http://127.0.0.1:${CFG.port}  asset-rpc ${CFG.hostedAssetRpc}  btc-rpc ${CFG.hostedBtcRpc}  relay ${CFG.relay}`);
+  if (CFG.allowLegacyBearer) {
+    const bar = '!'.repeat(96);
+    console.error(`${bar}\n[lsp] WARNING: LSP_ALLOW_LEGACY_BEARER=1. Requests that name a hosted node are let through on the\n`
+      + '[lsp] WARNING: shared bearer token alone, without the signature of the node\'s own device. Anyone who\n'
+      + '[lsp] WARNING: learns a node key can then command that node. Unset it once every wallet in use signs.\n' + bar);
+  } else {
+    console.error('[lsp] a request that names a hosted node must be signed by that node\'s own device (LSP_ALLOW_LEGACY_BEARER is off)');
+  }
+  if (ADMIN_AUTH.enabled) console.error('[lsp] GET /node/list answers the operator token (LSP_ADMIN_TOKEN)');
+  else if (ADMIN_AUTH.problem === 'unset') console.error('[lsp] GET /node/list is off (no LSP_ADMIN_TOKEN)');
+  else console.error(`[lsp] WARNING: LSP_ADMIN_TOKEN is not usable (${ADMIN_AUTH.problem}); GET /node/list stays off`);
   // Fix 3 — BRING-UP NODE-CAPS CHECK: warm the payer-bridge capability verdict once and log it loudly. A payer
   // bridge's recoup reads a confirmed NON-wallet maker claim to learn P (needs txindex + unpruned); an incapable
   // node cannot recoup a maker-claim front, so prepareBridgeLegs REFUSES payer bridges until the node is fixed.

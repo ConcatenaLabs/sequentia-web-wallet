@@ -37,12 +37,15 @@ import { startEsploraShim } from './esplora-shim.mjs'
 import { clnRpc } from './cln-rpc.mjs'
 import { harness, startMaker, makerReady, freePort, sleep, lwkFrom } from './user-mode-stack.mjs'
 import { USER_MODE_FORBIDDEN_WORDS, forbiddenIn } from '../user-trade.js'
+import { payStatusOf } from './lsp/pay-final.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const control = process.env.ARCA_OPERATOR_CONTROL || '127.0.0.1:18640'
 const SEQLN = process.env.SEQLN_DIR
 const SEQUENTIA = process.env.SEQUENTIA_DIR
 const out = resolve(process.argv[2] || join(tmpdir(), 'user-mode-btc-drive-evidence'))
+// The service's operator token in this run (LSP_ADMIN_TOKEN): what lists every hosted node.
+const OPERATOR_TOKEN = 'drive-operator-token-for-this-run-only'
 if (!SEQLN || !SEQUENTIA) { console.error('SEQLN_DIR must name a SeqLN build and SEQUENTIA_DIR a Sequentia build'); process.exit(2) }
 mkdirSync(out, { recursive: true })
 const log = join(out, 'drive.log')
@@ -172,7 +175,7 @@ async function main () {
   const nodeUrl = new URL(st.node_url)
   const prov = join(out, 'prov'); mkdirSync(prov, { recursive: true })
   const lspEnv = {
-    ...process.env, LSP_PORT: String(lspPort), LSP_TOKEN: 'drive-token', LNCLI: join(SEQLN, 'cli/lightning-cli'), SEQOB_CLI: '/bin/true', GOLD: X,
+    ...process.env, LSP_PORT: String(lspPort), LSP_TOKEN: 'drive-token', LSP_ADMIN_TOKEN: OPERATOR_TOKEN, LNCLI: join(SEQLN, 'cli/lightning-cli'), SEQOB_CLI: '/bin/true', GOLD: X,
     HOSTED_ASSET_RPC: st.btc_lightning.hub, HOSTED_BTC_RPC: st.btc_lightning.hub, CHANNEL_PEER_BTC: hubInfo.id,
     PROV_DIR: prov, LIGHTNINGD: join(SEQLN, 'lightningd/lightningd'), HSMD_PROXY: join(SEQLN, 'lightningd/lightning_hsmd_proxy'),
     WS_RELAY: join(SEQLN, 'contrib/seqln-signer/wasm/relay/seqln-ws-relay.mjs'), SEQLN_HOLDINVOICE_PLUGIN: join(SEQLN, 'contrib/holdinvoice-seq/holdinvoice.py'),
@@ -184,7 +187,9 @@ async function main () {
   children.push(lsp)
   lsp.stdout.on('data', (d) => appendFileSync(join(out, 'lsp.log'), d)); lsp.stderr.on('data', (d) => appendFileSync(join(out, 'lsp.log'), d))
   const LSP = `http://127.0.0.1:${lspPort}`
-  const lspGet = async (p) => { const r = await fetch(LSP + p, { headers: { authorization: 'Bearer drive-token' } }); return r.json() }
+  // The harness is the service's operator: it lists the nodes with the operator's token. A node's own
+  // state it reads from the node, since the service answers for a node only to the page's signature.
+  const operatorGet = async (p) => { const r = await fetch(LSP + p, { headers: { authorization: 'Bearer ' + OPERATOR_TOKEN } }); return r.json() }
   await until('the service up', async () => { try { return (await fetch(LSP + '/health')).ok } catch { return false } }, 60000, 500)
   note(`hosted-node service pid ${lsp.pid} at ${LSP}`)
 
@@ -236,10 +241,11 @@ async function main () {
   await wordsCheck(A, 'user mode, empty')
   const t0 = await review(A, X, 'BTC', '100000')
   note(`     before the wallet's node has a channel: ${JSON.stringify(t0)}`)
-  const mine = await until('the wallet\'s own Bitcoin node at the service', async () => { const l = await lspGet('/node/list'); return (l.nodes || []).find((n) => n.chain === 'btc' && n.node_id) || null }, 120000, 2000)
+  const mine = await until('the wallet\'s own Bitcoin node at the service', async () => { const l = await operatorGet('/node/list'); return (l.nodes || []).find((n) => n.chain === 'btc' && n.node_id) || null }, 120000, 2000)
   note(`     the page's Bitcoin node ${mine.key} (${mine.node_id.slice(0, 16)}…), keyless, its signer the page's`)
   const reg = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(join(prov, 'registry.json'), 'utf8')))
   const rec = reg.nodes[mine.key]
+  const mineNode = clnRpc(rec.rpc)
   check('the node has no secret of its own: its hsmd is the proxy to the page\'s signer', !!rec && !(await import('node:fs').then((fs) => fs.existsSync(join(rec.dir, 'regtest', 'hsm_secret')))), { dir: rec && rec.dir })
 
   // ---- 2. room to receive and to pay: a channel from the service's node, half of it pushed ----
@@ -269,7 +275,7 @@ async function main () {
   await until('the sale Settled', async () => /Settled/.test(await A.text(`#ucTrades [data-trade="${r1.id}"]`)), 400000, 2000)
   const r1s = (await A.trades()).find((r) => r.id === r1.id)
   const h1 = (await A.holds())[r1.hash]
-  const inv1 = await lspGet(`/node/invoice-status?node=${encodeURIComponent(mine.key)}&payment_hash=${r1.hash}`)
+  const inv1 = await mineNode('holdinvoicelookup', [r1.hash])
   check('"Settled": the hold settled by the page once the whole amount was held', r1s.state === 'settled' && h1.settled === true && inv1.state === 'settled' && Number(inv1.received_msat) >= Number(r1.sats) * 1000, { state: r1s.state, hold: inv1 })
   const makerPay = (await makerNode('listpays', { payment_hash: r1.hash })).pays || []
   check('the maker paid the wallet\'s hold through the service\'s node, and learnt the preimage then', makerPay.some((p) => p.status === 'complete'), makerPay.map((p) => ({ status: p.status, amount_msat: p.amount_msat })))
@@ -290,7 +296,7 @@ async function main () {
   await A.shot('btc-for-x-sent')
   await until('the purchase Settled', async () => /Settled/.test(await A.text(`#ucTrades [data-trade="${r2.id}"]`)), 400000, 2000)
   const r2s = (await A.trades()).find((r) => r.id === r2.id)
-  const ps2 = await lspGet(`/node/pay-status?node=${encodeURIComponent(mine.key)}&payment_hash=${r2.hash}`)
+  const ps2 = payStatusOf((await mineNode('listsendpays', { payment_hash: r2.hash })).payments, { active: false })
   const mi2 = ((await makerNode('listinvoices', { payment_hash: r2.hash })).invoices || [])[0] || {}
   check('"Settled": the page paid the maker\'s invoice from its node, and claimed with the preimage it learnt', r2s.state === 'settled' && ps2.state === 'complete' && mi2.status === 'paid' && r2s.preimage === ps2.preimage,
     { state: r2s.state, pay: ps2.state, makerInvoice: mi2.status, amount: mi2.amount_received_msat })
@@ -320,7 +326,7 @@ async function main () {
   await until('the abandoned sale Returned', async () => { await H.pump().catch(() => {}); return /Returned/.test(await A.text(`#ucTrades [data-trade="${r3.id}"]`)) }, 600000, 5000)
   const r3s = (await A.trades()).find((r) => r.id === r3.id)
   const h3 = (await A.holds())[r3.hash]
-  const inv3 = await lspGet(`/node/invoice-status?node=${encodeURIComponent(mine.key)}&payment_hash=${r3.hash}`)
+  const inv3 = await mineNode('holdinvoicelookup', [r3.hash])
   const mp3 = (await makerNode('listpays', { payment_hash: r3.hash })).pays || []
   check('"Returned": the wallet\'s payment came back, the hold was never settled, no BTC moved', r3s.state === 'returned' && !h3.settled && inv3.state !== 'settled' && !mp3.some((p) => p.status === 'complete'),
     { state: r3s.state, fees: r3s.feesPaid, hold: inv3.state, makerPays: mp3.length })

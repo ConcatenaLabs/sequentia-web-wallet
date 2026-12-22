@@ -86,7 +86,7 @@ const FORGED_ADDRESS = 'tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q
 const FORGER_KEY = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
 const refuseStatus = Number(arg('--refuse-status', '0'))
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization' }
+  'access-control-allow-headers': 'content-type, authorization, x-seqln-device-key, x-seqln-timestamp, x-seqln-nonce, x-seqln-signature' }
 const refused = process.argv.flatMap((a, i) => a === '--refuse' && process.argv[i + 1] ? [process.argv[i + 1]] : [])
 const refuseWhile = arg('--refuse-while', '')
 const refuseGrpc = arg('--refuse-grpc', '')

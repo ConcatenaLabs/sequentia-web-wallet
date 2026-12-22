@@ -3,6 +3,8 @@
 //
 //   Part 1 — the LSP HTTP client: stubs a tiny LSP over http and drives the
 //     client the same way the Swap tab's `ln` bridge does.
+//   Part 10 — every request that names one of the wallet's nodes is signed with
+//     that node's device key (lsp-auth.js), and the device's default payment limit.
 //   Part 2 — the two-node cross-chain rail (item 1 + 3): proves (a) two DISTINCT
 //     device signing + transport keys derive deterministically from ONE mnemonic,
 //     and (b) the two-connection logic connects TWO signer instances and only
@@ -14,8 +16,16 @@ import assert from 'node:assert';
 import {
   initSeqln, seqlnConfigured, seqlnState, seqlnAvailable,
   connectDevice, disconnectDevice, seqlnGetStatus, seqlnSwap, lnFinalityCopy,
-  seqlnChannels, seqlnFunding, seqlnNodes, provisionNode, fundChannel,
+  seqlnChannels, seqlnFunding, provisionNode, fundChannel,
 } from './seqln.js';
+import * as seqln from './seqln.js';
+import {
+  setPaymentRates, seqlnPaymentLimits, DEFAULT_PAYMENT_LIMIT, registerDeviceKey, setDeviceKeyResolver, forgetDeviceKeys,
+  registerOwnStatusKeys, seqlnListNodes, seqlnNodePay, seqlnNodeOnchain, seqlnNodeWithdraw, seqlnInboundQuote, seqlnBook, seqlnJobStatus,
+  disconnectProvisioned,
+} from './seqln.js';
+import { AUTH_HEADERS, authPayload, bodyHash, devicePubkeyOf } from './lsp-auth.js';
+import { verifyDeviceSignature } from './tooling/lsp/device-auth.mjs';
 import { lnDeriveNode, lnDeriveAll, lnDeriveAsset, LN_PATHS, LN_ASSET_BRANCH } from './seqln-keys.js';
 import {
   connectProvisioned, provisionAndConnect, provisionedState, nodeGetinfo, waitNodeReady, closeChannelLsp,
@@ -30,7 +40,7 @@ const chanJobs = new Map();
 const srv = http.createServer((req, res) => {
   let b = ''; req.on('data', (c) => b += c); req.on('end', () => {
     const u = new URL(req.url, 'http://x');
-    seen.push({ method: req.method, path: req.url, auth: req.headers['authorization'], body: b });
+    seen.push({ method: req.method, path: req.url, auth: req.headers['authorization'], body: b, headers: req.headers });
     if (u.pathname === '/status') {
       const base = [
         { peer_id: 'ln3', asset_label: 'GOLD', spendable_units: 0, receivable_units: 2000000, state: 'CHANNELD_NORMAL' },
@@ -76,10 +86,18 @@ const srv = http.createServer((req, res) => {
       return res.end(JSON.stringify({ ok: true, ready, node_id: ready ? 'ff'.repeat(33) : null,
         blockheight: ready ? 100 : null, synced: ready }));
     }
-    if (u.pathname === '/node/list') {
-      return res.end(JSON.stringify({ ok: true, nodes: [
-        { asset_id: 'aa'.repeat(32), label: 'USDX', status: 'running', node_id: 'dd'.repeat(33) },
-      ] }));
+    // The list of every node is the operator's: the service gives it to no wallet.
+    if (u.pathname === '/node/list') { res.statusCode = 403; return res.end(JSON.stringify({ ok: false, error: 'forbidden' })); }
+    if (u.pathname === '/nodes/list' && req.method === 'POST') {
+      return res.end(JSON.stringify({ provisioned: (JSON.parse(b || '{}').keys || []).map((key) => ({ key, chain: key.startsWith('btc:') ? 'btc' : 'seq' })) }));
+    }
+    if (u.pathname.startsWith('/node/') || u.pathname === '/book' || u.pathname === '/channel/inbound/quote' || u.pathname.startsWith('/swap/')) {
+      // A device whose clock is off is refused once with the service's time (Part 10).
+      if (globalThis.__seqlnStubTime && Math.abs(globalThis.__seqlnStubTime - Number(req.headers['x-seqln-timestamp'] || 0)) > 120) {
+        res.statusCode = 401;
+        return res.end(JSON.stringify({ ok: false, error: 'the request\'s time is off', auth: { reason: 'timestamp', server_time: globalThis.__seqlnStubTime } }));
+      }
+      return res.end(JSON.stringify({ ok: true, path: u.pathname }));
     }
     if (u.pathname === '/channel/deposit') {
       const chain = u.searchParams.get('chain');
@@ -215,6 +233,7 @@ export class SeqlnSigner {
     return s; }
   static async devicePubkey(priv){ return '02' + String(priv).slice(0, 64).padEnd(64, '0'); }
   setPolicy(m){ this._policy = m; return this; }
+  setPaymentLimits(l){ (globalThis.__seqlnMockLimits = globalThis.__seqlnMockLimits || []).push(l); return this; }
   async connect({ wsUrl, hostStaticPubkey, deviceStaticPrivkey }){
     this._nodeId = 'node-' + String(deviceStaticPrivkey).slice(0, 16);
     globalThis.__seqlnMockConnects.push({ seed: this._seed, policy: this._policy,
@@ -275,8 +294,8 @@ assert.equal(seqlnAvailable(), false, 'disconnect() drops both legs');
 console.log('ok: disconnectDevice() tears down both legs and the rail goes unavailable');
 
 // The device's payment limits come from configuration (window.SEQ_LN_PAYMENT_LIMITS, or
-// initSeqln's paymentLimits) and reach the SDK when the signer is built; unset, the wallet lifts
-// the device's own default and sets none.
+// initSeqln's paymentLimits) and reach the SDK when the signer is built; unset, the signer is
+// built with the default: 1,000 reference units a day.
 const LIMITS = { default: 10000000, period: 86400, assets: { ['ab'.repeat(32)]: 5000000, btc: 2000000 } };
 initSeqln({ lspUrl: `http://127.0.0.1:${port}`, token: 'T0KEN', sdkPath: MOCK, paymentLimits: LIMITS,
   nodes: { asset: { wsUrl: 'ws://asset.local/lsp-signer', hostPubkey: 'aa'.repeat(33) } } });
@@ -288,9 +307,33 @@ initSeqln({ lspUrl: `http://127.0.0.1:${port}`, token: 'T0KEN', sdkPath: MOCK,
   nodes: { asset: { wsUrl: 'ws://asset.local/lsp-signer', hostPubkey: 'aa'.repeat(33) } } });
 globalThis.__seqlnMockConnects.length = 0;
 await connectDevice({ node: 'asset', deviceSigningSeed: asset.signingSeed, deviceTransportPrivkey: asset.transportPrivkey });
-assert.deepEqual(globalThis.__seqlnMockConnects[0].paymentLimits, { reference: null }, 'no limits configured: the device default is lifted');
+assert.deepEqual(globalThis.__seqlnMockConnects[0].paymentLimits, { reference: 100_000_000_000, period: 86_400 },
+  'no limits configured: the signer is held to 1,000 reference units a day');
+assert.deepEqual(globalThis.__seqlnMockConnects[0].paymentLimits, DEFAULT_PAYMENT_LIMIT);
+assert.notEqual(globalThis.__seqlnMockConnects[0].paymentLimits.reference, null, 'never built without a limit');
+assert.deepEqual(seqlnPaymentLimits(), DEFAULT_PAYMENT_LIMIT, 'what the page reads as the limits in force');
+// A running signer is given the wallet's rates (ln-limit.js), which its reference limit is held at.
+globalThis.__seqlnMockLimits = [];
+setPaymentRates({ ['ab'.repeat(32)]: 100000000, btc: 6000000000000 });
+assert.deepEqual(globalThis.__seqlnMockLimits, [{ rates: { ['ab'.repeat(32)]: 100000000, btc: 6000000000000 } }], 'the rates reach the running signer');
 disconnectDevice();
-console.log('ok: the configured payment limits reach the device signer');
+// And one built after them starts with the default limit and those rates.
+globalThis.__seqlnMockConnects.length = 0;
+await connectDevice({ node: 'asset', deviceSigningSeed: asset.signingSeed, deviceTransportPrivkey: asset.transportPrivkey });
+assert.deepEqual(globalThis.__seqlnMockConnects[0].paymentLimits,
+  { reference: 100_000_000_000, period: 86_400, rates: { ['ab'.repeat(32)]: 100000000, btc: 6000000000000 } }, 'the default limit, with the rates');
+disconnectDevice();
+setPaymentRates({});
+// A page that names no limits, in any way of saying nothing, gets the default; only one that
+// writes `reference: null` has none.
+for (const nothing of [null, undefined, 0, '']) {
+  initSeqln({ lspUrl: `http://127.0.0.1:${port}`, token: 'T0KEN', sdkPath: MOCK, paymentLimits: nothing,
+    nodes: { asset: { wsUrl: 'ws://asset.local/lsp-signer', hostPubkey: 'aa'.repeat(33) } } });
+  assert.deepEqual(seqlnPaymentLimits(), DEFAULT_PAYMENT_LIMIT, `paymentLimits: ${nothing}`);
+}
+initSeqln({ lspUrl: `http://127.0.0.1:${port}`, token: 'T0KEN', sdkPath: MOCK, paymentLimits: { reference: null } });
+assert.deepEqual(seqlnPaymentLimits(), { reference: null }, 'a page that says none has none');
+console.log('ok: the device signer is built with the default payment limit, the wallet\'s rates, or the page\'s own limits');
 
 // ===========================================================================
 // Part 3 — "Move to Lightning" channel funding (fundChannel + seqlnChannels)
@@ -315,9 +358,10 @@ assert.ok(prov.ok && prov.host_pubkey && prov.public_ws_path, 'provisionNode ret
 const provReq = seen.filter((s) => s.method === 'POST' && s.path === '/node/provision').at(-1);
 assert.deepEqual(JSON.parse(provReq.body), { asset: 'ab'.repeat(32), device_transport_pubkey: 'cc'.repeat(33), label: 'NEWX' },
   'provisionNode forwards asset + device pubkey + label');
-const nodes = await seqlnNodes();
-assert.equal(nodes.length, 1, 'seqlnNodes lists the provisioned nodes (the dynamic M)');
-console.log('ok: provisionNode()/seqlnNodes() drive per-asset node provisioning (dynamic N/M)');
+assert.equal(seqln.seqlnNodes, undefined, 'the client has no call for the list of every node');
+assert.equal(seqln.default.seqlnNodes, undefined);
+assert.ok(!seen.some((x) => x.path.startsWith('/node/list')), 'and never asks for it');
+console.log('ok: provisionNode() drives per-asset node provisioning; the list of every node is not the wallet\'s to read');
 
 // fundChannel: gets the deposit address, calls the wallet's OWN send hook (the wallet
 // signs the deposit — the LSP never holds the key), starts the open, polls to active.
@@ -549,6 +593,191 @@ await provisionAndConnect({ chain: 'seq', assetId: 'dd'.repeat(32), deriveIdenti
 globalThis.__seqlnMockPredating = null;
 assert.equal(predatingChannels()[upg.key], undefined, 'a restore brings no dismissed channel back');
 console.log('ok: channels from the old store are reported per node, stay dismissed, and the new channel consolidates first');
+
+// ===========================================================================
+// Part 10 — a request that names a node is signed with that node's device key
+// ===========================================================================
+// The service acts on a node only for the device it is pinned to (tooling/lsp/device-auth.mjs):
+// every request that names one of the wallet's nodes carries a signature of that node's device
+// transport key over the request as the service receives it. Checked here the way the service
+// checks it, on what the stand-in service was actually sent.
+{
+  // An SDK whose device public key is the real one, so node keys are the ones the service makes.
+  class RealKeySigner {
+    static async fromMnemonic(seed, opts) { const x = new RealKeySigner(); x._opts = opts || {}; return x; }
+    static async devicePubkey(priv) { return devicePubkeyOf(priv); }
+    setPolicy() { return this; }
+    async connect({ deviceStaticPrivkey }) { this._nodeId = 'node-' + String(deviceStaticPrivkey).slice(0, 16); }
+    async whenNodeId() { return this._nodeId; }
+    disconnect() {}
+  }
+  const SDK = { SeqlnSigner: RealKeySigner };
+  const base = `http://127.0.0.1:${port}`;
+  const btcId = lnDeriveNode(PHRASE, 'btc');
+  const ASSET_S = 'f1'.repeat(32), ASSET_T = 'f2'.repeat(32);
+  const sId = lnDeriveAsset(PHRASE, ASSET_S), tId = lnDeriveAsset(PHRASE, ASSET_T);
+  const btcPub = devicePubkeyOf(btcId.transportPrivkey), sPub = devicePubkeyOf(sId.transportPrivkey), tPub = devicePubkeyOf(tId.transportPrivkey);
+  const btcKey = `btc:${btcPub}`, sKey = `seq:${ASSET_S}:${sPub}`, tKey = `seq:${ASSET_T}:${tPub}`;
+  const STRANGER = `btc:${devicePubkeyOf('77'.repeat(32))}`;   // another wallet's node
+
+  // The signatures one request carried, each checked against the request as it arrived, with the
+  // prefix a proxy in front of the service takes off (`strip`) taken off. -> the keys that signed.
+  const signersOf = (req, strip = '') => {
+    const h = req.headers;
+    if (!h[AUTH_HEADERS.key]) {
+      for (const n of Object.values(AUTH_HEADERS)) assert.equal(h[n], undefined, 'no part of a signature without the rest');
+      return [];
+    }
+    const keys = h[AUTH_HEADERS.key].split(','), sigs = h[AUTH_HEADERS.signature].split(',');
+    assert.equal(keys.length, sigs.length);
+    assert.ok(Math.abs(Number(h[AUTH_HEADERS.timestamp]) - Date.now() / 1000 - (globalThis.__seqlnClockAhead || 0)) < 30, 'signed now');
+    assert.match(h[AUTH_HEADERS.nonce], /^[0-9a-f]{32}$/);
+    for (let i = 0; i < keys.length; i++) {
+      const payload = authPayload({ method: req.method, target: req.path.slice(strip.length), bodySha256: bodyHash(req.body),
+        timestamp: h[AUTH_HEADERS.timestamp], nonce: h[AUTH_HEADERS.nonce], key: keys[i] });
+      assert.ok(verifyDeviceSignature(keys[i], payload, sigs[i]), `the signature of ${keys[i].slice(0, 10)}… is over ${req.method} ${req.path}`);
+    }
+    return keys.sort();
+  };
+  const last = () => seen.at(-1);
+
+  forgetDeviceKeys(); setDeviceKeyResolver(null); disconnectProvisioned();
+  initSeqln({ lspUrl: base, token: 'T0KEN', sdk: SDK });
+
+  // (a) Provisioning signs with the key the node is provisioned for, and so does all that follows.
+  const mine = await provisionAndConnect({ chain: 'btc', label: 'BTC',
+    deriveIdentity: () => ({ transportPrivkey: btcId.transportPrivkey, signingSeed: btcId.signingSeed }) });
+  assert.equal(mine.key, btcKey);
+  const provReq10 = seen.filter((x) => x.path === '/node/provision').at(-1);
+  assert.deepEqual(signersOf(provReq10), [btcPub], 'the provision is signed with the device key it names');
+  assert.equal(provReq10.auth, 'Bearer T0KEN', 'beside the token, not in its place');
+  await seqlnNodePay({ node_key: btcKey, bolt11: 'lntb500n1example', amountMsat: 50000000 });
+  assert.equal(last().path, '/node/pay');
+  assert.deepEqual(signersOf(last()), [btcPub], 'a payment is signed with the paying node\'s device key');
+  assert.deepEqual(JSON.parse(last().body), { node_key: btcKey, bolt11: 'lntb500n1example', amount_msat: 50000000 }, 'the body is what it was');
+  const firstNonce = last().headers[AUTH_HEADERS.nonce];
+  await seqlnNodePay({ node_key: btcKey, bolt11: 'lntb500n1example', amountMsat: 50000000 });
+  assert.notEqual(last().headers[AUTH_HEADERS.nonce], firstNonce, 'the same request again carries a new nonce');
+  await nodeGetinfo(btcKey);
+  assert.deepEqual(signersOf(last()), [btcPub], 'a read of the node too (the key in the query)');
+  await seqlnNodeWithdraw(btcKey, 'tb1qexample');
+  assert.deepEqual(signersOf(last()), [btcPub], 'and a request that names the node as `node`');
+  await closeChannelLsp({ chain: 'btc', node: btcKey, scid: '1x2x3' });
+  assert.deepEqual(signersOf(last()), [btcPub], 'a close names its node, so it is signed');
+  await fundChannel({ chain: 'btc', amount: 1000, node: btcKey, sendOnchain: async () => ({ txid: 'ab'.repeat(32) }), pollMs: 1 });
+  const dep10 = seen.filter((x) => x.path.startsWith('/channel/deposit')).at(-1), open10 = seen.filter((x) => x.path === '/channel/open').at(-1);
+  assert.deepEqual(signersOf(dep10), [btcPub], 'the deposit address of its node');
+  assert.deepEqual(signersOf(open10), [btcPub], 'and the channel opened from it');
+  console.log('ok: every request that names the wallet\'s node carries that node\'s device signature over the request as sent');
+
+  // (b) A node the wallet has not connected to this session: its key comes from the phrase.
+  let asked = [];
+  setDeviceKeyResolver((nodeKey) => { asked.push(nodeKey); const m = /^seq:([0-9a-f]{64}):/.exec(nodeKey); return m ? lnDeriveAsset(PHRASE, m[1]).transportPrivkey : null; });
+  await seqlnNodeOnchain(sKey);
+  assert.deepEqual(signersOf(last()), [sPub], 'signed with the key derived for that node');
+  await seqlnNodeOnchain(sKey);
+  assert.deepEqual(asked, [sKey], 'derived once, then kept');
+  // One request across several nodes: one signature of each node's key, under one nonce.
+  registerOwnStatusKeys([btcKey, sKey, tKey]);
+  await seqlnGetStatus();
+  assert.ok(last().path.startsWith('/status?nodes='));
+  assert.deepEqual(signersOf(last()), [btcPub, sPub, tPub].sort(), 'a status read of three nodes: three signatures');
+  await seqlnListNodes([sKey, tKey]);
+  assert.deepEqual(signersOf(last()), [sPub, tPub].sort());
+  await seqlnSwap({ side: 'buy', asset: ASSET_S, amount: 5, node_key: sKey, counter_node_key: btcKey });
+  assert.deepEqual(signersOf(last()), [btcPub, sPub].sort(), 'a swap across two nodes: both');
+  await seqlnSwap({ side: 'sell', asset: ASSET_S, amount: 5, bridge: true, node_key: sKey, btc_node_key: btcKey });
+  assert.deepEqual(signersOf(last()), [btcPub, sPub].sort());
+  await seqlnInboundQuote({ asset: ASSET_T, amount: 100000, node_key: tKey });
+  assert.ok(last().path.startsWith('/channel/inbound/quote'));
+  assert.deepEqual(signersOf(last()), [tPub], 'the quote for a node, which reads its answer itself');
+  console.log('ok: a node\'s key is derived when first needed, and a request across several nodes carries each one\'s signature');
+
+  // (c) Nothing signs what names no node, and no key of this wallet signs for another wallet's.
+  await seqlnBook(ASSET_S);
+  assert.deepEqual(signersOf(last()), [], 'the book names no node');
+  await seqlnSwap({ side: 'buy', asset: 'GOLD', amount: 5 });
+  assert.deepEqual(signersOf(last()), [], 'a swap that names no node');
+  await seqlnJobStatus('/swap/5b0c7c5e');
+  assert.deepEqual(signersOf(last()), [], 'a job read');
+  await seqlnNodeOnchain(STRANGER);
+  assert.deepEqual(signersOf(last()), [], 'a node of another wallet: this one has no key to sign with, and the service refuses it');
+  // A resolver that hands back a key for a node it is not the key of signs nothing for it.
+  setDeviceKeyResolver(() => btcId.transportPrivkey);
+  await seqlnNodeOnchain(STRANGER);
+  assert.deepEqual(signersOf(last()), [], 'another device\'s node is never signed for with this wallet\'s key');
+  // Its own node mixed with a stranger's: its own signature only (the service then refuses the request).
+  await seqlnListNodes([btcKey, STRANGER]);
+  assert.deepEqual(signersOf(last()), [btcPub]);
+  setDeviceKeyResolver(null);
+  console.log('ok: a request that names no node is unsigned, and no key of the wallet signs for a node that is not its own');
+
+  // (d) Behind a proxy that takes a prefix off, what is signed is what the service receives.
+  initSeqln({ lspUrl: base + '/nope-prefix', token: 'T0KEN', sdk: SDK });
+  await nodeGetinfo(btcKey).catch(() => {});   // the stand-in has no such prefix and answers 404
+  assert.equal(last().path, `/nope-prefix/node/getinfo?node=${encodeURIComponent(btcKey)}`);
+  assert.deepEqual(signersOf(last(), '/nope-prefix'), [btcPub], 'the path after the service\'s base, with its query as sent');
+  initSeqln({ lspUrl: base, token: 'T0KEN', sdk: SDK });
+
+  // (e) A clock that is off: the service says its time once, and the request is signed again.
+  globalThis.__seqlnStubTime = Math.floor(Date.now() / 1000) + 7200;   // the service is two hours ahead of this clock
+  const before10 = seen.length;
+  const answered = await seqlnNodeOnchain(btcKey);
+  assert.equal(answered.ok, true, 'the second signature was taken');
+  const tries = seen.slice(before10);
+  assert.equal(tries.length, 2, 'one refusal, one more try');
+  assert.ok(Math.abs(Number(tries[1].headers[AUTH_HEADERS.timestamp]) - globalThis.__seqlnStubTime) < 5, 'signed with the service\'s time');
+  assert.notEqual(tries[1].headers[AUTH_HEADERS.nonce], tries[0].headers[AUTH_HEADERS.nonce]);
+  globalThis.__seqlnClockAhead = 7200;
+  assert.deepEqual(signersOf(tries[1]), [btcPub]);
+  const before10b = seen.length;
+  await seqlnNodePay({ node_key: btcKey, bolt11: 'lntb500n1example' });
+  assert.equal(seen.length - before10b, 1, 'from then on the first signature carries the service\'s time');
+  globalThis.__seqlnStubTime = 0; globalThis.__seqlnClockAhead = 0;
+  forgetDeviceKeys();
+  console.log('ok: the signed path is the one the service receives, and a clock that is off costs one more try');
+
+  // (f) Disconnect clears cached device keys without needing forgetDeviceKeys().
+  disconnectProvisioned();
+  await connectProvisioned({ key: sKey, deviceSigningSeed: sId.signingSeed, deviceTransportPrivkey: sId.transportPrivkey, wsUrl: 'wss://example/ws', hostStaticPubkey: '02' + 'ab'.repeat(32) });
+  await seqlnNodeOnchain(sKey);
+  assert.deepEqual(signersOf(last()), [sPub], 'connected provisioned node signs with its transport key');
+  disconnectProvisioned(sKey);
+  await seqlnNodeOnchain(sKey);
+  assert.deepEqual(signersOf(last()), [], 'disconnectProvisioned drops the cached transport key');
+
+  await connectDevice({ node: 'btc', deviceSigningSeed: btcId.signingSeed, deviceTransportPrivkey: btcId.transportPrivkey, wsUrl: 'wss://example/ws', hostStaticPubkey: '02' + 'cd'.repeat(32) });
+  await seqlnNodeOnchain(btcKey);
+  assert.deepEqual(signersOf(last()), [btcPub], 'connected fixed node signs with its transport key');
+  disconnectDevice('btc');
+  await seqlnNodeOnchain(btcKey);
+  assert.deepEqual(signersOf(last()), [], 'disconnectDevice drops the cached transport key');
+
+  // (g) setPaymentRates explicitly clears removed rates on live signers while preserving config overrides.
+  const rateUpdates = [];
+  class RateTrackingSigner extends RealKeySigner {
+    static async fromMnemonic(seed, opts) { const x = new RateTrackingSigner(); x._opts = opts || {}; return x; }
+    setPaymentLimits(lim) { rateUpdates.push(lim); }
+  }
+  initSeqln({ lspUrl: base, token: 'T0KEN', sdk: { SeqlnSigner: RateTrackingSigner }, paymentLimits: { rates: { pinned: 42 } } });
+  await connectProvisioned({ key: tKey, deviceSigningSeed: tId.signingSeed, deviceTransportPrivkey: tId.transportPrivkey, wsUrl: 'wss://example/ws', hostStaticPubkey: '02' + 'ef'.repeat(32) });
+  setPaymentRates({ [ASSET_S]: 1000, [ASSET_T]: 2000 });
+  assert.deepEqual(rateUpdates.at(-1), { rates: { [ASSET_S]: 1000, [ASSET_T]: 2000, pinned: 42 } });
+  setPaymentRates({ [ASSET_T]: 2500 });
+  assert.deepEqual(rateUpdates.at(-1), { rates: { [ASSET_T]: 2500, pinned: 42, [ASSET_S]: null } });
+  setPaymentRates({});
+  initSeqln({ lspUrl: base, token: 'T0KEN', sdk: SDK });
+  disconnectProvisioned();
+
+  // (h) Forgotten keys sign nothing: another wallet opened in the page starts with none.
+  await seqlnNodeOnchain(btcKey);
+  assert.deepEqual(signersOf(last()), [], 'no key is kept past forgetDeviceKeys');
+  assert.equal(registerDeviceKey(btcId.transportPrivkey), btcPub, 'registerDeviceKey answers the public key the service pins');
+  await seqlnNodeOnchain(btcKey);
+  assert.deepEqual(signersOf(last()), [btcPub]);
+  forgetDeviceKeys(); disconnectProvisioned();
+  console.log('ok: device keys are held only while the wallet is open');
+}
 
 srv.close();
 console.log('\nALL PASS');
