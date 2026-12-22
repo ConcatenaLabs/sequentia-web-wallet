@@ -110,8 +110,14 @@ export function hostedBtcLightning ({ lsp, nodeKey, connect, spendable, receivab
     },
 
     // Pays an invoice, at most `maxFeeSats` in routing fees and `maxDelay` blocks of lock.
+    // A bound that was passed and is not a positive whole number of blocks is refused before the
+    // node is asked: it is not dropped, which would pay with no lock bound. Omitting it, or passing
+    // null, is a direct send and names no bound.
     // -> { state: 'complete', preimage } | { state: 'pending' } | { state: 'failed', reason }
     async pay ({ invoice, maxFeeSats = 0n, maxDelay }) {
+      if (maxDelay !== undefined && maxDelay !== null && (!Number.isSafeInteger(maxDelay) || maxDelay <= 0)) {
+        throw new Error('refused: the payment\'s lock bound is not a positive whole number of blocks')
+      }
       const d = read(invoice)
       const node_key = await node()
       let r

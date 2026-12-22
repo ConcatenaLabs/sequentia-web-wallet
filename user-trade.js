@@ -826,6 +826,16 @@ export function createEngine (deps) {
     return (await readHoldingsSoon()) || spendable()
   }
 
+  // The entries less those of the makers a trade leaves out (`avoid`: maker URLs), the list's own
+  // marks kept.
+  function avoiding (all, avoid) {
+    if (!avoid || !avoid.length) return all
+    const out = all.filter((e) => !e.maker || !avoid.includes(e.maker))
+    if (all.soon) out.soon = true
+    if (all.again) out.again = true
+    return out
+  }
+
   // The candidates' entries for a directed pair, from every admitted source.
   async function entries (payAsset, receiveAsset, sources) {
     const out = []
@@ -1666,14 +1676,14 @@ export function createEngine (deps) {
   // margin, as the most the fees can be: they are known only once the money is in. Nothing is
   // asked of a maker yet: a firm price is asked once the money is in (advanceSettling), and the
   // trade goes only within that bound.
-  async function bringInTicket ({ payAsset, receiveAsset, amount }, plan) {
+  async function bringInTicket ({ payAsset, receiveAsset, amount, avoid = null }, plan) {
     const A = big(amount)
     const net = A - big(plan.margin)
     if (net <= 0n) return { ok: false, why: 'too-small' }
     const ad = deps.admitted ? await deps.admitted() : { pairs: null, genesis: null }
     const sources = admittedSources(ad.pairs, ad.genesis, payAsset, receiveAsset).filter((s) => s !== 'onchain-fill')
     if (!sources.length) return { ok: false, why: 'not-listed' }
-    const all = await entries(payAsset, receiveAsset, sources)
+    const all = avoiding(await entries(payAsset, receiveAsset, sources), avoid)
     const ind = all.map((e) => { const s = sizeEntry(e, net); return s ? { e, s } : null }).filter(Boolean)
       .sort((a, b) => (b.s.receive > a.s.receive ? 1 : b.s.receive < a.s.receive ? -1 : 0))
     if (!ind.length) return { ok: false, why: all.length ? 'too-small' : 'not-offered' }
@@ -1704,7 +1714,7 @@ export function createEngine (deps) {
   }
 
   let refreshedDesks = new Set()
-  async function quoteHeld ({ payAsset, receiveAsset, amount, onStep = null, cap = null, only = null }) {
+  async function quoteHeld ({ payAsset, receiveAsset, amount, onStep = null, cap = null, only = null, avoid = null }) {
     quoteStep = onStep
     refreshedDesks = new Set()
     tooOldFrom = null
@@ -1798,7 +1808,7 @@ export function createEngine (deps) {
     const haveOf = (e) => (e.source === 'onchain-fill' ? haveChain : haveLeaf)
     // The entries read for the estimate a moment ago stand: the firm terms are what the ticket shows.
     const fresh = estimates.get(payAsset + '>' + receiveAsset)
-    const all = fresh && now() - fresh.at <= ENTRIES_FRESH_MS ? fresh.es : await entries(payAsset, receiveAsset, sources)
+    const all = avoiding(fresh && now() - fresh.at <= ENTRIES_FRESH_MS ? fresh.es : await entries(payAsset, receiveAsset, sources), avoid)
     const es = all.filter((e) => haveOf(e) > 0n)
     // Indicative first, so only the best few are asked for firm terms (a maker holds its coins
     // for a firm offer).
@@ -1841,7 +1851,8 @@ export function createEngine (deps) {
     for (let round = 0; round < 2 && !cands.length; round++) {
       const next = ranked.slice(round * FIRM_AT_ONCE, (round + 1) * FIRM_AT_ONCE)
       const worth = next.length ? next : ranked.slice(0, FIRM_AT_ONCE)
-      if (round) { if (until - Date.now() < Math.min(FIRM_RETRY_MS + 2000, window / 2)) break; if (!next.length) await sleep(FIRM_RETRY_MS) }
+      // Nothing to ask: a second round would only wait. A trade that left every maker out comes back now.
+      if (round) { if (!ranked.length || until - Date.now() < Math.min(FIRM_RETRY_MS + 2000, window / 2)) break; if (!next.length) await sleep(FIRM_RETRY_MS) }
       const got = await firmsBy(worth.map(({ e }) => firm(e, payAsset, receiveAsset, A, haveOf(e), until, until + readMs)), until, until + readMs)
       for (const c of got) if (c) cands.push(c)
     }
@@ -1961,6 +1972,7 @@ export function createEngine (deps) {
     const rec = put({ id, at: prior ? prior.at : now(), source: choice.source, state: 'confirming', ticket,
       ...(prior ? { accepted: prior.accepted || prior.ticket, settledFirst: prior.state === 'settling' || !!prior.settledFirst, settleSince: prior.settleSince,
         ...(prior.gave ? { gave: prior.gave } : {}), ...(prior.cancelFees ? { cancelFees: prior.cancelFees } : {}),
+        ...(prior.avoid ? { avoid: prior.avoid } : {}),
         ...(prior.bringIn ? { bringIn: prior.bringIn, bringMinutes: prior.bringMinutes, settleMost: prior.settleMost, ...(mf > 0n ? { boardFee: String(mf) } : {}) } : {}),
         ...(prior.shapeFees ? { shapeFees: prior.shapeFees, shaped: prior.shaped } : {}) } : {}),
       ...extra })
@@ -2095,6 +2107,11 @@ export function createEngine (deps) {
         drop(choice, btc)
         rec.shapeFees = String(big(rec.shapeFees) + big(e.fee))
         rec.shaped = (rec.shaped || 0) + 1
+        if (rec.maker) {
+          rec.avoid = [...new Set([...(rec.avoid || []), rec.maker])]
+          const left = madeAgain.get(rec.maker)
+          if (left) { madeAgain.delete(rec.maker); release(rec.maker, left.swap) }
+        }
         log('[user trade] refused after its coin was made; pricing again from it:', rec.id)
         if (rec.shaped >= 2) {
           rec.state = 'returned'; rec.whyKind = null; rec.error = e.message
@@ -2188,6 +2205,12 @@ export function createEngine (deps) {
   // accepted and goes ahead in the same record only at that price or better (repriceWithin); the
   // offer the maker made in its place is taken first when it is there. A cancel that cannot be
   // made yet is asked again at the next advance; one that finds the swap done goes on as done.
+  //
+  // The answer is the maker's word alone. A cancel that had to respend the wallet's coins found
+  // them good, so the offer was gone on the maker's side, and the respend cost the wallet its
+  // margins: that maker prices the trade no more (`rec.avoid`), its offer made in place is let go
+  // of, and the trade goes ahead only on another maker's price, or comes back. A maker can so cost
+  // a trade one respend at most, never one for each of GONE_MOST answers.
   async function advanceGone (rec) {
     const gone = rec.gone
     put(rec)
@@ -2197,12 +2220,22 @@ export function createEngine (deps) {
     try { c = await run('swap_cancel', { swap: rec.swap }) } catch (e) { log('[user trade] swap_cancel:', e && e.message); return put(rec) }
     if (c && c.done) { rec.gone = null; rec.awaiting = false; return put(rec) }
     if (!c || !c.cancelled) {
+      // A cancel at the depth limit submitted a round refresh for the wallet's coins: they were
+      // good, so the offer was gone on the maker's side, and the refresh costs a fee. Leave this
+      // maker out once the cancel finishes, and let go of its replacement offer now.
+      if (c && c.refresh && rec.maker) {
+        rec.avoid = [...new Set([...(rec.avoid || []), rec.maker])]
+        if (gone && gone.offer && gone.offer.swap) { release(rec.maker, gone.offer.swap); rec.gone = { ...gone, offer: null } }
+      }
       // Not known yet whether the coins came back: asked again at the next advance.
       rec.awaiting = !!(c && c.unknown)
       log('[user trade] the acceptance stands for now:', c && (c.note || c.error)); return put(rec)
     }
     rec.awaiting = false
-    if (c.respent && c.respent.length) {
+    const respent = !!(c.respent && c.respent.length)
+    const spentElsewhere = !!(c.spent_elsewhere && c.spent_elsewhere.length)
+    const avoidMaker = respent || !!(c && c.refresh) || !spentElsewhere || !!(rec.avoid && rec.maker && rec.avoid.includes(rec.maker))
+    if (respent) {
       const was = held.filter((x) => c.respent.includes(x.leaf_id)).reduce((n, x) => n + big(x.value), 0n)
       const now2 = ((await run('coins')) || []).filter((x) => x.state === 'live' && !(rec.before || []).includes(x.leaf_id) && x.asset === rec.ticket.payAsset)
       const got = now2.reduce((n, x) => n + big(x.value), 0n)
@@ -2217,7 +2250,11 @@ export function createEngine (deps) {
       if (paidAlready(rec) > 0n) rec.feesPaid = [{ asset: rec.ticket.payAsset, atoms: String(paidAlready(rec)) }]
       return put(rec)
     }
-    if (gone.offer && gone.offer.swap && rec.maker) madeAgain.set(rec.maker, { ...gone.offer, give_asset: rec.ticket.receiveAsset, want_asset: rec.ticket.payAsset })
+    if (avoidMaker && rec.maker) {
+      rec.avoid = [...new Set([...(rec.avoid || []), rec.maker])]
+      if (gone.offer && gone.offer.swap) release(rec.maker, gone.offer.swap)
+      log('[user trade] the cancel found the wallet\'s coins good: priced again without', rec.maker)
+    } else if (gone.offer && gone.offer.swap && rec.maker) madeAgain.set(rec.maker, { ...gone.offer, give_asset: rec.ticket.receiveAsset, want_asset: rec.ticket.payAsset })
     rec.gone = null
     rec.state = 'repricing'; rec.repriceSince = now(); rec.accepted = rec.accepted || rec.ticket
     put(rec)
@@ -2317,7 +2354,9 @@ export function createEngine (deps) {
     // `mostMs` since `since`.
     const stillOut = (x) => x && x.ok && x.choice && x.choice.source === 'bring-in'
     const lateOut = () => { rec.state = 'returned'; rec.whyKind = 'late'; rec.error = 'settling first took too long'; return put(rec) }
-    const ask = (amount) => quoteOnce({ payAsset: t.payAsset, receiveAsset: t.receiveAsset, amount: String(amount) })
+    // Never of a maker whose gone offer cost this trade a respend (advanceGone).
+    const avoid = rec.avoid && rec.avoid.length ? rec.avoid : null
+    const ask = (amount) => quoteOnce({ payAsset: t.payAsset, receiveAsset: t.receiveAsset, amount: String(amount), avoid })
     // Paid with money moved in first, the ticket's figure received is for what is paid less the
     // margin kept for the fees (bringInTicket). That net is what is traded: the trade's own fees,
     // as its quote names them, come out of the margin on top of it, so a better price gives more
@@ -2352,7 +2391,7 @@ export function createEngine (deps) {
     // once more at exactly what the ticket paid.
     if (q.ok && !within(q) && upTo > aIn) {
       drop(q.choice)
-      q = await quoteOnce({ payAsset: t.payAsset, receiveAsset: t.receiveAsset, amount: String(aIn) })
+      q = await quoteOnce({ payAsset: t.payAsset, receiveAsset: t.receiveAsset, amount: String(aIn), avoid })
       if (stillOut(q)) return now() - since <= mostMs ? rec : lateOut()
     }
     // The record as stored now: never written back over a state another follow moved it to.
@@ -2371,6 +2410,12 @@ export function createEngine (deps) {
         const secs = q.wait ? Number(q.wait.usual_in_seconds ?? q.wait.final_in_seconds) : NaN
         rec.repriceAfter = now() + Math.max(REPRICE_AGAIN_MS, Number.isFinite(secs) ? secs * 1000 : 0)
         return put(rec)
+      }
+      // Nobody but the makers it left out prices it: the trade comes back now. Waiting the usual
+      // retry would keep asking a maker whose gone offer already cost a respend.
+      if (avoid && ['not-offered', 'no-firm-offer'].includes(q.why)) {
+        rec.state = 'returned'; rec.whyKind = null; rec.error = 'no other maker priced it after an offer was gone: ' + q.why
+        return back()
       }
       // Nobody offers it this moment: a maker quotes nothing while it reads its coins again after a
       // trade, so within the time given it is asked again at the next advance.

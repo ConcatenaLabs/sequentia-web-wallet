@@ -116,3 +116,18 @@ test('a payment: capped at the ticket\'s fee; failed only when nothing can be in
   ({ btc } = setup({ payErr: gateway, payStatus: { state: 'failed' } }))
   assert.equal((await btc.pay({ invoice: inv })).state, 'failed')
 })
+
+test('a lock bound that is not a positive whole number of blocks is refused before the node is asked', async () => {
+  const inv = withPaymentHash(INV, 'ef'.repeat(32))
+  for (const bad of [0, -3, NaN, 1.5, '58', true, false]) {
+    const { btc, calls } = setup()
+    await assert.rejects(btc.pay({ invoice: inv, maxFeeSats: 1n, maxDelay: bad }), /lock bound/)
+    assert.equal(calls.filter((c) => c[0] === 'pay').length, 0, 'maxDelay=' + String(bad))
+  }
+  const open = setup()
+  assert.equal((await open.btc.pay({ invoice: inv, maxFeeSats: 1n })).state, 'complete')
+  assert.equal(open.calls.find((c) => c[0] === 'pay')[1].maxCltv, undefined)
+  const none = setup()
+  assert.equal((await none.btc.pay({ invoice: inv, maxFeeSats: 1n, maxDelay: null })).state, 'complete')
+  assert.equal(none.calls.find((c) => c[0] === 'pay')[1].maxCltv, undefined)
+})

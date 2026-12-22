@@ -79,8 +79,14 @@ export function clnBitcoinWallet (rpc) {
       if (i && i.status === 'unpaid') await rpc('delinvoice', { label: i.label, status: 'unpaid' }).catch(() => {})
     },
     // Pays an invoice, at most `maxFeeSats` in routing fees and `maxDelay` blocks of lock.
+    // A bound that was passed and is not a positive whole number of blocks is refused before the
+    // node is asked: it is not dropped, which would pay with no lock bound. Omitting it, or passing
+    // null, is a direct send and names no bound.
     // -> { state: 'complete', preimage, fee } | { state: 'pending' } | { state: 'failed', reason }
     async pay ({ invoice, maxFeeSats = 0n, maxDelay }) {
+      if (maxDelay !== undefined && maxDelay !== null && (!Number.isSafeInteger(maxDelay) || maxDelay <= 0)) {
+        throw new Error('refused: the payment\'s lock bound is not a positive whole number of blocks')
+      }
       try {
         const r = await rpc('pay', { bolt11: invoice, maxfee: Number(maxFeeSats) * 1000, ...(maxDelay ? { maxdelay: maxDelay } : {}), retry_for: 60 })
         if (r.status === 'complete') return { state: 'complete', preimage: r.payment_preimage, fee: (msatOf(r.amount_sent_msat) - msatOf(r.amount_msat)) / 1000n }
