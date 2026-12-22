@@ -272,13 +272,19 @@ test('the payer checks the signature, keeps the key it paid, and drops a spent o
 
 test('the page commits a name pin when the payment is confirmed', () => {
   const page = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
-  const pins = page.slice(page.indexOf('function namePins()'));
-  assert.match(pins.slice(0, 800), /JSON\.parse\(raw\)/);
-  assert.doesNotMatch(pins.slice(0, 800), /catch\{ return \{\} \}/);
-  assert.doesNotMatch(pins.slice(0, 800), /catch\(e\)/);
+  const pins = page.slice(page.indexOf('function namePins()'), page.indexOf('function ownNameMark()'));
+  assert.match(pins, /readNamePinStore\(localStorage\.getItem\(k\)\)/);
+  assert.match(pins, /namePinOf\(all\(\), a\)/);
+  assert.match(pins, /storedNamePin\(p\)/);
+  assert.doesNotMatch(pins, /catch/);
+  assert.doesNotMatch(pins, /\|\| null/);
+  assert.doesNotMatch(pins, /return \{\}/);
+  assert.match(page.slice(page.indexOf('function ownNameMark()'), page.indexOf('function initLnAddress()')), /namePinMark\(/);
+  assert.match(page, /id="nameMark"/);
   assert.doesNotMatch(page, /_namePinsPending/);
   const modal = page.slice(page.indexOf('function modalRows('), page.indexOf('function showSent('));
   assert.match(modal, /rows\.pins && rows\.pins\.length/);
+  assert.match(modal, /NAME_WORDS\.firstPay\(p\.address, namePinMark\(p\.key\)\)/);
   assert.match(modal, /namePinClick\(\{ pins: rows\.pins, store: rows\.store \}/);
   assert.match(modal, /\}, true\)/);
   const review = page.slice(page.indexOf("$('btnReview').onclick"), page.indexOf("$('btnReview').onclick") + 12000);

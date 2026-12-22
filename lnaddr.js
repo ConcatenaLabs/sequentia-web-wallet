@@ -28,9 +28,10 @@
 // own. The payer's wallet also keeps the key it paid a name at (`pins`). That key is written when
 // the payment is confirmed, not when the name is looked up, and a code under another key is
 // refused, which catches a service that publishes a key of its own for a name already paid. A
-// store that cannot be read stops the payment. When the stock runs out, the service hands out
-// the most recent code again (`reused`); the payer then pays it without its single-use Sequentia
-// part, at its address or its ark address.
+// store that cannot be read, or that holds a value that is not a key, stops the payment. The first
+// payment shows the key's mark, so it can be checked before anything is sent. When the stock runs
+// out, the service hands out the most recent code again (`reused`); the payer then pays it without
+// its single-use Sequentia part, at its address or its ark address.
 //
 // No DOM: it runs under Node (lnaddr.test.mjs), and tooling/lsp/lnaddr.mjs imports it.
 import { HDKey, mnemonicToSeedSync, schnorr, sha256 } from './btc.js';
@@ -83,6 +84,14 @@ export const NAME_WORDS = Object.freeze({
   unsigned: 'This name gave a receive code its wallet did not sign, so nothing was sent. Ask the recipient for their full code.',
   changed: 'This name now belongs to another wallet than the one you paid before, so nothing was sent. Ask the recipient for their full code.',
   pinsUnreadable: 'The names you have paid could not be read, so nothing was sent.',
+  // A name this wallet has not paid before: the key's first four bytes, so the payer can check
+  // which wallet is behind the name before sending. `yourMark` is what that wallet shows of itself.
+  firstPay: (address, mark) => mark
+    ? `First payment to ${address}. Its mark is ${mark}. Check it with the recipient.`
+    : `First payment to ${address}. Check it with the recipient.`,
+  yourMark: (mark) => /^[0-9a-f]{8}$/.test(String(mark || ''))
+    ? `Your mark is ${mark}. Someone paying you at this name for the first time can check it.`
+    : 'Someone paying you at this name for the first time can check your mark with you.',
   busy: 'Too many lookups from your network. Try again in a minute.',
   newBusy: 'Too many names were made from your network just now. Try again in a few minutes.',
   devLabel: 'Lightning address',
@@ -202,9 +211,10 @@ async function getJson (fetchFn, url, timeoutMs, statusOnError = false) {
 //   another domain: BTC only, over LNURL-pay, an invoice of exactly `msat` (`{ invoice }`).
 // `decode` is bolt11.js's decodeBolt11: the invoice must be for Bitcoin and for the amount asked.
 // `pins` is { get(address) -> key hex | null, set(address, key hex) }, kept by the payer's wallet.
-// A read that throws is a failure: the name is not treated as unpaid. The key is not written here.
+// A read that throws, or a saved value that is not a key, is a failure: the name is not treated
+// as unpaid. The key is not written here.
 // When the name is not pinned yet, the answer carries `pin` ({ address, key }) for the payer to
-// commit once the payment is confirmed (`commitNamePin`).
+// commit once the payment is confirmed (`commitNamePin`). The review shows that key's mark.
 // A code handed out before (`reused`), or whose Sequentia part lapses within PAY_MARGIN_S, comes back
 // without that single-use part: it is paid at its address or its ark address.
 // -> { code, fresh, reused, pin? } | { invoice }, or throws a sentence the page shows.
@@ -221,7 +231,7 @@ export async function resolveLnAddress ({ text, asset, msat = null, domain, base
     if (!/^[0-9a-f]{64}$/.test(pub) || !verifyCode(pub, a.domain, a.name, j)) throw new Error(NAME_WORDS.unsigned);
     let pinned = null;
     if (pins) {
-      try { pinned = pins.get(addr); }
+      try { pinned = readStoredPin(pins.get(addr)); }
       catch { throw new Error(NAME_WORDS.pinsUnreadable); }
     }
     if (pinned && pinned !== pub) throw new Error(NAME_WORDS.changed);
@@ -259,15 +269,49 @@ export async function resolveLnAddress ({ text, asset, msat = null, domain, base
   return { invoice: pr };
 }
 
-// Write the key a confirmed payment went to. A read that throws stops the write. A different key
-// already stored is left as it is. The same key already stored is left as it is. A missing key is
-// written. Safe to call twice for one confirmation.
+// The 32-byte key in hex, spacing and case aside. A blank, a number, or any other value cannot
+// be read.
+export function storedNamePin (value) {
+  if (typeof value !== 'string') throw new Error(NAME_WORDS.pinsUnreadable);
+  const key = value.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(NAME_WORDS.pinsUnreadable);
+  return key;
+}
+// What `pins.get` returns: null or undefined when nothing is stored, otherwise `storedNamePin`.
+export function readStoredPin (value) {
+  if (value == null) return null;
+  return storedNamePin(value);
+}
+// The pin map as the page stores it (one JSON object, address to key). Nothing stored yet is an
+// empty map. JSON that does not read, or that is not an object, cannot be read.
+export function readNamePinStore (raw) {
+  if (raw == null) return {};
+  if (typeof raw !== 'string') throw new Error(NAME_WORDS.pinsUnreadable);
+  let m;
+  try { m = JSON.parse(raw); }
+  catch { throw new Error(NAME_WORDS.pinsUnreadable); }
+  if (!m || typeof m !== 'object' || Array.isArray(m)) throw new Error(NAME_WORDS.pinsUnreadable);
+  return m;
+}
+// The key kept for `address`, or null when that address is not in the map. A value that is present
+// and is not a key throws: the address is not treated as unpaid.
+export function namePinOf (map, address) {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error(NAME_WORDS.pinsUnreadable);
+  if (!Object.prototype.hasOwnProperty.call(map, address)) return null;
+  return storedNamePin(map[address]);
+}
+// The first four bytes of a name's key, in hex. A first payment shows it before anything is sent.
+export function namePinMark (key) { return storedNamePin(key).slice(0, 8); }
+
+// Write the key a confirmed payment went to. A read that throws, or a saved value that is not a
+// key, stops the write. A different key already stored is left as it is. The same key already
+// stored is left as it is. A missing key is written. Safe to call twice for one confirmation.
 export function commitNamePin (pins, pin) {
   if (!pins || !pin || !pin.address || !pin.key) return;
   const addr = String(pin.address);
-  const key = String(pin.key).toLowerCase();
+  const key = storedNamePin(pin.key);
   let pinned;
-  try { pinned = pins.get(addr); }
+  try { pinned = readStoredPin(pins.get(addr)); }
   catch { throw new Error(NAME_WORDS.pinsUnreadable); }
   if (pinned && pinned !== key) throw new Error(NAME_WORDS.changed);
   if (pinned === key) return;
