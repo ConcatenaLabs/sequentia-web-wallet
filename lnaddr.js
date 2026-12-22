@@ -274,6 +274,28 @@ export function commitNamePin (pins, pin) {
   pins.set(addr, key);
 }
 
+// Store every pin of the payment about to be signed, on the store the lookup used.
+// No pin: nothing is written. A store that cannot be read, or a key another
+// confirmation already stored, throws, and no later pin is written.
+export function commitPaymentPins (hold) {
+  if (!hold || !hold.pins || !hold.pins.length) return
+  if (!hold.store || typeof hold.store.get !== 'function') throw new Error(NAME_WORDS.pinsUnreadable)
+  for (const p of hold.pins) commitNamePin(hold.store, p)
+}
+
+// The confirm click. The pins are stored before the payment is signed or sent.
+// A failure stops that click and is shown; the payment does not go on.
+export function namePinClick (hold, ev, show) {
+  try { commitPaymentPins(hold) }
+  catch (e) {
+    if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation()
+    if (ev && ev.preventDefault) ev.preventDefault()
+    if (show) show(e && e.message ? e.message : String(e))
+    return false
+  }
+  return true
+}
+
 // The page's side: registering and releasing its name, and while it holds one, the link that
 // answers the service's requests.
 //   base       the service's root (window.SEQ_LSP_URL)

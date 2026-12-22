@@ -66,10 +66,10 @@ test('every payment out of the Ark shows its fee line, "No fees" when there is n
 
 test('asking for more than can go once the fee is out, the review offers the most', () => {
   // Before: the channel side would cover it, but not with the fee: the review is for the most.
-  assert.match(fn('treeSendReview'), /const most = closing\.most;\s+if\(most != null && most > 0n && most < atoms\) return treeSendReview\(\{\.\.\.r, amtS: fmtAtoms\(most, m0\.precision\|\|0\)\}, onDone, DEFAULT_WORDS\.feeOutOfAll\(m0\.ticker\)\);/);
+  assert.match(fn('treeSendReview'), /const most = closing\.most;\s+if\(most != null && most > 0n && most < atoms\) return treeSendReview\(\{\.\.\.r, amtS: fmtAtoms\(most, m0\.precision\|\|0\)\}, onDone, DEFAULT_WORDS\.feeOutOfAll\(m0\.ticker\), hold\);/);
   // After: refused for want of the fee, Send becomes "Send <most>", reviewed again.
   assert.match(fn('treeSendReview'), /ok\.textContent = DEFAULT_WORDS\.sendInstead\(less, m0\.ticker\);/);
-  assert.match(fn('treeSendReview'), /await treeSendReview\(\{\.\.\.r, amtS: less\}, onDone, DEFAULT_WORDS\.feeOutOfAll\(m0\.ticker\)\); m\.remove\(\);/);
+  assert.match(fn('treeSendReview'), /await treeSendReview\(\{\.\.\.r, amtS: less\}, onDone, DEFAULT_WORDS\.feeOutOfAll\(m0\.ticker\), hold\); m\.remove\(\);/);
   assert.equal(DEFAULT_WORDS.sendInstead('0.30502601', 'EURX'), 'Send 0.30502601 EURX');
   // Never "It arrives in seconds." beside "takes about a minute".
   assert.match(fn('treeSendReview'), /say\(bring \? DEFAULT_WORDS\.bringIn\(bringM\) : settling \? settleAhead\(\) : freeing \? waitLine : DEFAULT_WORDS\.sendLine\);/);

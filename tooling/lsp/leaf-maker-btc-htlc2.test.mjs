@@ -107,15 +107,28 @@ test('a lock request not for the swap is refused, and nothing is locked', async 
   assert.equal(lockRequestRefusal(request(), { hash: HASH, give_asset: X, give: '50000' }), null)
 })
 
-test('a normal lock timeout is inside the desk bound and a far one is refused', () => {
+test('a wallet lock at 36 or 48 hours is inside the desk bound and a multi-day one is refused', () => {
   const now = Math.floor(Date.now() / 1000)
-  const info = (exit) => ({ tip: { median_time: now }, exit_delay_units: exit, server_info: { locks: { unroll_seconds: 3600, max_seconds: 14 * 86400 } } })
+  // An exit delay is 512-second units. 36 hours is 254 of them, 48 hours is 338.
+  const units = (hours) => Math.ceil(hours * 3600 / 512)
+  const info = (exit, median = now) => ({ tip: { median_time: median }, exit_delay_units: exit, server_info: { locks: { unroll_seconds: 3600, max_seconds: 14 * 86400 } } })
   const latest = latestLockMinTimeout(now)
   const swap = { hash: HASH, give_asset: X, give: '50000' }
+  assert.equal(units(36), 254)
+  assert.equal(units(48), 338)
   assert.ok(lockMinTimeout(info(2), needSeconds(18), now) <= latest)
-  assert.equal(lockMinTimeout(info(36), needSeconds(60), now), latest)
+  for (const hours of [36, 48]) {
+    const t = lockMinTimeout(info(units(hours)), needSeconds(18), now)
+    assert.ok(t != null && t <= latest, `${hours}h`)
+    assert.equal(lockRequestRefusal(request({ min_timeout: t }), swap, now), null, `${hours}h`)
+  }
+  // The chain's median two hours ahead of the desk, the longest exit, the default route and unroll.
+  const skewed = lockMinTimeout(info(units(48), now + 2 * 3600), needSeconds(18), now)
+  assert.ok(skewed != null && skewed <= latest)
+  assert.equal(lockRequestRefusal(request({ min_timeout: skewed }), swap, now), null)
   assert.equal(lockRequestRefusal(request({ min_timeout: latest }), swap, now), null)
   assert.match(lockRequestRefusal(request({ min_timeout: latest + 1 }), swap, now), /hold the coins/)
+  for (const days of [7, 14]) assert.match(lockRequestRefusal(request({ min_timeout: now + days * 86400 }), swap, now), /hold the coins/)
   assert.match(lockRequestRefusal(request({ min_timeout: 1800000000 }), swap, now), /hold the coins/)
 })
 

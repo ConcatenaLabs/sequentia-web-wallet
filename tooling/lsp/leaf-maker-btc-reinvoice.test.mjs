@@ -29,7 +29,11 @@ function fakeNode (calls, state) {
         result = { bolt11: state.inv.bolt11, payment_hash: hash, expires_at: state.inv.expires_at }
       }
       if (req.method === 'decode') result = { valid: true, amount_msat: state.inv.sats * 1000, payment_hash: state.inv.hash, created_at: state.inv.expires_at - 3600, expiry: 3600, min_final_cltv_expiry: 18 }
-      if (req.method === 'listinvoices') result = { invoices: [{ label: 'l' + state.n, status: state.paid ? 'paid' : 'expired' }] }
+      if (req.method === 'listinvoices') {
+        if (state.onList) state.onList()
+        result = { invoices: [{ label: 'l' + state.n, status: state.paid ? 'paid' : 'expired' }] }
+      }
+      if (req.method === 'delinvoice' && state.onDrop) state.onDrop()
       c.end(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }))
     })
   })
@@ -78,4 +82,66 @@ test('a locked swap whose invoice runs out is given a new one under the same has
     assert.equal(desk.swaps.get(f.swap).invoice_btc, held)
     assert.equal(calls.filter(([m]) => m === 'invoice').length, minted)
   } finally { n.close(); fs.rmSync(store, { recursive: true, force: true }) }
+})
+
+// A clock the reissue reads, so a test can move it while the node's status call is in flight.
+async function openDesk (state, now) {
+  const calls = []
+  const n = await fakeNode(calls, state)
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'btcdesk-reinv-store-'))
+  const cmd = async (name) => {
+    if (name === 'lightning_pay_quote') return { payment_hash: state.inv.hash, asset: X, amount: '50000' }
+    if (name === 'lightning_pay') return { ok: true }
+    if (name === 'lightning_payments' || name === 'lightning_receives') return {}
+    if (name === 'locks') return []
+    throw new Error('no operator here')
+  }
+  const cfg = { store_dir: store, offer_ttl_seconds: 300, btc: { rpc: n.sock, keep_sats: '20000', pairs: [{ give: X, want: 'BTC', rate_num: '1', rate_den: '1', min_give: '1000' }] } }
+  const desk = await btcDesk({ cfg, cmd, log: () => {}, liveRates: () => new Map(), ...(now ? { now } : {}) })
+  const [code, f] = await desk.route('POST', '/v1/btc/firm', { give_asset: X, want_asset: 'BTC', give: '50000' }, async () => new Map([[X, 10_000_000n]]), '0')
+  assert.equal(code, 200, JSON.stringify(f))
+  assert.equal((await desk.route('POST', '/v1/btc/lock', { swap: f.swap, invoice: 'lnsqt-wallet' }))[1].state, 'locked')
+  return { calls, desk, close: () => { n.close(); fs.rmSync(store, { recursive: true, force: true }) } }
+}
+
+test('a reissue whose deadline passes during the invoice status check mints nothing', async () => {
+  const state = { n: 0, short: true }
+  let clock = Date.now()
+  const { calls, desk, close } = await openDesk(state, () => clock)
+  try {
+    const life = 4 * 3600
+    const s = desk.swaps.get([...desk.swaps.keys()][0])
+    s.at = clock - (life - 5) * 1000
+    state.inv.expires_at = Math.floor(clock / 1000) + 120
+    const held = s.invoice_btc
+    const minted = calls.filter(([m]) => m === 'invoice').length
+    state.onList = () => { clock += 30_000; state.onList = null }
+    const [code, r] = await desk.route('POST', '/v1/btc/invoice', { swap: s.swap })
+    assert.equal(code, 200, JSON.stringify(r))
+    assert.equal(r.invoice, held)
+    assert.equal(s.invoice_btc, held)
+    assert.equal(calls.filter(([m]) => m === 'invoice').length, minted)
+    assert.equal(calls.filter(([m]) => m === 'delinvoice').length, 0)
+  } finally { close() }
+})
+
+test('a reissue whose deadline passes while the old invoice is dropped mints nothing', async () => {
+  const state = { n: 0, short: true }
+  let clock = Date.now()
+  const { calls, desk, close } = await openDesk(state, () => clock)
+  try {
+    const life = 4 * 3600
+    const s = desk.swaps.get([...desk.swaps.keys()][0])
+    s.at = clock - (life - 60) * 1000
+    state.inv.expires_at = Math.floor(clock / 1000) + 100
+    const held = s.invoice_btc
+    const minted = calls.filter(([m]) => m === 'invoice').length
+    state.onDrop = () => { clock += 120_000; state.onDrop = null }
+    const [code, r] = await desk.route('POST', '/v1/btc/invoice', { swap: s.swap })
+    assert.equal(code, 409, JSON.stringify(r))
+    assert.match(r.error, /no longer held/)
+    assert.equal(s.invoice_btc, held)
+    assert.equal(calls.filter(([m]) => m === 'invoice').length, minted)
+    assert.ok(calls.some(([m]) => m === 'delinvoice'))
+  } finally { close() }
 })

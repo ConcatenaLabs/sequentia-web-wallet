@@ -2,8 +2,9 @@
 // the list: one stays until it is taken, released or swept, because its coins stay held.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
-import { firmReservationRefusal, checkConfig } from './leaf-maker.mjs'
+import { firmReservationRefusal, checkConfig, firmOfferResponse } from './leaf-maker.mjs'
 
 const offer = (source) => ({ give_asset: 'aa'.repeat(32), give: 1n, source })
 
@@ -35,9 +36,46 @@ test('the firm route counts before it holds coins, and the header names the caps
   const src = readFileSync(new URL('./leaf-maker.mjs', import.meta.url), 'utf8')
   assert.match(src.slice(0, src.indexOf('import ')), /"max_open_firm_per_source"/)
   assert.match(src.slice(0, src.indexOf('import ')), /"max_open_firm_total"/)
-  const firm = src.slice(src.indexOf("if (p === '/v1/firm') return admitFirm"))
-  assert.match(firm.slice(0, 600), /firmReservationRefusal\(firm\.values\(\), src, cfg\)/)
-  assert.match(firm.slice(0, 1200), /source: src/)
+  const firm = src.slice(src.indexOf("if (p === '/v1/firm') return await firmOfferResponse"))
+  assert.match(firm.slice(0, 800), /firmReservationRefusal\(firm\.values\(\), src, cfg\)/)
+  assert.match(firm.slice(0, 1400), /source: src/)
+  const gate = src.slice(src.indexOf('export async function firmOfferResponse'))
+  assert.match(gate.slice(0, 300), /return await admit\(work\)/)
   const stopped = src.slice(src.indexOf("if (p === '/v1/firm' || p === '/v1/btc/firm') {"))
   assert.match(stopped.slice(0, 300), /if \(stopped\) return send\(res, 503, \{ error: stopped, stopped: true \}\)/)
+})
+
+test('a firm offer whose terms or swap_offer reject is an HTTP error, not an unhandled rejection', async () => {
+  const crashes = []
+  const onCrash = (e) => crashes.push(e)
+  process.on('unhandledRejection', onCrash)
+  const admit = async (fn) => fn()
+  try {
+    for (const [kind, message] of [['firmTerms', 'the terms could not be read'], ['swap_offer', 'the offer could not be made']]) {
+      const err = Object.assign(new Error(message), { kind })
+      const out = await firmOfferResponse(admit, async () => { throw err }, (e) => ({ code: 409, error: e.message, kind: e.kind || null }))
+      assert.equal(out.code, 409)
+      assert.equal(out.error, message)
+      assert.equal(out.kind, kind)
+    }
+    const err = Object.assign(new Error('swap_offer refused the coins'), { kind: 'swap_offer' })
+    const srv = createServer(async (req, res) => {
+      try {
+        return await firmOfferResponse(admit, async () => { throw err }, (e) => { throw e })
+      } catch (e) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: e.message, kind: e.kind || null }))
+      }
+    })
+    await new Promise((ok) => srv.listen(0, '127.0.0.1', ok))
+    try {
+      const r = await fetch(`http://127.0.0.1:${srv.address().port}/v1/firm`, { method: 'POST', body: '{}' })
+      const j = await r.json()
+      assert.equal(r.status, 409)
+      assert.equal(j.error, err.message)
+      assert.equal(j.kind, 'swap_offer')
+    } finally { await new Promise((ok) => srv.close(ok)) }
+    await new Promise((ok) => setImmediate(ok))
+    assert.deepEqual(crashes, [])
+  } finally { process.off('unhandledRejection', onCrash) }
 })

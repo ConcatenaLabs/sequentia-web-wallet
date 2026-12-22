@@ -1391,6 +1391,16 @@ export function goneAnswer (swap, e, again) {
     code: (e && e.code) || null, whose: (e && e.whose) || null, coin: (e && e.coin) || null, ...(again ? { offer: again } : {}) }
 }
 
+// Admit one firm offer (`admit` runs `work` by itself). A rejection from the terms or from
+// swap_offer is `fail`'s answer, the HTTP error, not a rejection left for the process.
+export async function firmOfferResponse (admit, work, fail) {
+  try {
+    return await admit(work)
+  } catch (e) {
+    return fail(e)
+  }
+}
+
 async function main () {
   const cfgPath = arg('--config')
   if (!cfgPath) { console.error('usage: leaf-maker.mjs --config maker.json [--init]'); process.exit(2) }
@@ -2062,7 +2072,7 @@ async function main () {
         const r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0, requestSource(req))
         if (r) { if (p === '/v1/btc/paid') tick(); return send(res, r[0], r[1]) }
       }
-      if (p === '/v1/firm') return admitFirm(async () => {
+      if (p === '/v1/firm') return await firmOfferResponse(admitFirm, async () => {
         const asked = Date.now()
         const src = requestSource(req)
         const cap = firmReservationRefusal(firm.values(), src, cfg)
@@ -2080,7 +2090,7 @@ async function main () {
         log('firm', o.swap.slice(0, 12), 'gives', String(give), pair.give.slice(0, 8), 'for', String(want), pair.want.slice(0, 8),
           'in', Date.now() - asked, 'ms')
         return send(res, 200, { swap: o.swap, offer: o.offer, give: String(give), want: String(want), expires_at: Math.floor(expires / 1000) })
-      })
+      }, (e) => { throw e })
       if (p === '/v1/accept') {
         const id = String(b.swap)
         completing.set(id, (completing.get(id) || 0) + 1)
