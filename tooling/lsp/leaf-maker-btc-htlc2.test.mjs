@@ -7,7 +7,8 @@ import net from 'node:net'
 import os from 'node:os'
 import fs from 'node:fs'
 import path from 'node:path'
-import { btcDesk, lockRequestRefusal, operatorLocks, LOCK_SPARE_SECONDS } from './leaf-maker-btc.mjs'
+import { btcDesk, lockRequestRefusal, latestLockMinTimeout, operatorLocks, LOCK_SPARE_SECONDS } from './leaf-maker-btc.mjs'
+import { lockMinTimeout, needSeconds } from '../../user-trade-btc.js'
 
 const HASH = 'ab'.repeat(32)
 const PRE = 'cd'.repeat(32)
@@ -29,7 +30,7 @@ function fakeNode (st) {
   })
   return new Promise((ok) => srv.listen(sock, () => ok({ sock, dir, close: () => srv.close() })))
 }
-const request = (over = {}) => ({ kind: 'arca-lock-request', payment_hash: HASH, asset: X, value: '50000', min_timeout: 1800000000, owner: 'k', ...over })
+const request = (over = {}) => ({ kind: 'arca-lock-request', payment_hash: HASH, asset: X, value: '50000', min_timeout: Math.floor(Date.now() / 1000) + 3600, owner: 'k', ...over })
 
 async function desk (st, { info = { templates: { list: ['htlc-1', 'htlc-2'] } }, htlc2 } = {}) {
   st.info = info
@@ -80,10 +81,11 @@ test('the firm answer offers a lock straight to the wallet only while the operat
 test('a lock request locks straight to the wallet, an hour past its earliest timeout, and nothing goes through the operator', async () => {
   const st = fresh(); const { d, f, done } = await desk(st)
   try {
-    const [code, r] = await d.route('POST', '/v1/btc/lock', { swap: f.swap, invoice: 'lnsqrt-x', lock: request() })
+    const req = request()
+    const [code, r] = await d.route('POST', '/v1/btc/lock', { swap: f.swap, invoice: 'lnsqrt-x', lock: req })
     assert.equal(code, 200); assert.equal(r.state, 'locked'); assert.equal(r.leg, 'htlc-2')
     const lt = st.calls.find(([n]) => n === 'lock_to')
-    assert.equal(lt[1].timeout, 1800000000 + LOCK_SPARE_SECONDS)
+    assert.equal(lt[1].timeout, req.min_timeout + LOCK_SPARE_SECONDS)
     assert.equal(lt[1].request.payment_hash, HASH)
     assert.ok(!st.paidThrough, 'the receive through the operator is not paid')
     assert.deepEqual(st.onPaid.inputs, ['c1'], 'the coins the lock spent leave the book')
@@ -94,7 +96,7 @@ test('a lock request locks straight to the wallet, an hour past its earliest tim
 })
 
 test('a lock request not for the swap is refused, and nothing is locked', async () => {
-  for (const bad of [request({ payment_hash: 'ee'.repeat(32) }), request({ value: '49999' }), request({ asset: 'bb'.repeat(32) }), request({ min_timeout: undefined }), { kind: 'other' }]) {
+  for (const bad of [request({ payment_hash: 'ee'.repeat(32) }), request({ value: '49999' }), request({ asset: 'bb'.repeat(32) }), request({ min_timeout: undefined }), request({ min_timeout: 1800000000 }), request({ min_timeout: Math.floor(Date.now() / 1000) + 14 * 86400 }), { kind: 'other' }]) {
     const st = fresh(); const { d, f, done } = await desk(st)
     try {
       const [code] = await d.route('POST', '/v1/btc/lock', { swap: f.swap, invoice: 'lnsqrt-x', lock: bad })
@@ -103,6 +105,18 @@ test('a lock request not for the swap is refused, and nothing is locked', async 
     } finally { done() }
   }
   assert.equal(lockRequestRefusal(request(), { hash: HASH, give_asset: X, give: '50000' }), null)
+})
+
+test('a normal lock timeout is inside the desk bound and a far one is refused', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const info = (exit) => ({ tip: { median_time: now }, exit_delay_units: exit, server_info: { locks: { unroll_seconds: 3600, max_seconds: 14 * 86400 } } })
+  const latest = latestLockMinTimeout(now)
+  const swap = { hash: HASH, give_asset: X, give: '50000' }
+  assert.ok(lockMinTimeout(info(2), needSeconds(18), now) <= latest)
+  assert.equal(lockMinTimeout(info(36), needSeconds(60), now), latest)
+  assert.equal(lockRequestRefusal(request({ min_timeout: latest }), swap, now), null)
+  assert.match(lockRequestRefusal(request({ min_timeout: latest + 1 }), swap, now), /hold the coins/)
+  assert.match(lockRequestRefusal(request({ min_timeout: 1800000000 }), swap, now), /hold the coins/)
 })
 
 test('a lock the library refused before signing falls back to the receive through the operator', async () => {

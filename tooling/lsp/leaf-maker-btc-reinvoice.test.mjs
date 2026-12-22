@@ -67,5 +67,15 @@ test('a locked swap whose invoice runs out is given a new one under the same has
     // An invoice with time to run is answered as it is.
     const [, r3] = await desk.route('POST', '/v1/btc/invoice', { swap: f.swap })
     assert.equal(r3.invoice, 'lntb1inv2')
+    // Past one invoice lifetime from the offer, a run-out invoice is not minted again.
+    const held = desk.swaps.get(f.swap).invoice_btc
+    desk.swaps.get(f.swap).at = Date.now() - (4 * 3600 + 5) * 1000
+    state.inv.expires_at = Math.floor(Date.now() / 1000) + 60
+    const minted = calls.filter(([m]) => m === 'invoice').length
+    const [c4, r4] = await desk.route('POST', '/v1/btc/invoice', { swap: f.swap })
+    assert.equal(c4, 409)
+    assert.match(r4.error, /no longer held/)
+    assert.equal(desk.swaps.get(f.swap).invoice_btc, held)
+    assert.equal(calls.filter(([m]) => m === 'invoice').length, minted)
   } finally { n.close(); fs.rmSync(store, { recursive: true, force: true }) }
 })

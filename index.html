@@ -1898,7 +1898,7 @@ import { chainOf } from './covenant-fill-host.js';
 import { initCoinJoin, setCoinjoinBase, status as cjStatusApi, availableLanes, mix as cjMix, mixBitcoin as cjMixBtc } from './coinjoin.js';
 import { takeMarketWalk } from './swap.js';
 import { decodeBolt11 } from './bolt11.js';
-import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
+import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, commitNamePin, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
 import { lnHistoryRows, swapLine as lnSwapLine, railLine as lnRailLine, plainLine as lnPlainLine } from './ln-history.js';
 import { displayPair } from './swap.js';
 import { esc, multiTxTrades, lnTradeHistory, initSwap, renderSwap, scanLostOrders, resumeCrossMakers, resumeCovenantOrders, resumePegIns, resumePegOuts, resumeMixedSwap, resumeSell, resumeBuy, resumeBridged, resumeSubswap, hasBuyInFlight, hasBridgeInFlight, hasSubswapInFlight, companionWollet, applyCompanionUpdate, resetCompanion, setConfidentialReceive, confidentialReceive, logTrade, partitionHidden, setAssetHidden, isAssetHidden, walletTag as swapWalletTag } from './swap.js';
@@ -5480,11 +5480,20 @@ function initBtcArk(){
 let lnAddr = null, _nameKey = null, _nameEditing = false, _nameBusy = false;
 const LNADDR_MIN_SAT = 1000n, LNADDR_MAX_SAT = 1_000_000n;
 function lnaddrDomain(){ return String(window.SEQ_LNADDR_DOMAIN || '').toLowerCase(); }
-// The key each payment name was first paid at, per wallet: a code under another key is refused.
+// The key each payment name was paid at, per wallet, written when that payment is confirmed.
+// A store that cannot be read throws: a lookup then sends nothing, rather than treating the name
+// as one this wallet has never paid.
+let _namePinsPending = null, _namePinGen = 0;
 function namePins(){
   const k='swk.lnaddr.pins.'+walletTag();
-  const all=()=>{ try{ return JSON.parse(localStorage.getItem(k)||'{}')||{}; }catch{ return {}; } };
-  return { get: (a)=> all()[a] || null, set: (a, p)=>{ try{ const m=all(); m[a]=p; localStorage.setItem(k, JSON.stringify(m)); }catch{} } };
+  const all=()=>{
+    const raw=localStorage.getItem(k);
+    if(raw==null || raw==='') return {};
+    const m=JSON.parse(raw);
+    if(!m || typeof m!=='object' || Array.isArray(m)) throw new Error('The names you have paid could not be read.');
+    return m;
+  };
+  return { get: (a)=> all()[a] || null, set: (a, p)=>{ try{ const m=all(); m[a]=p; localStorage.setItem(k, JSON.stringify(m)); }catch(e){ console.warn('[lnaddr] pin:', e?.message??e); } } };
 }
 function initLnAddress(){
   if(lnAddr || !lnaddrDomain() || !window.SEQ_LSP_URL || !bip39Phrase()) return;
@@ -10629,6 +10638,14 @@ function modalRows(rows){
   const st=el('div','status'); act.appendChild(ok); act.appendChild(no); c.appendChild(act); c.appendChild(st);
   m.appendChild(c); document.body.appendChild(m);
   no.onclick=()=>m.remove();
+  // A payment name looked up for this review: its key is kept when Confirm is pressed, and not
+  // when the review is cancelled. The listener is registered before the caller sets onclick, so
+  // it runs first.
+  const held=_namePinsPending; _namePinsPending=null;
+  const pins=held && held.list && held.list.length ? held.list : null;
+  if(pins) ok.addEventListener('click', ()=>{
+    for(const p of pins){ try{ commitNamePin(namePins(), p); }catch(e){ console.warn('[lnaddr] pin:', e?.message??e); } }
+  }, true);
   return {m, ok, st};
 }
 // What a person sees once the network has accepted their transaction: a green check, the same
@@ -11682,6 +11699,7 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
   // Say at once that the click landed: the build below is synchronous wasm and can hold the page.
   const btn=$('btnReview'), label=btn.textContent;
   btn.disabled=true; btn.textContent=_spendsPending ? 'Recording your previous payment…' : 'Preparing…';
+  let pinGen=0;
   try{
     await afterRecordedSpends();
     btn.textContent='Preparing…';
@@ -11689,13 +11707,17 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
     const rows=collectRows();
     // A payment name (lnaddr.js): one of SEQ_LNADDR_DOMAIN is paid at the receive code its wallet
     // gives now, any asset; another service's is paid in BTC at the invoice it makes for the amount.
+    const keptPins=[];
     for(const r of rows){
       if(!parseLnAddress(r.addr)) continue;
       let atoms=null; try{ atoms=parseAtoms(r.amtS, r.asset==='BTC' ? 8 : sendPrecision(r.asset)); }catch{}
       const x = await resolveLnAddress({ text: r.addr, asset: r.asset, msat: r.asset==='BTC' && atoms>0n ? atoms*1000n : null,
         domain: lnaddrDomain(), base: window.SEQ_LSP_URL, decode: decodeBolt11, pins: namePins() });
+      if(x.pin) keptPins.push(x.pin);
       r.addr = x.code || x.invoice;
     }
+    pinGen=++_namePinGen;
+    _namePinsPending=keptPins.length ? { gen: pinGen, list: keptPins } : null;
     // A receive code (pay-code.js) is paid the way that fits what is sent: an asset at its
     // Sequentia part when the tree takes it, BTC at its Ark part when the Bitcoin ark pays it,
     // and anything else at its address.
@@ -11824,7 +11846,7 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       const plain = one ? { amt: fmtAmount(one.reduce((n,r)=>n+r.atoms, 0n), assetMeta(one[0].hex).precision||0), ticker: assetMeta(one[0].hex).ticker } : null;
       await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, faHex, {rows:reviewRows, feeAssetHex:faHex, extra:[...maxAgain, ...byAddressNote(false), ...seen], plain});
     }
-  }catch(e){ $('sendErr').textContent=plainErr(e); }
+  }catch(e){ if(_namePinsPending && _namePinsPending.gen===pinGen) _namePinsPending=null; $('sendErr').textContent=plainErr(e); }
   finally{ btn.disabled=false; btn.textContent=label; } };
 
 // With the name shown, Copy gives the name in lower case, as the QR code holds it.
