@@ -9,6 +9,7 @@ import { needSeconds, PAY_SETTLE_MS } from './user-trade-btc.js'
 import { mountBtcArk, arkConfig } from './btc-ark.js'
 import { decodeBolt11 } from './bolt11.js'
 import { hostedBtcLightning } from './btc-lightning.js'
+import { clnBitcoinWallet } from './tooling/cln-rpc.mjs'
 import { payStatusOf } from './tooling/lsp/pay-final.mjs'
 
 const X = 'aa'.repeat(32)
@@ -21,6 +22,7 @@ function standIn () {
   const s = { locks: [], places: { instant_limit: null }, info: { tip: { median_time: 1800000000 }, exit_delay_units: 2, server_info: { templates: { list: ['htlc-1', 'htlc-2'] }, locks: { unroll_seconds: 3600, max_seconds: 14 * 86400 }, fills: { round_interval_seconds: 60, block_seconds: 60 } } }, calls: [], posts: [], coins: [{ leaf_id: 'c1', asset: X, value: '1000000', state: 'live', expiry: 1790000000 }], receives: {}, pays: {}, ready: false,
     btcPaid: [], invoices: {}, parts: [] }
   const mem = new Map()
+  s.mem = mem
   s.store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) }
   s.lib = {
     command (cmd, a) {
@@ -127,6 +129,8 @@ async function bought (s, extra = {}, amount = '50000') {
 // A worker answering as bark-wasm does (bark-wasm/src/command.rs): `pay` with `wait` answers only once
 // the payment is done, `none` when Bark failed it back and dropped it; `pay_status` reads `pending`
 // while Bark holds one, `none` once it holds none. `bark.next`: what the next payment does.
+const SEND_DELTA = 258
+
 function barkWorker (bark) {
   const w = {
     onmessage: null,
@@ -135,9 +139,9 @@ function barkWorker (bark) {
       try {
         if (op !== 'open') {
           const c = args.command
-          if (c === 'info') value = { network: 'testnet4', min_board_sat: '10000', max_vtxo_sat: '5000000', max_route_delay: 218 }
+          if (c === 'info') value = { network: 'testnet4', min_board_sat: '10000', max_vtxo_sat: '5000000', vtxo_exit_delta: 72, max_route_delay: 218, htlc_send_expiry_delta: SEND_DELTA }
           else if (c === 'balance') value = { spendable: '500000', total: '500000' }
-          else if (c === 'pay_fee') value = { fee: '125', max_route_delay: 218 }
+          else if (c === 'pay_fee') value = { fee: '125', max_route_delay: 218, htlc_send_expiry_delta: SEND_DELTA }
           else if (c === 'pay') { bark.pays = (bark.pays || 0) + 1; bark.holds = bark.next === 'held'; value = bark.next === 'failed-back' ? { state: 'none' } : bark.next === 'refused' ? { state: 'failed', reason: 'no route' } : bark.next === 'held' ? { state: 'pending' } : { state: 'complete', preimage: P } }
           else if (c === 'pay_status') { if (bark.unreadable) throw new Error('the wallet is busy'); value = bark.holds ? { state: 'pending' } : bark.paid ? { state: 'complete', preimage: P } : { state: 'none' } }
           else value = {}
@@ -159,7 +163,8 @@ async function onArk (bark) {
   arks.push(ark)
   await ark.open()
   s.btc = ark.lightning()
-  s.makerInvoice = LNTB; s.makerWant = '20000'; s.delay = 218
+  // The lock is sized on the send expiry the ark names and the exit after it.
+  s.makerInvoice = LNTB; s.makerWant = '20000'; s.delay = SEND_DELTA + 72
   const b = await bought(s, {}, '30000')
   s.locks[0].state = 'held'; s.lockFinal = true
   return { s, ark, ...b }
@@ -320,3 +325,246 @@ for (const [name, parts] of [['an unknown status', [{ status: 'mystery', created
     assert.equal(node.pays, 1, 'paid once')
   })
 }
+
+test('when payRoute is present, missing, NaN, or non-positive route delay fails closed in firm terms and on invoice renewal', async () => {
+  for (const badRoute of [null, {}, { fee: 2n }, { fee: 2n, delay: NaN }, { fee: 2n, delay: 0 }, { fee: 2n, delay: -5 }, { fee: 2n, delay: 1.5 }, { fee: 2n, delay: true }]) {
+    const s = standIn()
+    s.makerSats = 20000n
+    s.makerInvoice = LNTB; s.makerWant = '20000'
+    s.btc.payRoute = async () => badRoute
+    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc: s.btc, now: () => 1_000_000, sleep: async () => {} })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '30000' })
+    assert.equal(q.ok, false, 'firm quote must fail closed for delay=' + String(badRoute && badRoute.delay))
+    assert.ok(s.posts.some(([p]) => p === 'release'), 'firm offer released on bad route delay')
+  }
+
+  // Also test hostedBtcLightning when lsp.payQuote omits delay (producing delay: NaN).
+  {
+    const s = standIn()
+    const node = { parts: [], afterPay: [], endedAt: 1001, nowS: 2000 }
+    const lsp = { ...hostedLsp(node), payQuote: async () => ({ route_found: true, fee_msat: 1000 }) }
+    s.btc = hostedBtcLightning({ lsp, nodeKey: async () => 'btc:02aa', connect: async () => {}, spendable: async () => 5000000,
+      decode: decodeBolt11, store: s.store, tag: () => 't', now: () => 1_000_000 })
+    s.makerInvoice = LNTB; s.makerWant = '20000'
+    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc: s.btc, now: () => 1_000_000, sleep: async () => {} })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '30000' })
+    assert.equal(q.ok, false, 'hostedBtcLightning without delay must fail closed, never fall back to min_final_cltv')
+  }
+
+  // Invoice renewal (freshInvoice): when the maker's invoice runs out and payRoute on the renewed
+  // invoice returns NaN / missing / <= 0 delay, freshInvoice fails closed and nothing is paid.
+  for (const badDelay of [undefined, NaN, 0, -10]) {
+    const s = standIn()
+    let nowMs = 1_000_000
+    let routeDelay = 52
+    s.makerSats = 20000n; s.delay = 52
+    const origFetch = s.fetchJson
+    s.fetchJson = async (url, init) => {
+      if (url.endsWith('/v1/btc/firm')) {
+        const b = JSON.parse(init.body)
+        return { swap: 's2', lock: ['htlc-2'], invoice: 'lnbcrt-initial', give: b.give, want: '20000', expires_at: 4e9 }
+      }
+      if (url.endsWith('/v1/btc/invoice')) return { swap: 's2', invoice: 'lnbcrt-renewed' }
+      return origFetch(url, init)
+    }
+    s.btc.decode = async (inv) => ({
+      sats: 20000n, payment_hash: H, min_final_cltv: 18,
+      expires_at: inv === 'lnbcrt-initial' && routeDelay === 52 ? Math.floor(nowMs / 1000) + 3600
+        : inv === 'lnbcrt-renewed' ? Math.floor(nowMs / 1000) + 3600 : Math.floor(nowMs / 1000) + 100,
+    })
+    s.btc.payRoute = async () => ({ fee: 2n, delay: routeDelay })
+    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc: s.btc, now: () => nowMs, sleep: async () => {} })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '30000' })
+    assert.ok(q.ok, q.why)
+    await eng.confirm(q.choice, q.ticket)
+    s.locks[0].state = 'held'; s.lockFinal = true
+    // Now the initial invoice is near expiry and the renewed invoice's payRoute answers badDelay.
+    routeDelay = badDelay
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'returned', 'renewed invoice with delay=' + String(badDelay) + ' must fail closed')
+    assert.equal(s.btcPaid.length, 0, 'nothing paid')
+  }
+
+  // A stored purchase record whose routeDelay was corrupted or cleared fails closed at pay time
+  // when payRoute is present, rather than falling back to minFinalCltv (18). The ark's send expiry
+  // in this stand-in is one the wallet allows, so a usable delay would pay; an unusable one must
+  // stop before the wallet's pay is asked.
+  {
+    const bark = { next: 'complete' }
+    const { s, eng } = await onArk(bark)
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(bark.pays, 1, 'a stored positive whole-number delay pays when the send expiry is one the wallet allows')
+    assert.notEqual(r.state, 'returned')
+  }
+  for (const corruptDelay of [0, -5, 'nope', null, true, false, 1.5, undefined]) {
+    const bark = { next: 'complete' }
+    const { s, eng } = await onArk(bark)
+    let payN = 0
+    const orig = s.btc.pay.bind(s.btc)
+    s.btc.pay = async (args) => { payN++; return orig(args) }
+    writeRouteDelay(s, corruptDelay)
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(payN, 0, 'routeDelay=' + String(corruptDelay) + ' must not ask the wallet to pay')
+    assert.equal(bark.pays || 0, 0, 'routeDelay=' + String(corruptDelay) + ' must not pay')
+    assert.equal(r.state, 'returned')
+    assert.equal(s.locks[0].paid, false)
+  }
+})
+
+// The purchase the engine stored, with its route delay replaced. `undefined` clears it.
+function writeRouteDelay (s, delay) {
+  let found = null
+  for (const [k, v] of s.mem) {
+    if (typeof v !== 'string' || !v.startsWith('[')) continue
+    const raw = JSON.parse(v)
+    if (!Array.isArray(raw) || !raw[0] || !raw[0].invoiceBtc) continue
+    found = { k, raw }
+  }
+  assert.ok(found, 'the purchase is stored')
+  found.raw[0].state = 'sent'
+  found.raw[0].sentAt = 1_000_000
+  if (delay === undefined) delete found.raw[0].routeDelay
+  else found.raw[0].routeDelay = delay
+  delete found.raw[0].payCalledAt
+  s.mem.set(found.k, JSON.stringify(found.raw))
+}
+
+test('a stored route delay that is not a positive whole number of blocks pays nothing on the hosted node, even when its quote named a real route', async () => {
+  for (const corruptDelay of [0, -5, NaN, 'nope', null, true, false, 1.5, undefined]) {
+    const s = standIn()
+    const pays = []
+    const lsp = {
+      pay: async (b) => { pays.push(b); return { paid: true, preimage: P } },
+      payStatus: async () => ({ ok: true, state: 'none' }),
+      payQuote: async () => ({ route_found: true, fee_msat: 1001, delay: 52 }),
+    }
+    s.btc = hostedBtcLightning({ lsp, nodeKey: async () => 'btc:02aa', connect: async () => {}, spendable: async () => 5000000,
+      decode: decodeBolt11, store: s.store, tag: () => 't', now: () => 1_000_000 })
+    let payN = 0
+    const orig = s.btc.pay.bind(s.btc)
+    s.btc.pay = async (args) => { payN++; return orig(args) }
+    s.makerInvoice = LNTB; s.makerWant = '20000'; s.delay = 52
+    const { eng } = await bought(s, {}, '30000')
+    s.locks[0].state = 'held'; s.lockFinal = true
+    writeRouteDelay(s, corruptDelay)
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(payN, 0, 'routeDelay=' + String(corruptDelay) + ' must not ask the hosted node to pay')
+    assert.equal(pays.length, 0)
+    assert.equal(r.state, 'returned')
+    assert.equal(s.locks[0].paid, false)
+  }
+  // The adapter itself refuses a bound that is not a positive whole number, before the node is asked.
+  // Omitting the bound, or passing null, is a direct send and still pays.
+  const pays = []
+  const lsp = {
+    pay: async (b) => { pays.push(b); return { paid: true, preimage: P } },
+    payStatus: async () => ({ ok: true, state: 'none' }),
+    payQuote: async () => ({ route_found: true, fee_msat: 1001, delay: 52 }),
+  }
+  const s = standIn()
+  const btc = hostedBtcLightning({ lsp, nodeKey: async () => 'btc:02aa', connect: async () => {}, spendable: async () => 5000000,
+    decode: decodeBolt11, store: s.store, tag: () => 't', now: () => 1_000_000 })
+  for (const bad of [0, -3, NaN, 1.5, '58', true, false]) {
+    pays.length = 0
+    await assert.rejects(btc.pay({ invoice: LNTB, maxFeeSats: 1n, maxDelay: bad }), /lock bound/)
+    assert.equal(pays.length, 0, 'maxDelay=' + String(bad))
+  }
+  pays.length = 0
+  assert.equal((await btc.pay({ invoice: LNTB, maxFeeSats: 1n })).state, 'complete')
+  assert.equal(pays[0].maxCltv, undefined)
+  pays.length = 0
+  assert.equal((await btc.pay({ invoice: LNTB, maxFeeSats: 1n, maxDelay: null })).state, 'complete')
+  assert.equal(pays[0].maxCltv, undefined)
+  pays.length = 0
+  assert.equal((await btc.pay({ invoice: LNTB, maxFeeSats: 1n, maxDelay: 58 })).state, 'complete')
+  assert.equal(pays[0].maxCltv, 58)
+})
+
+test('a stored route delay that is not a positive whole number of blocks pays nothing through core lightning, even when its route named a real delay', async () => {
+  const calls = []
+  const rpc = async (method, params) => {
+    calls.push([method, params])
+    if (method === 'listpeerchannels') return { channels: [{ state: 'CHANNELD_NORMAL', spendable_msat: 5_000_000_000 }] }
+    if (method === 'decode') return { valid: true, amount_msat: 20_000_000, payment_hash: H, created_at: 1_000_000, expiry: 10_000_000, min_final_cltv_expiry: 18, payee: '02' + 'ab'.repeat(32) }
+    if (method === 'getroute') return { route: [{ amount_msat: 20_002_000, delay: 52 }] }
+    if (method === 'listpays') return { pays: [] }
+    if (method === 'pay') return { status: 'complete', payment_preimage: P, amount_sent_msat: 20_002_000, amount_msat: 20_000_000 }
+    return {}
+  }
+  for (const corruptDelay of [0, -5, 'nope', null, true, false, 1.5, undefined]) {
+    calls.length = 0
+    const s = standIn()
+    s.btc = clnBitcoinWallet(rpc)
+    let payN = 0
+    const orig = s.btc.pay.bind(s.btc)
+    s.btc.pay = async (args) => { payN++; return orig(args) }
+    s.makerInvoice = LNTB; s.makerWant = '20000'; s.delay = 52
+    const { eng } = await bought(s, {}, '30000')
+    s.locks[0].state = 'held'; s.lockFinal = true
+    writeRouteDelay(s, corruptDelay)
+    const before = calls.filter((c) => c[0] === 'pay').length
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(payN, 0, 'routeDelay=' + String(corruptDelay) + ' must not ask the node to pay')
+    assert.equal(calls.filter((c) => c[0] === 'pay').length, before)
+    assert.equal(r.state, 'returned')
+    assert.equal(s.locks[0].paid, false)
+  }
+  const btc = clnBitcoinWallet(rpc)
+  for (const bad of [0, -3, NaN, 1.5, '58', true, false]) {
+    const n = calls.length
+    await assert.rejects(btc.pay({ invoice: LNTB, maxFeeSats: 1n, maxDelay: bad }), /lock bound/)
+    assert.equal(calls.length, n, 'maxDelay=' + String(bad) + ' must not ask the node')
+  }
+  const n = calls.length
+  assert.equal((await btc.pay({ invoice: LNTB, maxFeeSats: 1n })).state, 'complete')
+  assert.equal(calls[n][0], 'pay')
+  assert.equal('maxdelay' in calls[n][1], false)
+  const n2 = calls.length
+  assert.equal((await btc.pay({ invoice: LNTB, maxFeeSats: 1n, maxDelay: null })).state, 'complete')
+  assert.equal(calls[n2][0], 'pay')
+  assert.equal('maxdelay' in calls[n2][1], false)
+})
+
+test('on the ark: max_send_expiry bounds send + exit <= maxDelay between pay_fee and pay', async () => {
+  const s = standIn()
+  let quotedDelta = 200, livePayDelta = 258, payAttempts = 0, lastPayArgs = null
+  const w = {
+    onmessage: null,
+    postMessage ({ id, op, args }) {
+      let value, error
+      try {
+        if (op === 'open') value = true
+        else if (args.command === 'info') value = { network: 'testnet4', min_board_sat: '10000', max_vtxo_sat: '5000000', vtxo_exit_delta: 72, max_route_delay: 40, htlc_send_expiry_delta: quotedDelta }
+        else if (args.command === 'balance') value = { spendable: '500000', total: '500000' }
+        else if (args.command === 'pay_fee') value = { fee: '125', max_route_delay: 40, htlc_send_expiry_delta: quotedDelta }
+        else if (args.command === 'pay') {
+          lastPayArgs = args.args
+          // Simulate bark-wasm / worker allow_send_expiry against the live server delta at pay time.
+          if (livePayDelta > args.args.max_send_expiry) {
+            throw new Error(`refused: the wallet's own Ark HTLC coins would stay locked for ${livePayDelta} blocks, more than the ${args.args.max_send_expiry} allowed`)
+          }
+          payAttempts++
+          value = { state: 'complete', preimage: P }
+        } else if (args.command === 'pay_status') value = { state: 'none' }
+        else value = {}
+      } catch (e) { error = { message: e.message } }
+      setTimeout(() => w.onmessage({ data: error ? { id, ok: false, error } : { id, ok: true, value } }), 0)
+    },
+    terminate () {},
+  }
+  const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  arks.push(ark)
+  await ark.open()
+  s.btc = ark.lightning()
+  s.makerInvoice = LNTB; s.makerWant = '20000'; s.delay = 200 + 72
+  const { eng } = await bought(s, {}, '30000')
+  s.locks[0].state = 'held'; s.lockFinal = true
+  // Trade maxDelay is (200 + 72) + 6 = 278, so max_send_expiry must be 278 - 72 = 206 (NOT 288!).
+  // Live delta jumped to 258 (<= 288, > 206), which is refused pre-flight so send + exit (330) never exceeds 278.
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(lastPayArgs.max_delay, 278)
+  assert.equal(lastPayArgs.max_send_expiry, 206)
+  assert.equal(payAttempts, 0, 'refused pre-flight before any coin locked')
+  assert.equal(r.state, 'returned')
+  assert.equal(s.locks[0].paid, false, 'paid mark cleared after pre-flight refusal')
+})

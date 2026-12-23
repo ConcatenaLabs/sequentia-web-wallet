@@ -184,10 +184,11 @@ test('a maker that answers done after the wait: the trade settles, its coins nev
   assert.equal(r.state, 'settled', JSON.stringify(r))
 })
 
+// A respend says the offer was gone on the maker's side: another maker prices the trade again.
 test('a gone offer whose cancel respent the coins: the re-priced trade counts the respend\'s margins in what it paid and in its fees', async () => {
   const s = standIn({ again: 'same', respend: 500n, whose: 'maker' })
   const t = 1_000_000
-  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => t })
   const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
   const rec = await eng.confirm(q.choice, q.ticket)
   assert.equal(rec.gone && rec.gone.whose, 'maker')
@@ -196,7 +197,12 @@ test('a gone offer whose cancel respent the coins: the re-priced trade counts th
   const fees = (r.ticket.fees || []).filter((f) => f.asset === X).reduce((n, f) => n + BigInt(f.atoms), 0n)
   const before = (q.ticket.fees || []).filter((f) => f.asset === X).reduce((n, f) => n + BigInt(f.atoms), 0n)
   assert.equal(fees, before + 500n, 'the fee line counts the respend\'s margins: ' + JSON.stringify(r.ticket.fees))
-  assert.equal(BigInt(r.ticket.amountIn), BigInt(r.accepted.amountIn) + 500n, 'what is paid counts them too, so the fees are included in it')
+  // The other maker's offer is sized afresh, within one received atom's price of what was accepted;
+  // what is paid is that and the respend's margins.
+  assert.deepEqual(r.avoid, [rec.maker], 'the maker whose offer was gone prices it no more')
+  assert.notEqual(r.maker, rec.maker)
+  const own = BigInt(r.ticket.amountIn) - 500n, aIn = BigInt(r.accepted.amountIn), aOut = BigInt(r.accepted.amountOut)
+  assert.ok(own >= aIn && own <= aIn + (aIn + aOut - 1n) / aOut, 'what is paid counts them too, so the fees are included in it: ' + r.ticket.amountIn)
   const done = await eng.advance(eng.records()[0])
   assert.equal(done.state, 'settled', JSON.stringify(done))
 })
@@ -261,7 +267,9 @@ for (const gones of [1, 2]) {
   test(`an undone trade after ${gones} gone offer(s) with respends: its row shows the swap's amount coming back, not the margins`, async () => {
     const s = standIn({ again: 'same', respend: 500n, whose: 'maker', refusals: gones })
     const t = 1_000_000
-    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+    // One maker more than the gone offers: each respend leaves its maker out of the trade.
+    const makers = ['http://m', 'http://n', 'http://p'].slice(0, gones + 1)
+    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => makers, admitted, store: s.store, now: () => t })
     const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
     await eng.confirm(q.choice, q.ticket)
     let r = null
@@ -269,14 +277,17 @@ for (const gones of [1, 2]) {
     assert.equal(r.state, 'settled', JSON.stringify(r))
     assert.equal(r.gave.length, gones)
     assert.equal(r.cancelFees, String(500n * BigInt(gones)))
-    assert.equal(BigInt(r.ticket.amountIn), BigInt(q.ticket.amountIn) + 500n * BigInt(gones), 'the ticket counts every respend once')
+    // Each other maker's offer is sized afresh, within one received atom's price of the ticket.
+    const own = BigInt(r.ticket.amountIn) - 500n * BigInt(gones), aIn = BigInt(q.ticket.amountIn), aOut = BigInt(q.ticket.amountOut)
+    assert.ok(own >= aIn && own <= aIn + (aIn + aOut - 1n) / aOut, 'the ticket counts every respend once: ' + r.ticket.amountIn)
+    assert.equal(r.avoid.length, gones, 'each maker whose offer was gone at a respend is left out')
     // The swap that settled is dead (a rollback of its anchor): the trade is undone.
     s.swaps.get(r.swap).state = 'returning'
     await eng.resume()
     const u = eng.records()[0]
     assert.equal(u.state, 'undone')
     const row = tradeRows([u])[0]
-    assert.deepEqual(row.legs, [{ asset: X, atoms: '-' + q.ticket.amountIn }], 'what comes back is the swap\'s amount')
+    assert.deepEqual(row.legs, [{ asset: X, atoms: '-' + String(own) }], 'what comes back is the swap\'s amount')
   })
 }
 
@@ -315,4 +326,78 @@ test('an acceptance refused before it is signed, its coin spent elsewhere, is pr
   assert.equal(r.state, 'settled', JSON.stringify(r))
   assert.equal([...s.swaps.values()].filter((x) => x.state === 'done').length, 1, 'exactly one swap done')
   assert.equal(tradeStateWord(r), tradeStateWord({ state: 'settled' }))
+})
+
+test('a gone offer whose cancel hits depth_limit (swap_cancel_refresh) avoids that maker and releases its replacement offer', async () => {
+  // Even if the maker claims whose: "taker" and attaches a replacement offer, hitting depth_limit
+  // on swap_cancel proves the taker's coin was live (not spent_elsewhere) and forces a round refresh.
+  for (const makers of [['http://m'], ['http://m', 'http://n']]) {
+    const s = standIn({ again: 'same', whose: 'taker', refusals: 1 })
+    const orig = s.lib.command.bind(s.lib)
+    let cancelCalls = 0
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'swap_cancel') {
+        cancelCalls++
+        if (cancelCalls === 1) {
+          return {
+            swap: a.swap, cancelled: false, acceptance_stands: true,
+            refresh: { participations: [{ participation: 'p-depth', state: 'pending' }] },
+            note: 'the coins signed into the acceptance are at the operator\'s depth limit',
+          }
+        }
+        const sw = s.swaps.get(a.swap); sw.state = 'cancelled'
+        const d = s.coins.find((x) => x.note === 'swap ' + a.swap)
+        d.state = 'spent'
+        s.coins.push({ leaf_id: 'refreshed-coin', asset: X, value: '2999800', state: 'live', kind: 'batch' })
+        // After round refresh completes, swap_cancel answers cancelled: true, freed: [] (no spent_elsewhere!).
+        return { swap: a.swap, cancelled: true, freed: [] }
+      }
+      return orig(cmd, a)
+    }
+    const t = 1_000_000
+    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => makers, admitted, store: s.store, now: () => t })
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+    const rec = await eng.confirm(q.choice, q.ticket)
+    const firstMaker = rec.maker
+    // First advance: swap_cancel returns c.refresh (not cancelled yet), immediately marking firstMaker avoided and releasing gone.offer.
+    let r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'sent')
+    assert.deepEqual(r.avoid, [firstMaker], 'maker avoided as soon as swap_cancel hits depth_limit refresh')
+    assert.ok(s.posts.some(([p, b]) => p === 'release' && b.swap && b.swap !== rec.swap), 'replacement offer released immediately')
+    // Second advance: round refresh completed, swap_cancel answers cancelled: true without spent_elsewhere.
+    r = await eng.advance(eng.records()[0])
+    if (makers.length === 1) {
+      assert.equal(r.state, 'returned', 'comes back at once when no other maker prices it')
+      assert.match(r.error, /no other maker priced it after an offer was gone/)
+      assert.equal(s.posts.filter(([p]) => p === 'accept').length, 1, 'replacement offer never accepted')
+    } else {
+      assert.notEqual(r.maker, firstMaker, 'other maker prices the trade')
+      const done = await eng.advance(eng.records()[0])
+      assert.equal(done.state, 'settled')
+    }
+  }
+})
+
+test('a swap_accept refused with kind "shaped" avoids that maker so a single bad maker cannot drain a second shaping fee', async () => {
+  const s = standIn({ refusals: 0 })
+  const orig = s.lib.command.bind(s.lib)
+  s.lib.command = (cmd, a) => {
+    if (cmd === 'swap_accept') {
+      s.calls.push(cmd)
+      const e = new Error('refused: the wallet paid itself a coin first, which left 792 in margins')
+      e.kind = 'shaped'; e.asset = X; e.fee = '792'
+      throw e
+    }
+    return orig(cmd, a)
+  }
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(rec.state, 'repricing')
+  assert.deepEqual(rec.avoid, ['http://m'])
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(r.state, 'returned')
+  assert.match(r.error, /no other maker priced it after an offer was gone/)
+  assert.deepEqual(r.feesPaid, [{ asset: X, atoms: '792' }], 'only one shaping fee paid, never two')
+  assert.equal(s.calls.filter((c) => c === 'swap_accept').length, 1)
 })

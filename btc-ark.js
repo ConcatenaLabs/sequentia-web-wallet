@@ -13,9 +13,10 @@
 //   - Trading: the BTC desk's hold invoices are paid from the ark (lightning(), the composer's
 //     deps.btc), so a BTC-for-asset trade runs from ark BTC.
 //
-// Nothing here computes a fee, a coin or a verdict: the wallet (btc-ark/worker.js) answers, and
-// this module names the route and shows the answer. It has no DOM, so it runs under Node
-// (btc-ark.test.mjs).
+// Nothing here computes a fee or a coin: the wallet (btc-ark/worker.js) answers, and this module
+// names the route, shows the answer, and holds what the wallet does by itself to the wallet's own
+// ceilings, whatever the ark's server publishes (arkFeeWithin, arkPayHold). It has no DOM, so it
+// runs under Node (btc-ark.test.mjs).
 
 import { readPayCode } from './pay-code.js'
 
@@ -23,6 +24,9 @@ const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 // A positive whole number of sats as a bigint, else null. Never throws.
 const positive = (v) => (typeof v === 'bigint' ? (v > 0n ? v : null)
   : (Number.isSafeInteger(v) || typeof v === 'string') && /^[1-9]\d*$/.test(String(v)) ? BigInt(v) : null)
+// A whole number of sats, zero included, as a bigint, else null. Never throws.
+const whole = (v) => (typeof v === 'bigint' ? (v >= 0n ? v : null)
+  : (Number.isSafeInteger(v) || typeof v === 'string') && /^(0|[1-9]\d*)$/.test(String(v)) ? BigInt(v) : null)
 
 // Every string default mode shows for BTC here, in one place, so the words default mode never
 // says can be checked against all of them (btc-ark.test.mjs; docs/DEFAULT_MODE.md).
@@ -74,6 +78,13 @@ export const BTC_WORDS = Object.freeze({
   exitArrived: (amount, fee) => `${amount} BTC arrived at your Bitcoin address, moved there because the service holding it for instant payments stopped renewing it.` + (fee ? ` Bitcoin network fees: about ${fee} BTC.` : ''),
   exitNeedsFees: (amount, need) => `The service holding ${amount} BTC for instant payments stopped renewing it, and it needs renewing within a day. To move it to your Bitcoin address yourself, first receive about ${need} BTC at your Bitcoin address: it pays the Bitcoin network fees once confirmed.`,
   exitNotWorth: (amount) => `The service holding ${amount} BTC for instant payments stopped renewing it. Moving that out alone would cost more than it holds, so it stays there and is renewed once the service answers again.`,
+  // The ark's server asked more than the wallet pays by itself (arkFeeWithin): to take BTC in from
+  // the address, or to renew what it holds.
+  boardFeeHeld: (amount, fee) => `The service for instant payments asked ${fee} BTC to take in ${amount} BTC, more than the wallet pays by itself, so that BTC stays at your Bitcoin address.`,
+  // A renewal the wallet already paid (read from its own record).
+  renewFeeHeld: (amount, fee) => `The service holding BTC for instant payments charged ${fee} BTC to renew ${amount} BTC, more than the wallet pays by itself, so the wallet no longer renews it. To avoid that fee, send your BTC to your Bitcoin address.`,
+  // A renewal refused before anything was signed or sent: the service asked for the fee, and nothing was charged.
+  renewFeeAsked: (amount, fee) => `The service holding BTC for instant payments asked for ${fee} BTC to renew ${amount} BTC, more than the wallet pays by itself, so the wallet no longer renews it. To avoid that fee, send your BTC to your Bitcoin address.`,
 })
 
 // What default mode says about a coin leaving the Ark alone, from the wallet's answer to
@@ -137,6 +148,91 @@ export const BOARD_MARGIN_SATS = 1_000n
 // testnet4's fee floor for the board's funding (sat/vB).
 export const BOARD_FEERATE = 2
 
+// The most the ark's server is paid for a board or a renewal the wallet makes by itself, whatever
+// fees it publishes: a share of what is boarded or renewed (ARK_FEE_MOST_PPM), never less than
+// ARK_FEE_FLOOR_SATS (a base fee on a small coin) nor more than ARK_FEE_MOST_SATS. The testnet ark
+// charges a board the larger of 330 sat and 100 sat plus 0.1%, and a renewal 150 sat plus 0.8% at
+// most, well inside it.
+export const ARK_FEE_MOST_PPM = 10_000n
+export const ARK_FEE_MOST_BPS = ARK_FEE_MOST_PPM / 100n
+export const ARK_FEE_FLOOR_SATS = 1_000n
+export const ARK_FEE_MOST_SATS = 100_000n
+export const ARK_FEE_LIMIT = Object.freeze({
+  bps: Number(ARK_FEE_MOST_BPS),
+  floor_sats: Number(ARK_FEE_FLOOR_SATS),
+  cap_sats: Number(ARK_FEE_MOST_SATS),
+})
+// The most a board or renewal of `amount` sats may cost: rounded up to a whole sat, matching
+// bark-wasm's `min(cap_sats, max(floor_sats, ceil(amount * bps / 10000)))`. -> sats
+export function arkFeeMost (amount) {
+  const a = whole(amount) ?? 0n
+  const share = (a * ARK_FEE_MOST_BPS + 9_999n) / 10_000n
+  const most = share > ARK_FEE_FLOOR_SATS ? share : ARK_FEE_FLOOR_SATS
+  return most < ARK_FEE_MOST_SATS ? most : ARK_FEE_MOST_SATS
+}
+// Whether `fee` (the server's figure, sats) is one the wallet pays by itself for `amount`: a whole
+// number within arkFeeMost. A fee it cannot read is not.
+export function arkFeeWithin (fee, amount) {
+  const f = whole(fee)
+  return f != null && whole(amount) != null && f <= arkFeeMost(amount)
+}
+
+// The most blocks a payment from the ark may lock the wallet's own coins to its server. The
+// server's HTLC-send expiry delta is read from the fee quote or the ark's info (258 on the testnet
+// ark). The payment is refused when that delta is missing or longer than this, and when the onward
+// route is longer than the delta. Nothing is substituted for a delta the wallet was not given.
+export const ARK_HTLC_SEND_MOST_BLOCKS = 288
+// How long a payment from the ark can keep its preimage from the wallet, in blocks: the wallet's
+// own HTLC to the server (its HTLC-send expiry delta; the onward route, `max_route_delay`, is that
+// less the server's own margin) and the exit delay in which the wallet forces the preimage onto
+// the chain after it. A purchase paid this way sizes the lock of what it buys on this, never on
+// the onward route alone. `info` is the wallet's `info`, `fee` its `pay_fee` answer.
+// -> blocks, or null when the ark's figures allow no payment the wallet can bound.
+export function arkPayHold (info, fee = null) {
+  const exit = Number(info && info.vtxo_exit_delta)
+  if (!Number.isSafeInteger(exit) || exit <= 0) return null
+  const route = Number((fee && fee.max_route_delay) ?? (info && info.max_route_delay) ?? 0)
+  const published = (fee && fee.htlc_send_expiry_delta) ?? (info && info.htlc_send_expiry_delta)
+  const send = Number(published)
+  if (published == null || !Number.isSafeInteger(route) || route < 0 || !Number.isSafeInteger(send) || send <= 0) return null
+  if (send > ARK_HTLC_SEND_MOST_BLOCKS || route > send) return null
+  return send + exit
+}
+
+// What each renewal the wallet made cost, from its own record (`movements`, the `history` answer):
+// a round's refresh, its fee, and what it renewed. What it renewed is the renewal's amount in
+// `scheduled` (schedule_refreshes' answer) when it is one of those, else its coins in `coins`
+// (the `coins` answer's list): those renewed while still listed, else those it made, its fee added.
+// Renewals in `seen` (movement ids), failed or cancelled ones, and those whose amount cannot be
+// told are left out. -> [{ id, fee, amount }] in sats
+export function renewalCosts (movements, { scheduled = [], coins = [], seen = new Set() } = {}) {
+  const key = (ids) => ids.map(String).sort().join(',')
+  const groups = new Map((scheduled || []).filter((g) => g && Array.isArray(g.vtxos)).map((g) => [key(g.vtxos), whole(g.amount)]))
+  const listed = new Map((coins || []).filter((c) => c && c.id != null).map((c) => [String(c.id), whole(c.amount)]))
+  const sum = (ids) => {
+    let n = 0n
+    for (const id of ids) { const v = listed.get(String(id)); if (v == null) return null; n += v }
+    return ids.length ? n : null
+  }
+  const out = []
+  for (const m of Array.isArray(movements) ? movements : []) {
+    if (!m || typeof m !== 'object' || !m.subsystem || m.subsystem.name !== 'bark.round' || m.subsystem.kind !== 'refresh') continue
+    if (m.status === 'failed' || m.status === 'canceled') continue
+    const id = String(m.id ?? '')
+    const fee = whole(m.offchain_fee)
+    if (!id || seen.has(id) || fee == null) continue
+    const ins = Array.isArray(m.input_vtxos) ? m.input_vtxos : []
+    let amount = (ins.length ? groups.get(key(ins)) : null) ?? sum(ins)
+    if (amount == null) {
+      const made = sum(Array.isArray(m.output_vtxos) ? m.output_vtxos : [])
+      if (made != null) amount = made + fee
+    }
+    if (amount == null || amount <= 0n) continue
+    out.push({ id, fee, amount })
+  }
+  return out
+}
+
 // The page's Bitcoin ark, as configured, or null when it names none (or names it wrongly).
 export function arkConfig (cfg) {
   if (!cfg || typeof cfg !== 'object') return null
@@ -144,6 +240,8 @@ export function arkConfig (cfg) {
   if (typeof server !== 'string' || !/^https?:\/\//.test(server)) return null
   if (typeof esplora !== 'string' || !/^https?:\/\//.test(esplora)) return null
   if (!['testnet4', 'signet', 'regtest', 'bitcoin'].includes(network)) return null
+  // A plain http server can publish any fee schedule and any lock. Only regtest may use one.
+  if (network !== 'regtest' && !/^https:\/\//.test(server)) return null
   // `towers`: the Bitcoin ark watchtowers the wallet may deposit its coins with (their base URLs);
   // `tower_deposits`: whether it does. Off unless set: the wallet still asks the plan, so a coin a
   // tower already holds is never given a scheduled renewal too (towerPass).
@@ -193,11 +291,12 @@ function bareRoute (s, decode) {
 }
 
 // Whether an error is the ark's server refusing or failing a request (its gRPC status, passed on by
-// the wallet as "An error occurred while communicating with the server: code: '…', message: …"),
-// rather than something the page itself can say more about. Default mode then says BTC_WORDS'
-// refusal, never the server's text.
+// the wallet as "An error occurred while communicating with the server: code: '…', message: …", or
+// a send-expiry / lock refusal when the ark's figures exceed what the wallet allows), rather than
+// something the page itself can say more about. Default mode then says BTC_WORDS' refusal, never
+// the server's text.
 export function arkRefused (message) {
-  return /communicating with the server|code: '[^']+', message:|bad user input|status: (Unavailable|Internal|Unknown|InvalidArgument|FailedPrecondition)|transport error/i.test(String(message || ''))
+  return /communicating with the server|code: '[^']+', message:|bad user input|status: (Unavailable|Internal|Unknown|InvalidArgument|FailedPrecondition)|transport error|refused: (?:a payment from the ark (?:could|may)|the ark did not name a send expiry|the payment names no (?:send expiry|lock bound)|the wallet's own ark htlc coins would stay locked)|'max_send_expiry' is not a positive whole number/i.test(String(message || ''))
 }
 
 // One figure from the wallet's balance: everything it holds in the ark, spendable or on its way.
@@ -298,7 +397,12 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         const { id, ok, value, error } = ev.data || {}
         const w = waiting.get(id); if (!w) return
         waiting.delete(id); clearTimeout(w.t)
-        ok ? w.resolve(value) : w.reject(new Error((error && error.message) || 'the wallet refused'))
+        if (ok) w.resolve(value)
+        else {
+          const err = new Error((error && error.message) || 'the wallet refused')
+          if (error && error.refusal && typeof error.refusal === 'object') err.refusal = error.refusal
+          w.reject(err)
+        }
       }
     }
     const id = ++seq
@@ -335,22 +439,378 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
   // renewed coin in at its next sync. Then Bark's own refresh renews, in the server's next round,
   // a coin that is due and has no renewal scheduled (`refresh`), an expired one included. One
   // pass at a time; nothing is renewed when nothing is due.
+  //
+  // The wallet prices each renewal before it commits (`fee_limit`), and each pass also reads what
+  // renewals already cost from the wallet's own record (renewalCosts) before it asks for another.
+  // One above the wallet's ceiling (arkFeeWithin) holds every renewal, a coin that is due included,
+  // across reloads (`btcArk.renewHeld`): paying it would hand the same fee over again. Default mode
+  // says so (feeNote) and the coins are sent to the Bitcoin address instead. What is due is renewed
+  // before anything later is scheduled, and any refusal, error, or timeout on `refresh` stops the
+  // pass before `schedule_refreshes`. So does an offboard in that answer that did not succeed: a fee
+  // refusal holds every later renewal, and any other error stops the pass without a hold. A record
+  // that cannot be read stops the pass the same way: nothing is renewed and nothing is scheduled.
+  // A refusal whose record could not be read afterwards keeps its hold until that record is read
+  // and a later renewal is newer than it (`boundaryPending`). Movements already judged stay judged
+  // (`btcArk.renewSeen`, oldest evicted first), and ending a hold records a cleared watermark
+  // (`btcArk.renewCleared`) so ancient movements rotated out of `renewSeen` cannot re-trigger it.
   let renewing = null
   function renewDue () {
     if (!isOpen || renewing) return renewing || Promise.resolve(null)
     const t0 = now()
-    renewing = towerPass()
-      .then((except) => run('schedule_refreshes', { except }, PAY_TIMEOUT_MS))
-      .then((s) => {
-        const n = ((s && s.scheduled) || []).reduce((k, r) => k + ((r.vtxos && r.vtxos.length) || 0), 0)
-        if (n) log('[btc ark] renewal scheduled for', n, 'coin(s), heights', s.scheduled.map((r) => r.height).join(','))
-      })
-      .catch((e) => log('[btc ark] scheduling renewals:', e && e.message))
-      .then(() => run('refresh', {}, PAY_TIMEOUT_MS))
-      .then((r) => { if (r && r.refreshed) { log('[btc ark] renewed', r.refreshed, 'coin(s) near their expiry in', now() - t0, 'ms'); return refresh().then(() => r) } return r })
+    renewing = (async () => {
+      const except = await towerPass()
+      // Read even while renewals are held: a later one within the ceiling ends the hold. One
+      // already judged does not set it again, and nothing is renewed until the hold has ended.
+      // A record that cannot be read ends the pass: nothing is renewed and nothing is scheduled.
+      const verdict = await judgeRenewals(null, null)
+      if (!verdict.ok) return null
+      let s = null, r = null
+      if (!verdict.held) {
+        let refreshErr = null
+        try {
+          r = await run('refresh', { fee_limit: ARK_FEE_LIMIT }, PAY_TIMEOUT_MS)
+          if (r && r.refreshed) log('[btc ark] renewed', r.refreshed, 'coin(s) near their expiry in', now() - t0, 'ms')
+        } catch (e) {
+          refreshErr = e
+          log('[btc ark] renewing coins near their expiry:', e && e.message)
+          if (e && e.refusal) holdFromRefusal(e.refusal, verdict.moves)
+        }
+        const offRefused = offboardRefusalOf(r)
+        const offErrored = offboardErrored(r)
+        if (offRefused) holdFromRefusal(offRefused, verdict.moves)
+        // Never fall through to schedule_refreshes once refresh threw, timed out, refused, or
+        // reported an offboard that did not succeed.
+        if (refreshErr || offRefused || offErrored) {
+          const kept = (refreshErr && refreshErr.refusal) || offRefused || null
+          const judged = await judgeRenewals(null, r, kept ? { keepRefusal: kept } : undefined)
+          // The hold still names the record from before this refresh. A renewal this same call made
+          // must not end it once the record can be read: the boundary is taken from that read first.
+          if (!judged.ok && kept && renewHeld) holdRenewals({ ...renewHeld, boundaryPending: true })
+          await refresh().catch(() => {})
+          return r
+        }
+        if (r && r.refreshed) {
+          const after = await judgeRenewals(null, r)
+          if (!after.ok || after.held) { await refresh(); return r }
+        }
+      }
+      // A fee just found over the ceiling schedules nothing: a scheduled renewal cannot be taken back.
+      if (!renewHeld) {
+        try {
+          s = await run('schedule_refreshes', { except, fee_limit: ARK_FEE_LIMIT }, PAY_TIMEOUT_MS)
+          const n = ((s && s.scheduled) || []).reduce((k, g) => k + ((g.vtxos && g.vtxos.length) || 0), 0)
+          if (n) log('[btc ark] renewal scheduled for', n, 'coin(s), heights', s.scheduled.map((g) => g.height).join(','))
+        } catch (e) {
+          log('[btc ark] scheduling renewals:', e && e.message)
+          if (e && e.refusal) holdFromRefusal(e.refusal, lastMoves)
+        }
+        if (s && (s.scheduled || []).length) await judgeRenewals(s, null)
+      }
+      if (r && (r.refreshed || (r.offboarded && r.offboarded.length))) await refresh()
+      return r
+    })()
       .catch((e) => { log('[btc ark] renewing coins near their expiry:', e && e.message); return null })
       .finally(() => { renewing = null })
     return renewing
+  }
+
+  // The renewals' costs, judged once each (`judged`, movement ids, kept across reloads).
+  // -> { ok, held, unreadable }. ok is false when the record could not be read: the hold is left
+  // as it was, and the pass renews and schedules nothing.
+  const RENEW_HELD_KEY = 'btcArk.renewHeld'
+  const RENEW_SEEN_KEY = 'btcArk.renewSeen'
+  const RENEW_CLEARED_KEY = 'btcArk.renewCleared'
+  const RENEW_SEEN_MOST = 200
+  let seenIds = [], lastMoves = null
+  try {
+    const v = JSON.parse((store && store.get(RENEW_SEEN_KEY)) || '[]')
+    if (Array.isArray(v)) {
+      const uniq = [], have = new Set()
+      for (let i = v.length - 1; i >= 0 && uniq.length < RENEW_SEEN_MOST; i--) {
+        const s = String(v[i] || '')
+        if (s && !have.has(s)) { have.add(s); uniq.push(s) }
+      }
+      seenIds = uniq.reverse()
+    }
+  } catch { seenIds = [] }
+  const judged = new Set(seenIds)
+  const createdAt = (m) => {
+    const at = Date.parse(m && m.time && m.time.created_at)
+    return Number.isFinite(at) ? at : null
+  }
+  // Whether movement `a` is strictly newer than movement `b`. Time orders them when both name
+  // one (with whole-number movement id breaking an equal timestamp); otherwise a whole-number
+  // movement id does. Otherwise the order is not shown.
+  function afterMove (a, b) {
+    if (!a || !b) return false
+    const ta = createdAt(a), tb = createdAt(b)
+    if (ta != null && tb != null) {
+      if (ta !== tb) return ta > tb
+      const sa = whole(a.id), sb = whole(b.id)
+      return sa != null && sb != null && sa > sb
+    }
+    if (ta != null || tb != null) return false
+    const sa = whole(a.id), sb = whole(b.id)
+    return sa != null && sb != null && sa > sb
+  }
+  // Bark's `history` lists newest movements first (`ORDER BY created_at DESC, id DESC`). Keep
+  // `seenIds` ordered oldest-to-newest so trimming to `RENEW_SEEN_MOST` always evicts the oldest
+  // movement IDs first and retains the newest ones.
+  function remember (ids, moves = null) {
+    const incoming = (ids || []).map((id) => String(id || '')).filter(Boolean)
+    if (!incoming.length) return
+    const wanted = new Set([...seenIds, ...incoming])
+    let combined
+    if (Array.isArray(moves) && moves.length) {
+      const inMoves = moves.filter((m) => m && m.id != null && wanted.has(String(m.id)))
+      const orderedMoves = [...inMoves].reverse().sort((a, b) => (afterMove(a, b) ? 1 : afterMove(b, a) ? -1 : 0))
+      const inMovesSet = new Set()
+      const orderedIds = []
+      for (let i = orderedMoves.length - 1; i >= 0; i--) {
+        const s = String(orderedMoves[i].id)
+        if (!inMovesSet.has(s)) { inMovesSet.add(s); orderedIds.push(s) }
+      }
+      orderedIds.reverse()
+      combined = [...seenIds.filter((s) => !inMovesSet.has(s)), ...orderedIds]
+    } else {
+      const fresh = [], added = new Set()
+      for (const s of [...incoming].reverse()) {
+        if (!judged.has(s) && !added.has(s)) { added.add(s); fresh.push(s) }
+      }
+      combined = [...seenIds, ...fresh]
+    }
+    const next = combined.slice(-RENEW_SEEN_MOST)
+    if (next.length === seenIds.length && next.every((s, i) => s === seenIds[i])) return
+    seenIds = next
+    judged.clear()
+    for (const s of seenIds) judged.add(s)
+    try { if (store) store.set(RENEW_SEEN_KEY, JSON.stringify(seenIds)) } catch {}
+  }
+  // When the renewal the hold names was made, so only a strictly later one can end the hold.
+  // `at` is its created_at in milliseconds; `seq` is its movement id when that id is a whole
+  // number (the wallet's ids count up). A hold with neither cannot be shown to have ended.
+  function readHeld (raw) {
+    try {
+      const v = JSON.parse(raw || 'null')
+      if (!v || whole(v.amount) == null) return null
+      const fee = whole(v.fee)
+      const ceiling = whole(v.ceiling)
+      if (fee == null && !(v.fee === null && ceiling != null)) return null
+      const h = { fee: fee == null ? null : String(fee), amount: String(whole(v.amount)) }
+      if (ceiling != null) h.ceiling = String(ceiling)
+      if (typeof v.code === 'string' && v.code) h.code = v.code
+      if (typeof v.what === 'string' && v.what) h.what = v.what
+      if (v.preflight === true) h.preflight = true
+      if (v.boundaryPending === true) h.boundaryPending = true
+      if (v.id != null && String(v.id)) h.id = String(v.id)
+      if (Number.isFinite(v.at)) h.at = v.at
+      if (whole(v.seq) != null) h.seq = String(whole(v.seq))
+      return h
+    } catch { return null }
+  }
+  function readCleared (raw) {
+    try {
+      const v = JSON.parse(raw || 'null')
+      if (!v || typeof v !== 'object') return null
+      const out = {}
+      if (Number.isFinite(v.clearedAt)) out.at = v.clearedAt
+      else if (Number.isFinite(v.at)) out.at = v.at
+      if (whole(v.clearedSeq) != null) out.seq = String(whole(v.clearedSeq))
+      else if (whole(v.seq) != null) out.seq = String(whole(v.seq))
+      return out.at != null || out.seq != null ? out : null
+    } catch { return null }
+  }
+  let renewHeld = readHeld(store && store.get(RENEW_HELD_KEY))
+  let renewCleared = readCleared(store && store.get(RENEW_CLEARED_KEY))
+  function holdRenewals (v) {
+    renewHeld = v
+    try { if (store) store.set(RENEW_HELD_KEY, v ? JSON.stringify(v) : null) } catch {}
+    try { onChange(figures) } catch {}
+  }
+  function saveCleared (marker) {
+    if (!marker || (marker.at == null && marker.seq == null)) return
+    const next = {}
+    const prevAt = renewCleared && Number.isFinite(renewCleared.at) ? renewCleared.at : null
+    const nextAt = Number.isFinite(marker.at) ? marker.at : null
+    if (prevAt != null && nextAt != null) next.at = Math.max(prevAt, nextAt)
+    else if (nextAt != null) next.at = nextAt
+    else if (prevAt != null) next.at = prevAt
+    const prevSeq = renewCleared && renewCleared.seq != null ? BigInt(renewCleared.seq) : null
+    const nextSeq = marker.seq != null && whole(marker.seq) != null ? whole(marker.seq) : null
+    if (prevSeq != null && nextSeq != null) next.seq = String(prevSeq > nextSeq ? prevSeq : nextSeq)
+    else if (nextSeq != null) next.seq = String(nextSeq)
+    else if (prevSeq != null) next.seq = String(prevSeq)
+    renewCleared = next
+    const stored = {}
+    if (next.at != null) stored.clearedAt = next.at
+    if (next.seq != null) stored.clearedSeq = next.seq
+    try { if (store) store.set(RENEW_CLEARED_KEY, JSON.stringify(stored)) } catch {}
+  }
+  function markerOf (m) {
+    if (!m) return {}
+    const at = createdAt(m)
+    const seq = whole(m.id)
+    const out = {}
+    if (m.id != null && String(m.id)) out.id = String(m.id)
+    if (at != null) out.at = at
+    if (seq != null) out.seq = String(seq)
+    return out
+  }
+  function newestWatermark (moves) {
+    if (!Array.isArray(moves)) return {}
+    if (!moves.length) return { at: 0, seq: '0' }
+    let maxAt = null, maxSeq = null
+    for (const m of moves) {
+      const at = createdAt(m)
+      if (at != null && (maxAt == null || at > maxAt)) maxAt = at
+      const seq = whole(m && m.id)
+      if (seq != null && (maxSeq == null || seq > maxSeq)) maxSeq = seq
+    }
+    const out = {}
+    if (maxAt != null) out.at = maxAt
+    if (maxSeq != null) out.seq = String(maxSeq)
+    return out
+  }
+  function offboardEntries (r) {
+    return r && Array.isArray(r.offboarded) ? r.offboarded.filter((o) => o && typeof o === 'object') : []
+  }
+  function offboardRefusalOf (r) {
+    const list = offboardEntries(r).map((o) => o.refused).filter((x) => x && typeof x === 'object')
+    if (!list.length) return null
+    return list.reduce((a, b) => {
+      const fa = whole(a.fee), fb = whole(b.fee)
+      if (fb == null) return b
+      if (fa == null) return a
+      return fb > fa ? b : a
+    })
+  }
+  // An offboard that did not succeed and did not carry a fee refusal. The pass stops; no hold is set.
+  function offboardErrored (r) {
+    return offboardEntries(r).some((o) => o.error != null && o.error !== '' && !(o.refused && typeof o.refused === 'object'))
+  }
+  function holdFromRefusal (refusal, moves) {
+    if (!refusal || typeof refusal !== 'object') return
+    const fee = whole(refusal.fee)
+    const amount = whole(refusal.amount) ?? 0n
+    const ceiling = whole(refusal.ceiling) ?? arkFeeMost(amount)
+    const marker = newestWatermark(moves)
+    if (renewHeld) {
+      if (Number.isFinite(renewHeld.at) && (!Number.isFinite(marker.at) || renewHeld.at > marker.at)) marker.at = renewHeld.at
+      if (renewHeld.seq != null && (marker.seq == null || BigInt(renewHeld.seq) > BigInt(marker.seq))) marker.seq = renewHeld.seq
+      if (renewHeld.id != null && marker.id == null) marker.id = renewHeld.id
+    }
+    const held = {
+      fee: fee == null ? null : String(fee),
+      amount: String(amount),
+      ceiling: String(ceiling),
+      preflight: true,
+      ...(typeof refusal.code === 'string' && refusal.code ? { code: refusal.code } : {}),
+      ...(typeof refusal.what === 'string' && refusal.what ? { what: refusal.what } : {}),
+      ...marker,
+    }
+    log('[btc ark] a renewal was refused before commit (', held.what || 'renewal', '): fee', held.fee ?? 'unpriced', 'sat for', held.amount, 'sat, ceiling', held.ceiling, 'sat')
+    holdRenewals(held)
+  }
+  // Whether `m` is strictly newer than the renewal the hold names.
+  function afterHold (m, held) {
+    if (!m || !held) return false
+    if (Number.isFinite(held.at)) {
+      const at = createdAt(m)
+      if (at != null) {
+        if (at !== held.at) return at > held.at
+        const seq = whole(m.id)
+        return held.seq != null && seq != null && seq > BigInt(held.seq)
+      }
+      if (held.at > 0) return false
+    }
+    const seq = whole(m.id)
+    return held.seq != null && seq != null && seq > BigInt(held.seq)
+  }
+  // Whether `m` is proven to be at or before the watermark of an earlier cleared hold. When order
+  // cannot be determined, returns false (fail-closed: an un-ordered over-ceiling movement holds).
+  function beforeOrAtClear (m, cleared) {
+    if (!m || !cleared) return false
+    const at = createdAt(m)
+    if (at != null && Number.isFinite(cleared.at)) {
+      if (at !== cleared.at) return at <= cleared.at
+      const seq = whole(m.id)
+      if (seq != null && cleared.seq != null) return seq <= BigInt(cleared.seq)
+      return true
+    }
+    const seq = whole(m.id)
+    if (seq != null && cleared.seq != null) return seq <= BigInt(cleared.seq)
+    return false
+  }
+  function verdict (moves = null) {
+    return { ok: true, held: !!renewHeld, unreadable: false, moves }
+  }
+  function unreadable (why) {
+    log('[btc ark] renewal costs:', why)
+    return { ok: false, held: !!renewHeld, unreadable: true, moves: null }
+  }
+  async function judgeRenewals (s, r, { keepRefusal = null } = {}) {
+    let moves
+    try { moves = await run('history') } catch (e) { return unreadable(e && e.message) }
+    if (!Array.isArray(moves)) return unreadable('the record could not be read')
+    lastMoves = moves
+    // A renewal already made is priced from what it renewed: the schedule when this pass made it,
+    // otherwise the coins still listed or the ones it made. The coins have to be read too: a fee
+    // that cannot be priced is not treated as one inside the ceiling.
+    let listed
+    try { listed = await run('coins') } catch (e) { return unreadable(e && e.message) }
+    if (!listed || !Array.isArray(listed.coins)) return unreadable('the coins could not be read')
+    // A refusal whose post-call record could not be read still names the watermark from before that
+    // call. The first record that can be read moves the watermark forward to it, and does not end
+    // the hold: only a renewal strictly newer than that record can.
+    if (renewHeld && renewHeld.boundaryPending) {
+      const marker = newestWatermark(moves)
+      const next = { ...renewHeld, boundaryPending: false }
+      if (Number.isFinite(marker.at) && (!Number.isFinite(next.at) || marker.at > next.at)) next.at = marker.at
+      if (marker.seq != null && (next.seq == null || BigInt(marker.seq) > BigInt(next.seq))) next.seq = String(marker.seq)
+      holdRenewals(next)
+    }
+    const costs = renewalCosts(moves, { scheduled: s && s.scheduled, coins: listed.coins, seen: judged })
+    const byId = (id) => moves.find((m) => m && String(m.id) === String(id))
+    const over = costs.filter((c) => !arkFeeWithin(c.fee, c.amount) && !beforeOrAtClear(byId(c.id), renewCleared))
+    if (over.length) {
+      const worst = over.reduce((a, b) => (b.fee > a.fee ? b : a))
+      let chosen = null
+      for (const c of over) {
+        const m = byId(c.id)
+        if (m && (!chosen || afterMove(m, chosen))) chosen = m
+      }
+      // Keep the marker already stored when this pass's renewal is not strictly newer: an older
+      // one must not move the hold backward, or a renewal between the two could end it.
+      let marker = markerOf(chosen)
+      if (renewHeld && (Number.isFinite(renewHeld.at) || renewHeld.seq != null) && !afterHold(chosen, renewHeld)) {
+        marker = {}
+        if (renewHeld.id != null) marker.id = renewHeld.id
+        if (Number.isFinite(renewHeld.at)) marker.at = renewHeld.at
+        if (renewHeld.seq != null) marker.seq = renewHeld.seq
+      }
+      log('[btc ark] a renewal cost', String(worst.fee), 'sat for', String(worst.amount), 'sat, more than the', String(arkFeeMost(worst.amount)), 'sat the wallet pays by itself: renewals are no longer scheduled')
+      holdRenewals({ fee: String(worst.fee), amount: String(worst.amount), ceiling: String(arkFeeMost(worst.amount)), ...marker })
+    }
+    // A renewal inside the ceiling ends the hold only when it is strictly newer than the one the
+    // hold names. An older one whose amount becomes readable later leaves the hold as it is.
+    if (!keepRefusal && renewHeld) {
+      let clearing = null
+      for (const c of costs) {
+        if (!arkFeeWithin(c.fee, c.amount)) continue
+        const m = byId(c.id)
+        if (afterHold(m, renewHeld) && (!clearing || afterMove(m, clearing))) clearing = m
+      }
+      if (clearing) {
+        log('[btc ark] a renewal cost no more than the wallet pays by itself: renewals are scheduled again')
+        saveCleared(markerOf(clearing))
+        holdRenewals(null)
+      }
+    }
+    if (keepRefusal && !over.length) holdFromRefusal(keepRefusal, moves)
+    // After the hold is stored. Marking them seen first would drop an over-ceiling fee if the
+    // page stopped between the two writes, and the next pass would never hold for it.
+    remember(costs.map((c) => c.id), moves)
+    return verdict(moves)
   }
 
   // Bitcoin ark watchtowers, before renewals are scheduled: the library's plan (`tower_plan`) says
@@ -533,8 +993,16 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     else if (q.route === 'invoice') {
       const d = decode(dest)
       const hash = d && d.ok ? d.paymentHash : null
+      // The fee quote or the ark's info must name the send expiry. The payment is not created
+      // when it is missing or longer than the wallet allows.
+      let hold = null
       try {
-        r = await run('pay', { invoice: dest, max_fee_sats: String(q.fee), wait: true }, PAY_TIMEOUT_MS)
+        const f = await run('pay_fee', { sats: String(q.sats) })
+        hold = arkPayHold(info, f)
+      } catch (e) { log('[btc ark] payment lock:', e && e.message) }
+      if (hold == null) throw new Error(`refused: a payment from the ark could hold the wallet's coins longer than the ${ARK_HTLC_SEND_MOST_BLOCKS} blocks and the exit delay it allows`)
+      try {
+        r = await run('pay', { invoice: dest, max_fee_sats: String(q.fee), sats: String(q.sats), max_send_expiry: ARK_HTLC_SEND_MOST_BLOCKS, max_delay: hold, wait: true }, PAY_TIMEOUT_MS)
       } catch (e) {
         // The call failed or timed out, but the payment may have left. A payee holding it keeps
         // the wallet's `pay` running past the call's time, and the wallet answers one command at
@@ -582,21 +1050,31 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
   //   broadcast(hex)                 -> txid
   //   cap                            optional: the most the board carries, in sats
   // -> the board's answer, or null when nothing is boarded.
-  let boarding = null
+  //
+  // The ark's board fee is held to the wallet's ceiling (arkFeeWithin) twice: as the server quotes
+  // it, before anything is built, and as the cosigned board carries it, before the funding is
+  // signed. Above it nothing is signed or sent, the BTC stays at the address, default mode says so
+  // (feeNote), and nothing more is boarded by itself until the page opens again.
+  let boarding = null, boardHeld = null
   function board (chain) {
     if (boarding) return boarding
     boarding = (async () => {
-      if (!isOpen) return null
+      if (!isOpen || boardHeld) return null
       const utxos = (await chain.utxos()).filter((u) => u.confirmed)
       const first = boardAmount(utxos, info, 0n, BOARD_FEERATE, chain.cap ?? null)
       if (!first) return null
       const ba = await run('board_address', { sats: String(first.amount) })
-      const plan = boardAmount(utxos, info, big(ba.fee), BOARD_FEERATE, chain.cap ?? null)
+      const quoted = whole(ba && ba.fee)
+      if (quoted == null || !arkFeeWithin(quoted, first.amount)) refuseBoard(quoted, first.amount, 'quotes')
+      const plan = boardAmount(utxos, info, quoted, BOARD_FEERATE, chain.cap ?? null)
       if (!plan) return null
       const built = await chain.buildUnsigned(ba.address, plan.amount)
       // The server cosigns the board before the funding is signed and sent: the wallet then waits
       // for the funding to appear on the chain.
       const r = await run('board_psbt', { psbt: built.psbtHex, key_index: ba.key_index, expiry_height: ba.expiry_height })
+      // What the cosigned coin holds: the board less the fee the server took.
+      const net = whole(r && r.amount)
+      if (net == null || net > plan.amount || !arkFeeWithin(plan.amount - net, plan.amount)) refuseBoard(net == null || net > plan.amount ? null : plan.amount - net, plan.amount, 'took')
       const { hex } = built.finish()
       const txid = await chain.broadcast(hex)
       log('[btc ark] boarded', String(plan.amount), 'sat in', txid)
@@ -607,6 +1085,24 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       return { ...r, txid, amount: String(plan.amount) }
     })().finally(() => { boarding = null })
     return boarding
+  }
+  function refuseBoard (fee, amount, how) {
+    boardHeld = { fee: fee == null ? null : String(fee), amount: String(amount) }
+    try { onChange(figures) } catch {}
+    throw new Error(`refused: the ark's server ${how} ${fee == null ? 'an unreadable' : fee + ' sat'} fee to board ${amount} sat, more than the ${arkFeeMost(amount)} sat the wallet pays by itself`)
+  }
+
+  // What default mode says while the service asks more than the wallet pays by itself
+  // (board, renewDue), or null. A fee already paid is said as charged; one refused before
+  // anything was signed is said as asked for.
+  function feeNote () {
+    const notes = []
+    if (renewHeld && whole(renewHeld.fee) != null) {
+      const say = renewHeld.preflight ? BTC_WORDS.renewFeeAsked : BTC_WORDS.renewFeeHeld
+      notes.push(say(fmt(big(renewHeld.amount)), fmt(big(renewHeld.fee))))
+    }
+    if (boardHeld && whole(boardHeld.fee) != null) notes.push(BTC_WORDS.boardFeeHeld(fmt(big(boardHeld.amount)), fmt(big(boardHeld.fee))))
+    return notes.length ? notes.join(' ') : null
   }
 
   // The ark estimates the deduction and net amount in satoshis.
@@ -680,8 +1176,42 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         return { status: 'unpaid' }
       },
       async cancelInvoice () {},
+      // `maxDelay`: the most blocks the payment may keep the wallet's coins locked before its
+      // preimage is out (payRoute's `delay`, and a margin). An ark whose figures no longer keep to
+      // it is not paid: nothing leaves.
       async pay ({ invoice: inv, maxFeeSats = 0n, maxDelay }) {
-        const r = await run('pay', { invoice: inv, max_fee_sats: String(maxFeeSats), ...(maxDelay ? { max_delay: Number(maxDelay) } : {}), wait: true }, PAY_TIMEOUT_MS)
+        // When `maxDelay` is passed, including null, it must be a positive whole number of blocks.
+        // Zero, negative, NaN, a non-integer, a string or a boolean fails closed before anything
+        // moves. Omitting the argument is a direct send and names no trade bound.
+        const hasMax = maxDelay !== undefined
+        if (hasMax && (!Number.isSafeInteger(maxDelay) || maxDelay <= 0)) {
+          return { state: 'failed', reason: `refused: the payment's lock bound (${String(maxDelay)}) is not a positive whole number of blocks` }
+        }
+        const bound = hasMax ? maxDelay : null
+        // The fee quote or the ark's info must name the send expiry. A missing one is not taken
+        // to be the most the wallet allows, and the payment is not created.
+        let hold = null, sats = null
+        try {
+          const d = read(inv)
+          sats = d.sats
+          const f = await run('pay_fee', { sats: String(d.sats) })
+          hold = arkPayHold(info, f)
+        } catch (e) { log('[btc ark] payment lock:', e && e.message) }
+        const exit = Number(info && info.vtxo_exit_delta)
+        const sendCap = !Number.isSafeInteger(exit) || exit <= 0 ? 0
+          : hasMax ? Math.min(ARK_HTLC_SEND_MOST_BLOCKS, bound - exit) : ARK_HTLC_SEND_MOST_BLOCKS
+        if (hold == null || sendCap <= 0 || (hasMax && hold > bound)) {
+          const why = hold == null ? 'longer than it allows' : hold + ' blocks'
+          const allowed = hasMax ? bound : ARK_HTLC_SEND_MOST_BLOCKS
+          return { state: 'failed', reason: `refused: a payment from the ark may now hold the wallet's coins ${why}, more than the ${allowed} the trade allowed` }
+        }
+        let r
+        try {
+          r = await run('pay', { invoice: inv, max_fee_sats: String(maxFeeSats), sats: String(sats), max_send_expiry: sendCap, max_delay: hasMax ? bound : hold, wait: true }, PAY_TIMEOUT_MS)
+        } catch (e) {
+          if (/^refused:/i.test(String(e && e.message))) return { state: 'failed', reason: e.message }
+          throw e
+        }
         refresh().catch(() => {})
         if (r.state === 'complete') return { state: 'complete', preimage: r.preimage }
         if (r.state === 'failed') return { state: 'failed', reason: r.reason }
@@ -697,11 +1227,15 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         if (r.state === 'none') return { state: 'none' }
         return { state: 'pending' }
       },
-      // The fee the ark charges and the longest lock its server's payment may take.
+      // The fee the ark charges, and how long the payment can keep its preimage from the wallet
+      // (arkPayHold): the wallet's own lock to the server and the exit after it, which a purchase
+      // sizes the lock of what it buys on. Refused when the ark's figures allow no bound.
       async payRoute (inv) {
         const d = read(inv)
         const f = await run('pay_fee', { sats: String(d.sats) })
-        return { fee: big(f.fee), delay: Number(f.max_route_delay) }
+        const hold = arkPayHold(info, f)
+        if (hold == null) throw new Error(`refused: a payment from the ark could hold the wallet's coins longer than the ${ARK_HTLC_SEND_MOST_BLOCKS} blocks and the exit delay it allows`)
+        return { fee: big(f.fee), delay: hold }
       },
       async payFee (inv) { return (await this.payRoute(inv)).fee },
     }
@@ -710,6 +1244,8 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
   return {
     open, isOpen: () => isOpen, read: () => isOpen && read, refresh, renewDue, figures: () => figures, info: () => info,
     route: (to) => routeOf(to, decode), quote, max, send, payOutcome, board, receiveFee, invoice, invoiceCommitted, received, lightning, run,
+    // What default mode says while the ark's server charges more than the wallet pays by itself.
+    feeNote,
     // The last Bitcoin ark watchtower plan (covered, uncovered, not worth it), for developer mode.
     towerPlan: () => lastPlan,
     // Leaving the Ark alone: what default mode says (exitNote), whether the wallet keeps what arrives

@@ -49,13 +49,17 @@
 //
 // A payment of BTC is bounded by the whole lock of its route (`delay`, the final delta and every hop's
 // on the way), when the wallet can say what it is; else by the invoice's final delta alone, which only a
-// payment to a direct peer meets.
+// payment to a direct peer meets. `delay` is the longest the payment can keep the wallet's own coins
+// locked before its preimage is out: from a Bitcoin ark, the wallet's lock to the ark's server and the
+// exit after it (btc-ark.js arkPayHold), not the server's onward route, which is shorter. The lock of
+// what a purchase buys is sized on it (needSeconds). A wallet whose payRoute throws gives no terms.
 
 import { nextFinalBy, settleMinutesOf } from './default-arca.js'
 
 const big = (v) => { try { return BigInt(v ?? 0) } catch { return 0n } }
 
 const ceilDiv = (a, b) => (a + b - 1n) / b
+const validRouteDelay = (v) => v != null && typeof v !== 'boolean' && (typeof v !== 'string' || v.trim() !== '') && Number.isSafeInteger(Number(v)) && Number(v) > 0
 
 // Whether a level of a desk's quotes can price anything: a positive rate, and bounds in order.
 const usable = (e) => !!e && [e.rateNum, e.rateDen, e.minReceive, e.maxReceive].every((v) => typeof v === 'bigint') &&
@@ -267,10 +271,16 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
           release(entry.maker, o.swap); return null
         }
         // The route's fee and whole lock, which the payment is held to (a payment to the maker's
-        // node through another takes the hops' deltas as well as the invoice's).
-        const rt = b.payRoute ? await b.payRoute(o.invoice).catch(() => null) : null
+        // node through another takes the hops' deltas as well as the invoice's; one from the ark,
+        // the wallet's own lock to its server and the exit after it). A wallet that refuses to say
+        // gives no terms: never the invoice's final delta in its place.
+        let rt = null
+        if (b.payRoute) {
+          try { rt = await b.payRoute(o.invoice) } catch (e) { log('[user trade] btc route:', e && e.message); release(entry.maker, o.swap); return null }
+          if (!rt || !validRouteDelay(rt.delay)) { log('[user trade] btc route: invalid delay'); release(entry.maker, o.swap); return null }
+        }
         const fee = rt ? big(rt.fee) : big(b.payFee ? await b.payFee(o.invoice).catch(() => null) : 0n)
-        const routeDelay = rt && Number(rt.delay) > 0 ? Number(rt.delay) : Number(d.min_final_cltv || 18)
+        const routeDelay = rt ? Number(rt.delay) : Number(d.min_final_cltv || 18)
         try {
           rq = await run('lightning_receive_quote', { asset: receiveAsset, amount: String(give), max_fee_ppm: maxFeePpm })
           // The leaf is settled in the operator's next round, at the fee a fresh coin pays.
@@ -610,13 +620,30 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     return 'done'
   }
 
+  // The blocks `pay` is allowed to lock, always a positive whole number. A wallet that can name the
+  // route (`payRoute`) is held to the delay stored for this purchase: a missing or unusable one is
+  // not replaced with the invoice's final delta. Any other wallet uses that stored delay, else the
+  // invoice's final delta, else 18. -> blocks, or null when no bound can be passed.
+  function payLock (b, rec) {
+    const base = b && b.payRoute
+      ? (validRouteDelay(rec.routeDelay) ? Number(rec.routeDelay) : null)
+      : Number(rec.routeDelay ?? rec.minFinalCltv ?? 18)
+    if (base == null) return null
+    const maxDelay = base + EXTRA_BLOCKS
+    return Number.isSafeInteger(maxDelay) && maxDelay > 0 ? maxDelay : null
+  }
+
   // Pays the purchase's BTC, once: the call is recorded before it goes out, and as answered once the
-  // wallet's Lightning answers it (a call that throws, or whose page closed, is not).
+  // wallet's Lightning answers it (a call that throws, or whose page closed, is not). A lock bound
+  // that is not a positive whole number of blocks is refused before any wallet is asked.
   async function payOnce (rec) {
+    const b = B()
+    const maxDelay = payLock(b, rec)
+    if (b && maxDelay == null) return { state: 'failed', reason: 'refused: the payment\'s lock bound is not a positive whole number of blocks' }
     rec.payCalledAt = now(); rec.payAnswered = false; put(rec)
     payCalls.set(rec.hash, (payCalls.get(rec.hash) || 0) + 1)
     try {
-      const st = await B().pay({ invoice: rec.invoiceBtc, maxFeeSats: big(rec.routeFee), maxDelay: Number(rec.routeDelay || rec.minFinalCltv || 18) + EXTRA_BLOCKS })
+      const st = await b.pay({ invoice: rec.invoiceBtc, maxFeeSats: big(rec.routeFee), maxDelay })
       rec.payAnswered = true; put(rec)
       return st
     } catch (e) {
@@ -698,7 +725,9 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
   // same hash and amount, a lock and fee no greater than the trade allowed. -> true when it can be
   // paid now, false when it cannot (the maker gives no new one, or not one like it).
   async function freshInvoice (rec) {
-    const left = async (inv) => { const d = await B().decode(inv); return { d, left: d.expires_at - now() / 1000 } }
+    const b = B()
+    if (!b) return false
+    const left = async (inv) => { const d = await b.decode(inv); return { d, left: d.expires_at - now() / 1000 } }
     let cur
     try { cur = await left(rec.invoiceBtc) } catch { return false }
     if (cur.left >= INVOICE_LEFT_SECONDS) return true
@@ -708,8 +737,13 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     try { n = await left(o.invoice) } catch { return false }
     if (n.d.payment_hash !== rec.hash || big(n.d.sats) !== big(rec.sats) || n.left < INVOICE_LEFT_SECONDS ||
         Number(n.d.min_final_cltv || 18) > Number(rec.minFinalCltv || 18)) { log('[user trade] the maker\'s new invoice is not the trade\'s'); return false }
-    const rt = B().payRoute ? await B().payRoute(o.invoice).catch(() => null) : null
-    if (rt && (big(rt.fee) > big(rec.routeFee) || Number(rt.delay) > Number(rec.routeDelay || rec.minFinalCltv || 18))) { log('[user trade] the new invoice\'s route costs more than the trade allowed'); return false }
+    let rt = null
+    if (b.payRoute) {
+      try { rt = await b.payRoute(o.invoice) } catch (e) { log('[user trade] the new invoice\'s route is refused:', e && e.message); return false }
+      if (!rt || !validRouteDelay(rt.delay) || !validRouteDelay(rec.routeDelay) || big(rt.fee) > big(rec.routeFee) || Number(rt.delay) > Number(rec.routeDelay)) {
+        log('[user trade] the new invoice\'s route costs more than the trade allowed'); return false
+      }
+    }
     rec.invoiceBtc = o.invoice; put(rec)
     log('[user trade] the maker renewed its invoice for', rec.swap)
     return true

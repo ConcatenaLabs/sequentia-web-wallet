@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
-import { arkConfig, routeOf, destination, arkFigures, boardAmount, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, RECEIVE_HISTORY_TIMEOUT_MS, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept } from './btc-ark.js'
+import { arkConfig, routeOf, destination, arkFigures, boardAmount, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, RECEIVE_HISTORY_TIMEOUT_MS, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept, ARK_FEE_LIMIT } from './btc-ark.js'
 import { decodeBolt11 } from './bolt11.js'
 import { forbiddenIn } from './user-trade.js'
 
@@ -31,6 +31,11 @@ test('the page names its ark or none', () => {
   assert.equal(arkConfig(null), null)
   assert.equal(arkConfig({ server: 'x', esplora: 'https://e', network: 'testnet4' }), null)
   assert.equal(arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet3' }), null)
+  // A plain http server can publish any fee and any lock. Only regtest may name one.
+  assert.equal(arkConfig({ server: 'http://s', esplora: 'https://e', network: 'testnet4' }), null)
+  assert.equal(arkConfig({ server: 'http://s', esplora: 'https://e', network: 'signet' }), null)
+  assert.equal(arkConfig({ server: 'http://s', esplora: 'https://e', network: 'bitcoin' }), null)
+  assert.equal(arkConfig({ server: 'http://s', esplora: 'http://e', network: 'regtest' }).server, 'http://s')
 })
 
 test('a destination names its route', () => {
@@ -96,7 +101,7 @@ function standIn (answers) {
     postMessage ({ id, op, args }) {
       asked.push({ op, ...(args.command ? { command: args.command, args: args.args } : {}) })
       let value, error
-      try { value = op === 'open' ? true : answers[args.command](args.args) } catch (e) { error = { message: e.message } }
+      try { value = op === 'open' ? true : answers[args.command](args.args) } catch (e) { error = { message: e.message, ...(e && e.refusal ? { refusal: e.refusal } : {}) } }
       setTimeout(() => w.onmessage({ data: error ? { id, ok: false, error } : { id, ok: true, value } }), 0)
     },
     terminate () {},
@@ -104,7 +109,9 @@ function standIn (answers) {
   return { w, asked }
 }
 
-const INFO = { network: 'testnet4', min_board_sat: '10000', max_vtxo_sat: '5000000', max_route_delay: 218 }
+const INFO = { network: 'testnet4', min_board_sat: '10000', max_vtxo_sat: '5000000', vtxo_exit_delta: 72, max_route_delay: 218 }
+const SEND_DELTA = 258
+const payFee = (fee) => ({ fee: String(fee), max_route_delay: 218, htlc_send_expiry_delta: SEND_DELTA })
 
 test('sends go where the destination says, priced by the wallet first', async () => {
   const { w, asked } = standIn({
@@ -112,7 +119,7 @@ test('sends go where the destination says, priced by the wallet first', async ()
     balance: () => ({ spendable: '50000', total: '50000' }),
     send_fee: () => ({ fee: '0' }),
     send: (a) => ({ sent: a.sats, fee: '0' }),
-    pay_fee: () => ({ fee: '200', max_route_delay: 218 }),
+    pay_fee: () => payFee(200),
     pay: (a) => ({ state: 'complete', preimage: 'ab'.repeat(32), max: a.max_fee_sats }),
     offboard_fee: () => ({ fee: '900' }),
     offboard: () => ({ txid: 'cd'.repeat(32) }),
@@ -223,7 +230,7 @@ test("the composer's deps.btc on the ark: pay within the ticket's fee and lock, 
   const { w, asked } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '30000', total: '30000' }),
-    pay_fee: () => ({ fee: '125', max_route_delay: 218 }),
+    pay_fee: () => payFee(125),
     pay: (a) => ({ state: 'complete', preimage: 'aa'.repeat(32) }),
     pay_status: () => ({ state: 'none' }),
     invoice: (a) => ({ invoice: LNTB, payment_hash: 'e799f1c8380e4e22d150dd8a29e9d94e202a533b2ab81dbfee8712ad66b70c51', expires_at: 1 }),
@@ -234,12 +241,13 @@ test("the composer's deps.btc on the ark: pay within the ticket's fee and lock, 
   await ark.open()
   const btc = ark.lightning()
   assert.equal(await btc.balance(), 30000n)
-  assert.deepEqual(await btc.payRoute(LNTB), { fee: 125n, delay: 218 })
+  // The lock a payment from the ark can take: the send expiry the quote names (258) and the exit after it (72).
+  assert.deepEqual(await btc.payRoute(LNTB), { fee: 125n, delay: SEND_DELTA + 72 })
   const d = await btc.decode(LNTB)
   assert.equal(d.sats, 20000n)
-  assert.deepEqual(await btc.pay({ invoice: LNTB, maxFeeSats: 125n, maxDelay: 224 }), { state: 'complete', preimage: 'aa'.repeat(32) })
+  assert.deepEqual(await btc.pay({ invoice: LNTB, maxFeeSats: 125n, maxDelay: 366 }), { state: 'complete', preimage: 'aa'.repeat(32) })
   const p = asked.find((x) => x.command === 'pay')
-  assert.deepEqual(p.args, { invoice: LNTB, max_fee_sats: '125', max_delay: 224, wait: true })
+  assert.deepEqual(p.args, { invoice: LNTB, max_fee_sats: '125', sats: '20000', max_send_expiry: 288, max_delay: 366, wait: true })
   assert.deepEqual(await btc.payStatus('00'), { state: 'none' })
   assert.deepEqual(await btc.invoiceStatus('00'), { status: 'paid', preimage: 'bb'.repeat(32) })
   ark.close()
@@ -305,6 +313,8 @@ test('the coins near their expiry are renewed by the wallet itself: at open, and
     info: () => INFO,
     balance: () => ({ spendable: '1000', total: '1000' }),
     catch_up: () => ({ recovered: [], recovered_sat: '0', spent_elsewhere: [], failed: [], complete: true }),
+    history: () => [],
+    coins: () => ({ coins: [] }),
     refresh: () => { const n = due; due = 0; return { refreshed: n } },
   })
   const logs = []
@@ -323,13 +333,16 @@ test('the coins near their expiry are renewed by the wallet itself: at open, and
 })
 
 // The renewal of each coin is scheduled with the server, so it runs with the page closed: at open
-// (and after each sync), before the wallet's own refresh of what is due and not scheduled.
-test('a renewal the server runs by itself is scheduled for each coin, before the refresh', async (t) => {
+// (and after each sync), after the wallet renews what is due. A fee over the ceiling found there
+// schedules nothing (a scheduled renewal cannot be taken back).
+test('a renewal the server runs by itself is scheduled for each coin, after what is due is renewed', async (t) => {
   let fresh = 3
   const { w, asked } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '1000', total: '1000' }),
     catch_up: () => ({ recovered: [], recovered_sat: '0', spent_elsewhere: [], failed: [], complete: true }),
+    history: () => [],
+    coins: () => ({ coins: [] }),
     schedule_refreshes: () => { const n = fresh; fresh = 0; return { scheduled: n ? [{ height: 1944, vtxos: ['a', 'b'], amount: '700' }, { height: 2001, vtxos: ['c'], amount: '300' }] : [] } },
     refresh: () => ({ refreshed: 0 }),
   })
@@ -337,10 +350,11 @@ test('a renewal the server runs by itself is scheduled for each coin, before the
   const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11, log: (...a) => logs.push(a.join(' ')) })
   t.after(() => ark.close())
   await ark.open()
-  for (let i = 0; i < 40 && !asked.some((x) => x.command === 'refresh'); i++) await new Promise((r) => setTimeout(r, 5))
+  // What is due is renewed first, so the schedule is logged only after that refresh has answered.
+  for (let i = 0; i < 40 && !logs.some((l) => /renewal scheduled for 3 coin/.test(l)); i++) await new Promise((r) => setTimeout(r, 5))
   const order = asked.filter((x) => x.command).map((x) => x.command)
-  assert.ok(order.indexOf('schedule_refreshes') > order.indexOf('catch_up'), order.join(','))
-  assert.ok(order.indexOf('refresh') > order.indexOf('schedule_refreshes'), order.join(','))
+  assert.ok(order.indexOf('refresh') > order.indexOf('catch_up'), order.join(','))
+  assert.ok(order.indexOf('schedule_refreshes') > order.indexOf('refresh'), order.join(','))
   assert.ok(logs.some((l) => /renewal scheduled for 3 coin\(s\), heights 1944,2001/.test(l)), logs.join(' | '))
   // Nothing new to schedule: nothing logged, the refresh still asked.
   const count = (c) => asked.filter((x) => x.command === c).length
@@ -349,6 +363,8 @@ test('a renewal the server runs by itself is scheduled for each coin, before the
   await ark.renewDue()
   assert.equal(count('schedule_refreshes'), s0 + 1)
   assert.equal(count('refresh'), r0 + 1)
+  assert.deepEqual(asked.filter((x) => x.command === 'refresh').at(-1).args.fee_limit, ARK_FEE_LIMIT)
+  assert.deepEqual(asked.filter((x) => x.command === 'schedule_refreshes').at(-1).args.fee_limit, ARK_FEE_LIMIT)
   assert.ok(!logs.slice(n).some((l) => /renewal scheduled/.test(l)))
 })
 
@@ -358,7 +374,7 @@ test('an invoice the payee holds is pending until they take it, and comes back w
   const { w, asked } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '50000', total: '50000' }),
-    pay_fee: () => ({ fee: '77', max_route_delay: 218 }),
+    pay_fee: () => payFee(77),
     pay: () => ({ state: states.pay, fee: '77', amount: '500' }),
     pay_status: (a) => ({ state: states.status.shift() || 'none', hash: a.hash }),
   })
@@ -441,6 +457,7 @@ test('towers: the plan before the renewals; deposits only when turned on; never 
     const { w, asked } = standIn({
       info: () => INFO, balance: () => ({ spendable: '1000', total: '1000' }),
       catch_up: () => ({ recovered: [], recovered_sat: '0', spent_elsewhere: [], failed: [], complete: true }),
+      history: () => [], coins: () => ({ coins: [] }),
       tower_plan: (a) => { if (plan instanceof Error) throw plan; return plan(a) },
       schedule_refreshes: () => ({ scheduled: [] }), refresh: () => ({ refreshed: 0 }),
     })
@@ -482,16 +499,65 @@ test('towers: the plan before the renewals; deposits only when turned on; never 
 
 // #522: a refusal of the ark's server is said in default mode's words, never the server's.
 import { arkRefused } from './btc-ark.js'
-test("the ark's server refusing is recognised, and its sentences say none of the words default mode never says", () => {
+test("the ark's server refusing is recognised, including HTLC send-expiry refusals, and default mode never says 'ark'", async () => {
   const live = `An error occurred while communicating with the server: code: 'Client specified an invalid argument', message: "bad user input: fee rate too low: provided = 7500, minimum = 25000"`
+  const sendExpiryRefusals = [
+    `refused: a payment from the ark could hold the wallet's coins longer than the 288 blocks and the exit delay it allows`,
+    `refused: a payment from the ark may now hold the wallet's coins 400 blocks, more than the 278 the trade allowed`,
+    `refused: a payment from the ark may lock for 300 blocks, more than the 288 allowed`,
+    `refused: the ark did not name a send expiry within the blocks the wallet allows`,
+    `refused: the payment names no send expiry the wallet allows`,
+    `refused: the payment names no lock bound the wallet allows`,
+    `refused: the wallet's own Ark HTLC coins would stay locked for 500 blocks, more than the 288 allowed`,
+    `'max_send_expiry' is not a positive whole number of blocks`,
+  ]
   assert.equal(arkRefused(live), true)
   assert.equal(arkRefused('An error occurred: ' + live), true, 'as the faucet passes it on')
+  for (const m of sendExpiryRefusals) assert.equal(arkRefused(m), true, m)
   assert.equal(arkRefused('not enough here'), false)
   assert.equal(arkRefused('the payment failed'), false)
   for (const t of [BTC_WORDS.refusedLater, BTC_WORDS.refusedChain('0.0002'), BTC_WORDS.faucetLater, BTC_WORDS.payTooLarge]) {
     assert.deepEqual(forbiddenIn(t), [], t)
     assert.ok(!/server|grpc|fee rate|code:/i.test(t), t)
   }
+
+  // Extract btcFailText directly from index.html and verify default mode never leaks 'ark'.
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  const start = html.indexOf('function btcFailText(')
+  const end = html.indexOf('\n}\n', start) + 2
+  const fnSrc = html.slice(start, end)
+  const makeFailText = ({ dev = false, chain = 0n } = {}) => new Function(
+    'devMode', 'arkRefused', 'btcOnchainShown', 'btcBalance', 'BTC_WORDS', 'fmtAtoms', 'prettyErr', 'console',
+    'return ' + fnSrc
+  )(() => dev, arkRefused, (b) => b, chain, BTC_WORDS, (s) => fmtBtc(s), (e) => e?.message ?? String(e), { warn () {} })
+
+  // Also capture the exact Error thrown by ark.send(LNTB) when htlc_send_expiry_delta is missing.
+  const { w } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '50000', total: '50000' }),
+    pay_fee: () => ({ fee: '100', max_route_delay: 218 }),
+  })
+  const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await ark.open()
+  let liveSendErr = null
+  try { await ark.send(LNTB) } catch (e) { liveSendErr = e }
+  ark.close()
+  assert.ok(liveSendErr, 'missing send expiry refused ark.send')
+
+  const extra = ['ark', 'vtxo', 'board', 'offboard', 'sat', 'sats', 'round', 'node', 'room', 'htlc']
+  const failInvoice = makeFailText({ dev: false, chain: 20000n })
+  const failAddr = makeFailText({ dev: false, chain: 20000n })
+  for (const err of [liveSendErr, ...sendExpiryRefusals.map((m) => new Error(m)), new Error('unexpected ark vtxo failure')]) {
+    for (const [opts, want] of [[{ invoice: true }, BTC_WORDS.refusedLater], [{ invoice: false }, err.message.includes('unexpected') ? BTC_WORDS.refusedLater : BTC_WORDS.refusedChain('0.0002')]]) {
+      const shown = (opts.invoice ? failInvoice : failAddr)(err, opts)
+      assert.equal(shown, want)
+      assert.deepEqual(forbiddenIn(shown), [], shown)
+      for (const word of extra) assert.ok(!new RegExp(`(^|[^a-z])${word}([^a-z]|$)`, 'i').test(shown), `${shown} leaked ${word}`)
+    }
+  }
+  // Developer mode preserves the raw refusal message for diagnostics.
+  const devFail = makeFailText({ dev: true })
+  assert.match(devFail(liveSendErr, { invoice: true }), /288 blocks/)
 })
 
 // #376, seen live in WF1: the payee held the payment past the call's time, and the page said
@@ -501,7 +567,7 @@ test('a payment whose call times out is followed by its hash, not said unsent', 
   const { w } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '50000', total: '50000' }),
-    pay_fee: () => ({ fee: '77', max_route_delay: 218 }),
+    pay_fee: () => payFee(77),
     pay: () => { throw new Error(payErr) },
     pay_status: (a) => ({ state: status, hash: a.hash }),
   })

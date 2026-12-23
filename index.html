@@ -5849,7 +5849,12 @@ function btcFailText(e, { invoice = false } = {}){
     const chain = btcOnchainShown(btcBalance || 0n);
     return !invoice && chain > 0n ? BTC_WORDS.refusedChain(fmtAtoms(chain, 8)) : BTC_WORDS.refusedLater;
   }
-  return BTC_WORDS.failed(prettyErr(e));
+  const why = prettyErr(e);
+  if(!devMode() && /\b(arks?|vtxos?|offboards?)\b/i.test(why)){
+    console.warn('[btc ark] suppressed raw error:', m);
+    return BTC_WORDS.refusedLater;
+  }
+  return BTC_WORDS.failed(why);
 }
 // The page's confirmed coins, drained to one output (the board's funding), unsigned: the ark's
 // server cosigns the board first, then finish() signs it with the page's key.
@@ -9068,6 +9073,9 @@ function renderBalance(){
     // BTC leaving the ark alone (btc-ark.js exitNoteOf): what happened and what it cost, in both modes.
     { const note = kind==='BTC' && btcArk && btcArk.exitNote ? btcArk.exitNote() : null;
       if(note){ const ex=el('div','bt-exit', note); ex.style.cssText='color:var(--amber2,#e0a800);font-size:12px;margin-top:2px'; a.appendChild(ex); } }
+    // The ark's server charging more than the wallet pays by itself to take BTC in or renew it (btc-ark.js feeNote).
+    { const note = kind==='BTC' && btcArk && btcArk.feeNote ? btcArk.feeNote() : null;
+      if(note){ const fe=el('div','bt-exit', note); fe.style.cssText='color:var(--amber2,#e0a800);font-size:12px;margin-top:2px'; a.appendChild(fe); } }
     if(staked>0n) blk('Staked', amt(staked));
     for(const l of vestLots) blk(DEFAULT_WORDS.vestsOn(l.vests), amt(BigInt(l.atoms)));
     // No channel yet: the one thing to do is move the asset to Lightning, which asks for room itself.

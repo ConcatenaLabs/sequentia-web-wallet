@@ -101,16 +101,18 @@ const feesIn = (t, a) => (t.fees || []).filter((f) => f.asset === a).reduce((s, 
 
 test('refused after its coin was made: priced again at once in the same record, the shaping margins counted once', async () => {
   const s = standIn({ refuseShaped: 1 })
-  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => 1_000_000 })
   const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
   assert.ok(q.ok, q.why)
   assert.ok(feesIn(q.ticket, X) >= 192n + SHAPES, 'the first ticket shows the shaping margins in its fees: ' + JSON.stringify(q.ticket.fees))
   const rec = await eng.confirm(q.choice, q.ticket)
   assert.equal(rec.state, 'repricing', 'never failed or returned: ' + JSON.stringify(rec))
   assert.equal(rec.shapeFees, String(SHAPES))
+  assert.deepEqual(rec.avoid, [q.choice.entry.maker])
   const r = await eng.advance(eng.records()[0])
   assert.equal(eng.records().length, 1, 'the same record')
   assert.equal(r.id, rec.id)
+  assert.notEqual(r.maker, q.choice.entry.maker)
   // The new ticket is priced from the coin made (no shaping now), and counts what was paid for it.
   assert.equal(BigInt(r.shapeFees ?? 0), SHAPES, 'what was paid already is kept on the record')
   assert.equal(feesIn(r.ticket, X), 192n + SHAPES, 'the fee line counts the shaping margins once: ' + JSON.stringify(r.ticket.fees))
@@ -124,11 +126,13 @@ test('refused after its coin was made: priced again at once in the same record, 
 
 test('accepted from a coin made first, then the maker\'s offer gone: the re-priced trade counts the shaping margins once', async () => {
   const s = standIn({ refuseShaped: 0, gone: 1 })
-  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => 1_000_000 })
   const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
   const rec = await eng.confirm(q.choice, q.ticket)
   assert.equal(rec.shapeFees, String(SHAPES), 'the shaping payment is paid once the acceptance is made')
   const r = await eng.advance(eng.records()[0])
+  assert.deepEqual(r.avoid, [rec.maker])
+  assert.notEqual(r.maker, rec.maker)
   assert.equal(feesIn(r.ticket, X), 192n + SHAPES, JSON.stringify(r.ticket.fees))
   assert.ok(BigInt(r.ticket.amountIn) <= BigInt(q.ticket.amountIn) + 1n, 'not charged twice: ' + r.ticket.amountIn)
   const done = await eng.advance(eng.records()[0])
@@ -144,7 +148,7 @@ test('refused after its coin was made, twice over: returned, naming the margins 
     if (cmd === 'swap_accept') s.coins().forEach((c) => { if (c.leaf_id.startsWith('shaped')) c.leaf_id = 'old-' + c.leaf_id })
     return orig(cmd, a)
   }
-  const eng = createEngine({ leaves: lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const eng = createEngine({ leaves: lib, fetchJson: s.fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => 1_000_000 })
   const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
   await eng.confirm(q.choice, q.ticket)
   const r = await eng.advance(eng.records()[0])
