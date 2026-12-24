@@ -5373,7 +5373,7 @@ function siteStakingDeps(){
       const ctx = stakeCtx();
       let st;
       try{ st = await stakeRecords.stakingState(ctx); }catch{ st = { state: 'unknown', row: 1 }; }
-      if(st && st.row !== 1){ STAKING = { ...st, key: pub }; DELEG = st.record || null; }
+      if(st && st.row !== 1){ STAKING = { ...st, key: pub, at: Date.now() }; DELEG = st.record || null; }
       const counting = heldStakes().reduce((n, s)=>{
         const x = STAKE_STATES.get(s.txid);
         return n + BigInt((x && x.stake && x.stake.value) || s.atoms || 0);
@@ -5436,8 +5436,39 @@ function siteStakingDeps(){
         try{ waiting = (await stakeRecords.waitingRecords(ctx, { except: record.txid })).map(w => w.signer); }
         catch{ waitingUnchecked = true; }
       }
-      return { id, ...shown, from: record.signer, waiting, waitingUnchecked,
+      return { id, ...shown, from: record.signer, waiting, waitingUnchecked, again: now.row === 3,
         [target ? 'keeps' : 'back']: String(target ? plan.kept : plan.back) };
+    },
+    poolInfo: async (target)=>{
+      const board = await fetchPools().catch(()=> POOLS);
+      const short = poolName(target);
+      const pool = board && Array.isArray(board.pools)
+        ? board.pools.find(p => p && String(p.signer || '').toLowerCase() === String(target || '').toLowerCase())
+        : null;
+      const label = pool && typeof pool.name === 'string' && pool.name.trim() ? pool.name.trim() + ' (' + short + ')' : short;
+      const warnings = [];
+      if(!pool){
+        warnings.push(STAKE_WORDS.notOnBoard);
+      } else {
+        if(pool.declared === false){
+          warnings.push('This signer has not declared itself a pool: it has committed to no payout policy and never asked for delegations. It keeps everything its blocks earn, and nothing on the chain obliges it to pay you.');
+        } else if(!pool.policy_in_force){
+          warnings.push('This pool has committed to no payout policy, so by default it keeps everything its blocks earn. Nothing on the chain obliges it to pay you.');
+        } else if(pool.policy_in_force.mode === 'direct'){
+          warnings.push('This pool pays a committed address. The chain stops it redirecting the reward silently, but does not check that address shares anything with you.');
+        } else if(pool.policy_in_force.mode === 'split'){
+          warnings.push(STAKE_WORDS.potWarning);
+        }
+        for(const q of (pool.policy_pending || [])){
+          const secs = q.blocks_away * ((board && board.block_seconds) || 60);
+          const when = new Date(Date.now() + secs * 1000);
+          warnings.push(STAKE_WORDS.policyChange(poolPayout({ policy_in_force: q }), formatDate(when), Number(q.blocks_away).toLocaleString('en-US')));
+        }
+        if(pool.reliability !== undefined && pool.reliability < 0.5){
+          warnings.push(STAKE_WORDS.lowReliability);
+        }
+      }
+      return { label, warnings };
     },
     dropRecordReview: (id)=>{ _siteRecordReviews.delete(id); },
     confirmRecordReview: async (id, shown)=>{

@@ -102,7 +102,7 @@ A site served on the wallet's origin trades through an open wallet page over the
 origin"): the site posts `{ type: 'hello', from }`, every open wallet page answers
 `{ type: 'here', to, wallet, provider: 'sequentia-web-wallet', mode }`, and the site sends
 `{ type: 'request', id, from, wallet, page, method, params }` to one of them, which answers
-`{ type: 'answer', id, to, wallet, ok, result | error }`.
+`{ type: 'answer', id, to, wallet, ok, result | error, code? }` (with `code` present only for allowlisted documented error codes).
 
 The methods are the provider protocol's (the extension's `doc/PROVIDER.md`), with its params,
 answers and refusals:
@@ -126,7 +126,7 @@ answers and refusals:
 | `prepareCoins({ coins: [{ asset, amount }] })` | this page's dialog when anything moves: "Get coins ready for Pignus?" | `{ moved: [{ asset, amount }] }`: what was moved onto the chain, empty when the coins were there |
 | `getStakerPublicKey()` | silent | `{ staker_pubkey }`: the wallet's staking key (`m/2/0`), compressed 66-hex public key |
 | `getDelegationState()` | silent | `{ stakerPubkey, state, poolSigner, recordAtoms, recordTxid, stakedAtoms, liquidTseqAtoms, canJoin, canMove, canLeave, pendingNotice }`: current delegation state (`none`, `in-pool`, `waiting`, `leaving`, `unknown`), decimal string atom amounts, and action flags; never returns private keys |
-| `delegateToPool({ signer })` | this page's dialog: "Join staking pool for <site>?" or "Switch staking pool for <site>?" | `{ txid, action: 'join' \| 'move', poolSigner }`: validates 66-hex compressed `signer` (`INVALID_PARAMS` before any wallet work), refuses self-delegation (`SELF_DELEGATION`), already delegated (`ALREADY_DELEGATED`), pending step (`PENDING_DELEGATION`), unread/unsupported staking (`STAKING_UNAVAILABLE`), concurrent staking request (`STAKING_BUSY`), and non-BIP39 wallets (`UNSUPPORTED_WALLET`); shows site, action, target pool key, record atoms, max network fee, pending replacement warnings when applicable, and proportional pot forfeit warning when switching |
+| `delegateToPool({ signer })` | this page's dialog: "Join staking pool for <site>?" or "Switch staking pool for <site>?" | `{ txid, action: 'join' \| 'move', poolSigner }`: validates 66-hex compressed `signer` (`INVALID_PARAMS` before any wallet work), refuses self-delegation (`SELF_DELEGATION`), already delegated (`ALREADY_DELEGATED`), pending step (`PENDING_DELEGATION`), unread/unsupported staking (`STAKING_UNAVAILABLE`), concurrent staking request (`STAKING_BUSY`), and non-BIP39 wallets (`UNSUPPORTED_WALLET`); shows site, action, pool name and target pool key, pool-board warnings (undeclared, off-board, no policy, direct/split pot), record atoms, max network fee, pending replacement warnings when applicable, and proportional pot forfeit warning when switching |
 | `undelegatePool()` | this page's dialog: "Leave staking pool for <site>?" | `{ txid, action: 'leave' }`: refuses if not currently delegated (`NOT_DELEGATED`), pending step (`PENDING_DELEGATION`), unread/unsupported staking (`STAKING_UNAVAILABLE`), concurrent staking request (`STAKING_BUSY`), or non-BIP39 wallet (`UNSUPPORTED_WALLET`); shows site, current pool key, returned atoms, max network fee, pending replacement warnings when applicable, and proportional pot forfeit warning |
 
 A connection lasts while the wallet page is open, for the site's page (its address without the

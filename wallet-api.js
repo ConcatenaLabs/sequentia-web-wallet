@@ -536,9 +536,15 @@ export function mountPageApi (ctx) {
             const recordAtoms = decimalAtoms(isSwitch ? review.keeps : (review.recordAtoms ?? review.kept ?? '0'))
             const feeAtoms = decimalAtoms(review.fee ?? '0')
             const replacingPending = !!(review.again || row === 3 || REJOIN_ROWS.has(row))
+            let info = null
+            if (typeof site.staking.poolInfo === 'function') {
+              try { info = await site.staking.poolInfo(review.signer) } catch {}
+            }
+            const poolLabel = (info && typeof info.label === 'string' && info.label) || poolName(review.signer)
             const rows = [
               ['Site', pageKey],
               ['Action', isSwitch ? 'Switch pool' : 'Join pool'],
+              ['Pool', poolLabel],
             ]
             if (isSwitch && review.from) rows.push(['Current pool', review.from])
             rows.push(
@@ -553,6 +559,11 @@ export function mountPageApi (ctx) {
             const warnings = []
             if (isSwitch) {
               warnings.push('Switching pools forfeits any unclaimed proportional pot rewards from your current pool (if it shares rewards via a split pot). Claim or have your share paid out before switching.')
+            }
+            if (info && Array.isArray(info.warnings)) {
+              for (const w of info.warnings) {
+                if (w && !warnings.includes(w)) warnings.push(w)
+              }
             }
             if (replacingPending) {
               warnings.push('An earlier delegation step has not confirmed yet; confirming this action may replace or abandon it (only one can go through).')
@@ -592,7 +603,7 @@ export function mountPageApi (ctx) {
             const name = siteName(pageKey)
             const backAtoms = decimalAtoms(review.back ?? '0')
             const feeAtoms = decimalAtoms(review.fee ?? '0')
-            const replacingPending = row === 3
+            const replacingPending = !!(review.again || row === 3)
             const rows = [
               ['Site', pageKey],
               ['Action', 'Leave pool'],

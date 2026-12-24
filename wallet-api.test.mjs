@@ -751,4 +751,60 @@ test('error-code allowlist strips internal and numeric codes; formatDelegationSt
   assert.match(prepSpend, /checkSignableSeed\(\)/)
   assert.match(block, /bip39Phrase\(\)/)
   assert.match(block, /UNSUPPORTED_WALLET/)
+  assert.match(block, /STAKING = \{ \.\.\.st, key: pub, at: Date\.now\(\) \}/)
+  assert.match(prepSpend, /again: now\.row === 3/)
+  assert.match(block, /poolInfo: async \(target\)=>/)
+})
+
+test('delegateToPool renders poolInfo label and pool-board warnings in the approval dialog and tolerates poolInfo failure', async () => {
+  const POOL_A = '02' + 'aa'.repeat(32)
+  const L = fakeLeaves({ mode: 'user' })
+  const posted = []
+  const ch = { postMessage: (m) => posted.push(m), onmessage: null }
+  const shown = []
+  let poolInfoImpl = async () => ({
+    label: 'Alpha Pool (Pool 02aaaaaa)',
+    warnings: ['This signer has not declared itself a pool: it keeps everything its blocks earn.'],
+  })
+  const site = {
+    unlocked: () => true,
+    account: () => ({ network: 'sequentia-testnet', address: 'tb1qx' }),
+    staking: {
+      stakerPublicKey: () => '02' + 'cc'.repeat(32),
+      delegationState: async () => ({ stakerPubkey: '02' + 'cc'.repeat(32), stakingState: { state: 'none', row: 10 }, stakedAtoms: '0', liquidTseqAtoms: '1000000' }),
+      prepareJoinReview: async (signer) => ({ id: 'j1', kind: 'join', signer, kept: '1000000', recordAtoms: '1000000', fee: '15000', coin: 'ab:0' }),
+      dropRecordReview: () => {},
+      confirmRecordReview: async () => ({ kind: 'join', txid: '22'.repeat(32) }),
+      poolInfo: (signer) => poolInfoImpl(signer),
+    },
+  }
+  mountPageApi({
+    leaves: L, assetMeta: () => ({}), fmtAtoms: String, channel: ch, site,
+    confirm: async (d) => { shown.push(d); return /^Connect /.test(d.title) },
+  })
+  const ask = async (msg) => {
+    const n = posted.length
+    ch.onmessage({ data: msg })
+    for (let i = 0; i < 50 && posted.length === n; i++) await new Promise((r) => setTimeout(r, 1))
+    return posted[posted.length - 1]
+  }
+  ch.onmessage({ data: { type: 'hello', from: 'pinfo1' } })
+  const W = posted.pop().wallet
+  const page = 'https://sequentiatestnet.com/pools/'
+  await ask({ type: 'request', id: 1, from: 'pinfo1', wallet: W, page, method: 'connect' })
+  shown.pop()
+
+  // Renders pool label and warnings from poolInfo
+  let a = await ask({ type: 'request', id: 2, from: 'pinfo1', wallet: W, page, method: 'delegateToPool', params: { signer: POOL_A } })
+  assert.equal(a.ok, false)
+  const d1 = shown.pop()
+  assert.equal(Object.fromEntries(d1.rows)['Pool'], 'Alpha Pool (Pool 02aaaaaa)')
+  assert.match(d1.warning, /has not declared itself a pool/i)
+
+  // Gracefully tolerates poolInfo throwing, falling back to Pool <prefix>
+  poolInfoImpl = async () => { throw new Error('network error') }
+  a = await ask({ type: 'request', id: 3, from: 'pinfo1', wallet: W, page, method: 'delegateToPool', params: { signer: POOL_A } })
+  assert.equal(a.ok, false)
+  const d2 = shown.pop()
+  assert.equal(Object.fromEntries(d2.rows)['Pool'], 'Pool 02aaaaaa')
 })
