@@ -248,17 +248,19 @@ export const FOLLOW_MS = 250
 export function nextJob (queue, now, holdUntil = 0, turnMs = SYNC_TURN_MS, followUntil = 0, turnTaken = false) {
   const i = queue.findIndex((q) => q.first)
   if (turnTaken && i >= 0) return i
-  const k = queue.findIndex((q) => !q.first)
-  if (k >= 0 && queue[k].queued != null && now - queue[k].queued >= (queue[k].turnMs ?? turnMs)) return k
+  const k = queue.findIndex((q) => !q.first && q.queued != null && now - q.queued >= (q.turnMs ?? turnMs))
+  if (k >= 0) return k
   if (i >= 0) return i
   if (now < followUntil) return -1
   return queue.findIndex((q) => q.unheld || now >= holdUntil)
 }
 // When a queue that `nextJob` left waiting may move again, at `now`: the end of a hold, or sooner
-// the oldest job's turn.
+// the earliest waiting job's turn.
 export function nextWake (queue, now, holdUntil, turnMs = SYNC_TURN_MS, followUntil = 0) {
-  const k = queue.findIndex((q) => !q.first)
-  const turn = k >= 0 && queue[k].queued != null ? queue[k].queued + (queue[k].turnMs ?? turnMs) : Infinity
+  let turn = Infinity
+  for (const q of queue) {
+    if (!q.first && q.queued != null) turn = Math.min(turn, q.queued + (q.turnMs ?? turnMs))
+  }
   const hold = now < followUntil ? followUntil : holdUntil
   return Math.max(1, Math.min(now < hold ? hold : Infinity, turn) - now)
 }
@@ -297,7 +299,7 @@ export async function leafLibraryThread (storeRoot, opts = {}) {
     exists: (mnemonic) => q.call('exists', { mnemonic }),
     open: async (mnemonic, nodePassword) => { await q.call('open', { mnemonic, nodePassword }); return wallet },
     create: async (mnemonic, config) => { await q.call('create', { mnemonic, config }); return wallet },
-    stop: () => worker.terminate(),
+    stop: () => { q.stop(); return worker.terminate() },
   }
 }
 
@@ -309,7 +311,10 @@ export async function leafLibraryThread (storeRoot, opts = {}) {
 // -> { call(op, args, first, unheld, turnMs), atomic(fn, first), hold(ms) }.
 export function libraryQueue (run, { onSlow = null, onTime = null, slowMs = 5000, turnMs = SYNC_TURN_MS, followMs = FOLLOW_MS } = {}) {
   const queue = []
-  let next = 1, busy = false, holdUntil = 0, followUntil = 0, timer = null, turnTaken = false
+  let next = 1, busy = false, holdUntil = 0, followUntil = 0, timer = null, timerAt = Infinity, turnTaken = false
+  function clearTimer () {
+    if (timer) { clearTimeout(timer); timer = null; timerAt = Infinity }
+  }
   // What one job cost, told to the program.
   function told (op, args, started, waited, first, m) {
     if (onSlow && Date.now() - started > slowMs) { try { onSlow((args && args.name) || op, Date.now() - started, m.detail || null) } catch {} }
@@ -346,7 +351,19 @@ export function libraryQueue (run, { onSlow = null, onTime = null, slowMs = 5000
     if (busy || !queue.length) return
     const now = Date.now()
     const i = nextJob(queue, now, holdUntil, turnMs, followUntil, turnTaken)
-    if (i < 0) { if (!timer) timer = setTimeout(() => { timer = null; pump() }, nextWake(queue, now, holdUntil, turnMs, followUntil)); return }
+    if (i < 0) {
+      const wait = nextWake(queue, now, holdUntil, turnMs, followUntil)
+      if (Number.isFinite(wait)) {
+        const at = now + wait
+        if (!timer || at < timerAt) {
+          clearTimer()
+          timerAt = at
+          timer = setTimeout(() => { timer = null; timerAt = Infinity; pump() }, wait)
+        }
+      }
+      return
+    }
+    clearTimer()
     const job = queue.splice(i, 1)[0]
     // A job that is not first, run while a first one waits, took a turn: the first one runs next.
     turnTaken = !job.first && queue.some((q) => q.first)
@@ -356,7 +373,7 @@ export function libraryQueue (run, { onSlow = null, onTime = null, slowMs = 5000
   }
   const call = (op, args, first = false, unheld = false, turn = undefined) => new Promise((ok, no) => { queue.push({ id: next++, op, args, first, unheld, turnMs: turn, ok, no, queued: Date.now() }); pump() })
   const atomic = (turn, first = false) => new Promise((ok, no) => { queue.push({ turn, first, unheld: false, ok, no, queued: Date.now() }); pump() })
-  return { call, atomic, hold: (ms) => { holdUntil = Math.max(holdUntil, Date.now() + ms) } }
+  return { call, atomic, hold: (ms) => { holdUntil = Math.max(holdUntil, Date.now() + ms) }, stop: clearTimer }
 }
 
 // The thread's side of leafLibraryThread.

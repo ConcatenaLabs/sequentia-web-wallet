@@ -115,3 +115,65 @@ test('two busy loops of ordinary commands never keep a first command waiting pas
   const before = after.indexOf('taker')
   assert.ok(before >= 0 && before <= 1, `the taker ran after at most one ordinary command: ${after.join(',')}`)
 })
+
+test('a shorter-turn job behind an older ordinary job still takes its turn and wakes on time', () => {
+  const q = [
+    { id: 1, name: 'coins', queued: 0 },
+    { id: 2, name: 'sync', unheld: true, queued: 100, turnMs: 2000 },
+    { id: 3, name: 'swap_offer', first: true, queued: 500 },
+  ]
+  assert.equal(nextJob(q, 2099, 0, 10_000), 2, 'takers still go first before the shorter turn')
+  assert.equal(nextJob(q, 2100, 0, 10_000), 1, 'the sync slice takes its own turn ahead of takers despite an older upkeep job')
+  assert.equal(nextWake(q.slice(0, 2), 500, 50_000, 10_000), 1600, 'nextWake uses the earliest turn across waiting jobs')
+  const both = [
+    { id: 1, name: 'coins', queued: 0 },
+    { id: 2, name: 'sync', unheld: true, queued: 8000, turnMs: 2000 },
+    { id: 3, name: 'swap_offer', first: true, queued: 9000 },
+  ]
+  assert.equal(nextJob(both, 10_000, 0, 10_000), 0, 'when both have waited their turn, the older job runs first')
+})
+
+test('a late sync behind upkeep commands still progresses promptly under a steady stream of takers', async () => {
+  const ran = []
+  const q = libraryQueue(async (job) => {
+    ran.push(job.args.name)
+    await new Promise((r) => setTimeout(r, 5))
+    return { ok: true, value: null }
+  }, { turnMs: 400, followMs: 10 })
+  let active = true
+  const upkeep = (async () => { while (active) await q.call('command', { name: 'coins' }) })()
+  const takers = (async () => { while (active) await Promise.all([q.call('command', { name: 'firm' }, true), q.call('command', { name: 'firm' }, true)]) })()
+  await new Promise((r) => setTimeout(r, 15))
+  const t0 = Date.now()
+  for (let i = 0; i < 4; i++) await q.call('command', { name: 'sync' }, false, true, 35)
+  const took = Date.now() - t0
+  active = false
+  await Promise.all([upkeep, takers])
+  assert.equal(ran.filter((n) => n === 'sync').length, 4)
+  assert.ok(ran.filter((n) => n === 'firm').length > 0, 'takers still ran')
+  assert.ok(took < 500, `4 late sync slices finished within their bounded turns, not upkeep turns: ${took} ms`)
+})
+
+test('a stale hold timer never strands an unheld sync slice past followMs, and a shorter turnMs wakes sooner', async () => {
+  const ran = []
+  const q = libraryQueue(async (job) => {
+    ran.push(job.args.name)
+    await new Promise((r) => setTimeout(r, 5))
+    return { ok: true, value: null }
+  }, { turnMs: 1500, followMs: 25 })
+  q.hold(4000)
+  const upkeep = q.call('command', { name: 'coins' })
+  // A taker runs while the 1500 ms hold/turn timer is armed, then sets followUntil (+25 ms).
+  await q.call('command', { name: 'firm' }, true)
+  const t0 = Date.now()
+  await q.call('command', { name: 'sync' }, false, true)
+  const syncTook = Date.now() - t0
+  assert.ok(syncTook < 250, `unheld sync ran right after followMs instead of waiting on stale timer: ${syncTook} ms`)
+  // On a still-held queue with upkeep waiting on its 1500 ms turn, a shorter-turn job wakes on time.
+  const t1 = Date.now()
+  await q.call('command', { name: 'short' }, false, false, 40)
+  const shortTook = Date.now() - t1
+  assert.ok(shortTook < 250, `shorter-turn job rescheduled the wake timer: ${shortTook} ms`)
+  q.hold(0)
+  await upkeep
+})
