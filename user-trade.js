@@ -397,9 +397,13 @@ export function tradeSteps ({ r = null, quote = null, payAsset, receiveAsset, na
   const keys = sell
     ? [['invoice', W.stepReadyBtc], ['firm', W.stepFirm], ['check', W.stepCheck], ['priced', W.stepPriced],
         ['send', W.stepSendAsset(asset)], ['wait-btc', W.stepWaitBtc], ['finish', W.stepFinish], ['done', W.stepDone]]
-    : [['firm', W.stepFirm], ['check', W.stepCheck], ['priced', W.stepPriced], ['ready', W.stepReadyAsset(asset)],
-        ['wait-other', W.stepWaitOther(asset)], ['final', W.stepFinal(asset)], ['send-btc', W.stepSendBtc],
-        ['take', W.stepTakeAsset(asset)], ['finish', W.stepFinish], ['done', W.stepDone]]
+    : (r && r.hold)
+      ? [['firm', W.stepFirm], ['check', W.stepCheck], ['priced', W.stepPriced], ['ready', W.stepReadyAsset(asset)],
+          ['send-btc', W.stepSendBtc], ['wait-other', W.stepWaitOther(asset)], ['take', W.stepTakeAsset(asset)],
+          ['finish', W.stepFinish], ['done', W.stepDone]]
+      : [['firm', W.stepFirm], ['check', W.stepCheck], ['priced', W.stepPriced], ['ready', W.stepReadyAsset(asset)],
+          ['wait-other', W.stepWaitOther(asset)], ['final', W.stepFinal(asset)], ['send-btc', W.stepSendBtc],
+          ['take', W.stepTakeAsset(asset)], ['finish', W.stepFinish], ['done', W.stepDone]]
   let at
   if (!r) at = quote || keys[0][0]
   else if (r.state === 'returned' || r.state === 'failed') {
@@ -407,6 +411,7 @@ export function tradeSteps ({ r = null, quote = null, payAsset, receiveAsset, na
   } else if (r.state === 'settled') at = 'done'
   else if (sell) at = r.state === 'confirming' ? 'send' : r.btcPaid ? 'finish' : 'wait-btc'
   else if (r.state === 'confirming') at = 'ready'
+  else if (r.hold) at = !r.preimage ? (r.payAnswered ? 'wait-other' : 'send-btc') : r.receiveState !== 'received' ? 'take' : 'finish'
   else if (r.state === 'waiting') at = r.receiveState && r.receiveState !== 'waiting' ? 'final' : 'wait-other'
   else at = !r.preimage ? 'send-btc' : r.receiveState !== 'received' ? 'take' : 'finish'
   const i = keys.findIndex(([k]) => k === at)
@@ -2510,7 +2515,7 @@ export function createEngine (deps) {
       } else if (rec.source === 'btc-gateway' && rec.hash) {
         // Selling: a payment under the hash is the wallet's lock. Buying: a receive under it.
         const mine = rec.dir === 'sell' ? ((await run('lightning_payments')) || {})[rec.hash] : ((await run('lightning_receives')) || {})[rec.hash]
-        if (mine) { rec.state = rec.dir === 'sell' ? 'sent' : 'waiting'; rec.sentAt = now() } else notFound('not made')
+        if (mine) { rec.state = rec.dir === 'sell' || rec.hold ? 'sent' : 'waiting'; rec.sentAt = now() } else notFound('not made')
       } else notFound('not made')
       put(rec)
       if (rec.state !== 'sent' && rec.state !== 'waiting') return rec

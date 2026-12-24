@@ -74,8 +74,10 @@ export const REACTION_SECONDS = 3600
 // Buying with BTC, how long the wallet waits for the maker to pay its asset into the wallet's
 // receive. Nothing of the wallet's has moved by then: past it the trade comes back.
 export const MAKER_LOCK_MS = 5 * 60 * 1000
-// A Bitcoin invoice the wallet pays must have at least this long to run.
+// A Bitcoin invoice the wallet pays must have at least this long to run (v1 unheld mode), or
+// HOLD_INVOICE_LEFT_SECONDS when paying a hold invoice immediately on confirm.
 export const INVOICE_LEFT_SECONDS = 600
+export const HOLD_INVOICE_LEFT_SECONDS = 60
 // Buying with BTC on a lock straight from the maker, the wait the page states before the library's
 // first answer: what the maker's lock usually takes, and the wallet's read of it. No rule bounds it:
 // past MAKER_LOCK_MS the trade comes back.
@@ -242,12 +244,12 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
       for (let i = 0; i < 4; i++) {
         let o, d, rq, sq
         step('firm')
-        try { o = await post(entry.maker + '/v1/btc/firm', { give_asset: receiveAsset, want_asset: 'BTC', give: String(give) }) }
+        try { o = await post(entry.maker + '/v1/btc/firm', { give_asset: receiveAsset, want_asset: 'BTC', give: String(give), hold: true }) }
         catch (e) { log('[user trade] maker btc firm:', e.message); return null }
         held = () => release(entry.maker, o && o.swap)
         step('check')
         try { d = await b.decode(o.invoice) } catch (e) { log('[user trade] btc decode:', e.message); release(entry.maker, o.swap); return null }
-        const needed = INVOICE_LEFT_SECONDS + 1800
+        const needed = o.hold === true ? HOLD_INVOICE_LEFT_SECONDS : INVOICE_LEFT_SECONDS + 1800
         const expired = () => {
           const left = d.expires_at - now() / 1000
           if (left >= needed) return false
@@ -344,6 +346,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     rec.minFinalCltv = choice.btc.decoded.min_final_cltv; rec.routeFee = String(choice.btc.routeFee); rec.routeDelay = choice.btc.routeDelay
     rec.receiveAsset = choice.btc.receiveQuote.asset; rec.claimed = choice.btc.receiveQuote.claimed
     rec.settleTargets = [{ asset: choice.btc.settle.asset, value: choice.btc.settle.value, fee: choice.btc.settle.fee }]
+    if (o.hold === true) rec.hold = true
     write(rec)
     // A receive that no longer matches what was shown: nothing of the wallet's has moved, so it is a
     // price no longer held, as a payment's is above.
@@ -361,6 +364,29 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     // maker that locks through the operator instead.
     const info = await run('info').catch(() => null)
     const lockReq = await askLock(rec, o, info, choice.btc.receiveQuote.amount, write)
+    if (rec.hold) {
+      // Hold-first buy: hand the desk the receive / lock request first, then send the BTC hold
+      // payment without blocking (`wait: false`) and nudge the desk so it locks and settles.
+      try {
+        await post(rec.maker + '/v1/btc/lock', lockBody(rec))
+      } catch (e) {
+        log('[user trade] the maker did not accept the hold lock:', e && e.message)
+        return returned(rec, { why: (e && e.message) || 'the other side did not accept the trade', release: true }, write)
+      }
+      rec.state = 'sent'; rec.sentAt = now(); rec.paying = true
+      write(rec)
+      const st = await payOnce(rec, { wait: false, write })
+      if (st.state === 'failed') {
+        return returned(rec, { why: st.reason || 'the payment failed', release: true }, write)
+      }
+      if (st.state === 'complete' && st.preimage) {
+        rec.preimage = st.preimage
+        write(rec)
+        return rec
+      }
+      post(rec.maker + '/v1/btc/paid', { swap: rec.swap }).catch(() => {})
+      return rec
+    }
     // Nothing of the wallet's is locked until it pays the BTC, which waits for its asset to be held.
     // From here the trade is under way whatever the maker answers now: a lock it refused is asked for
     // again as the trade is followed, and one it never makes lapses and the trade comes back.
@@ -470,6 +496,7 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     if (rec.ending) return finishEnding(rec)
     const rcv = ((await run('lightning_receives')) || {})[rec.hash] || {}
     if (rec.leg !== 'htlc-2') rec.receiveState = rcv.state || null
+    if (rec.hold) return advanceBuyHold(rec, rcv)
     if (rec.state === 'waiting' && rec.leg === 'htlc-2') {
       const next = await waitLock(rec, rcv)
       if (next === 'wait') return put(rec)
@@ -570,6 +597,97 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     return put(rec)
   }
 
+  // Buying with a hold invoice: follow the non-blocking BTC payment via `payStatus` until the desk
+  // locks and settles (revealing the preimage) or cancels the hold (returning the BTC cleanly),
+  // then claim whichever leg the desk locked (htlc-2 or htlc-1 fallback) and settle into a round.
+  async function advanceBuyHold (rec, rcv) {
+    if (rec.state === 'waiting') { rec.state = 'sent'; rec.sentAt = rec.sentAt || now(); put(rec) }
+    if (rec.state === 'sent' && !rec.preimage) {
+      // If the leaf library already learned the preimage (e.g. desk settled and posted it to the
+      // operator while the local BTC wallet store was reset), adopt it rather than abandoning.
+      const libPreimage = await knownHoldPreimage(rec, rcv)
+      if (libPreimage) {
+        rec.preimage = libPreimage
+        put(rec)
+      }
+    }
+    if (rec.state === 'sent' && !rec.preimage) {
+      const st = await payState(rec)
+      if (st.state === 'pending') {
+        post(rec.maker + '/v1/btc/paid', { swap: rec.swap }).catch(() => {})
+        return put(rec)
+      }
+      if (st.state === 'unknown') return put(rec)
+      if (st.state === 'failed' || st.state === 'none') {
+        // Before treating a missing/failed local payment as terminal after pay was called, check
+        // whether the desk already locked or settled the swap (protects against a reset BTC store
+        // abandoning a live or settled hold trade).
+        if (rec.payCalledAt) {
+          const desk = await post(rec.maker + '/v1/btc/paid', { swap: rec.swap }).catch(() => null)
+          if (desk && ['locking', 'locked', 'settled', 'done'].includes(desk.state)) return put(rec)
+        }
+        const why = !rec.payCalledAt ? 'the trade did not finish starting' : (st.reason || 'the payment did not go through')
+        return returned(rec, { why, release: true })
+      }
+      if (st.state !== 'complete') return put(rec)
+      rec.preimage = st.preimage
+      put(rec)
+      await claimHold(rec, rcv)
+      await run('sync').catch((e) => log('[user trade] sync:', e.message))
+    }
+    if (rec.preimage && (!rec.posted || rec.receiveState !== 'received')) {
+      const rcvNow = ((await run('lightning_receives').catch(() => null)) || {})[rec.hash] || rcv
+      await claimHold(rec, rcvNow)
+    }
+    if (rec.preimage) {
+      let leaf = null
+      if (rec.leg === 'htlc-2') {
+        const l = ((await run('locks').catch(() => null)) || []).find((x) => x && x.role === 'payee' && x.hash === rec.hash) || {}
+        rec.receiveState = l.state === 'claimed' ? 'received' : 'held'
+        if (l.state !== 'claimed') return put(rec)
+        leaf = Array.isArray(l.claimed_into) ? l.claimed_into[0] : null
+      } else {
+        const r2 = ((await run('lightning_receives')) || {})[rec.hash] || {}
+        rec.receiveState = r2.state || null
+        if (r2.state !== 'received') return put(rec)
+        leaf = r2.leaf
+      }
+      if (leaf && (rec.settleTargets || []).length === 1 && !rec.settleTargets[0].leaf_id) { rec.settleTargets = [{ ...rec.settleTargets[0], leaf_id: leaf }]; put(rec) }
+      if ((await settleStep(rec)) === 'settled') { rec.state = 'settled'; rec.settledAt = now() }
+    }
+    return put(rec)
+  }
+
+  async function knownHoldPreimage (rec, rcv) {
+    if (rcv && rcv.preimage) return rcv.preimage
+    const locks = (await run('locks').catch(() => null)) || []
+    const l = locks.find((x) => x && x.role === 'payee' && x.hash === rec.hash)
+    if (l && l.preimage) return l.preimage
+    return null
+  }
+
+  async function claimHold (rec, rcv) {
+    const rNow = ((await run('lightning_receives').catch(() => null)) || {})[rec.hash] || rcv || {}
+    if (rec.leg === 'htlc-2') {
+      if (rNow && rNow.state && rNow.state !== 'waiting' && rNow.state !== 'failed') {
+        rec.leg = 'htlc-1'
+        rec.receiveState = rNow.state
+        put(rec)
+        log('[user trade] the maker locked through the operator')
+      } else {
+        const l = ((await run('locks').catch(() => null)) || []).find((x) => x && x.role === 'payee' && x.hash === rec.hash)
+        if (l && l.state === 'claimed') { rec.posted = true; put(rec); return }
+        if (l && l.state && l.state !== 'asked') { await handLock(rec); return }
+        return
+      }
+    }
+    if (!rec.posted) await postPreimage(rec)
+    if (rNow.state !== 'received') {
+      try { await run('lightning_receive_preimage', { hash: rec.hash, preimage: rec.preimage }) }
+      catch (e) { log('[user trade] receive preimage:', e && e.message) }
+    }
+  }
+
   // Just before the BTC goes out. A purchase found ready a while ago (RECHECK_MS: the page closed, or
   // the wallet's Lightning did not answer, since) is checked to be held still, as when it was found
   // ready: a lock or a leaf that will never do returns the trade, nothing paid; one not held yet
@@ -636,15 +754,15 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
   // Pays the purchase's BTC, once: the call is recorded before it goes out, and as answered once the
   // wallet's Lightning answers it (a call that throws, or whose page closed, is not). A lock bound
   // that is not a positive whole number of blocks is refused before any wallet is asked.
-  async function payOnce (rec) {
+  async function payOnce (rec, { wait = true, write = put } = {}) {
     const b = B()
     const maxDelay = payLock(b, rec)
     if (b && maxDelay == null) return { state: 'failed', reason: 'refused: the payment\'s lock bound is not a positive whole number of blocks' }
-    rec.payCalledAt = now(); rec.payAnswered = false; put(rec)
+    rec.payCalledAt = now(); rec.payAnswered = false; write(rec)
     payCalls.set(rec.hash, (payCalls.get(rec.hash) || 0) + 1)
     try {
-      const st = await b.pay({ invoice: rec.invoiceBtc, maxFeeSats: big(rec.routeFee), maxDelay })
-      rec.payAnswered = true; put(rec)
+      const st = await b.pay({ invoice: rec.invoiceBtc, maxFeeSats: big(rec.routeFee), maxDelay, ...(wait === false ? { wait: false } : {}) })
+      rec.payAnswered = true; write(rec)
       return st
     } catch (e) {
       log('[user trade] the payment did not answer:', e && e.message)
@@ -699,12 +817,12 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     return returned(rec, e)
   }
 
-  function returned (rec, { why, whyKind, release: rel } = {}) {
+  function returned (rec, { why, whyKind, release: rel } = {}, write = put) {
     if (rel) release(rec.maker, rec.swap)
     rec.state = 'returned'; rec.returnedAt = now()
     if (why) rec.why = why
     if (whyKind) rec.whyKind = whyKind
-    return put(rec)
+    return write(rec)
   }
 
   // Hands the library the preimage of a purchase on a lock whose BTC is paid (`lock_preimage`: kept,

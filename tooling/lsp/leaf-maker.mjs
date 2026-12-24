@@ -2070,7 +2070,7 @@ async function main () {
       }
       if (desk && p.startsWith('/v1/btc/')) {
         const r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0, requestSource(req))
-        if (r) { if (p === '/v1/btc/paid') tick(); return send(res, r[0], r[1]) }
+        if (r) { if (p === '/v1/btc/paid') { desk.stepNow().catch((e) => log('btc:', e.message)); tick() } return send(res, r[0], r[1]) }
       }
       if (p === '/v1/firm') return await firmOfferResponse(admitFirm, async () => {
         const asked = Date.now()
