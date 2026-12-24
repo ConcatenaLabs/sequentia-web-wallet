@@ -201,9 +201,10 @@ test('end to end: a payer pays alice@ in an amount it chooses; the open wallet m
     let ended = null;
     const forged = { id: 'e'.repeat(32), kind: 'invoice', msat: 5_000_000n, metadata: lnurlMetadata('mallory', DOMAIN), at: Date.now(), resolve: (x) => { ended = x; } };
     forged.timer = setTimeout(() => {}, 2500);
-    s.svc.__test__.pending.get('alice').set(forged.id, forged);
-    for (let i = 0; i < 300 && !ended; i++) await new Promise((ok) => setTimeout(ok, 10));
-    clearTimeout(forged.timer);
+    try {
+      s.svc.__test__.pending.get('alice').set(forged.id, forged);
+      for (let i = 0; i < 300 && !ended; i++) await new Promise((ok) => setTimeout(ok, 10));
+    } finally { clearTimeout(forged.timer); }
     assert.deepEqual(ended, { refused: true });
     assert.equal(asked.length, before, 'no invoice was made for it');
 
@@ -556,8 +557,7 @@ test('the default name while the service does not answer: unreachable, asked aga
     const name = await ensured;
     assert.ok(name); assert.equal(w.unreachable(), false); assert.equal(w.name(), name);
     assert.ok(changes >= 2, 'the page is told both times, so it redraws without a reload');
-    w.stop();
-  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+  } finally { w.stop(); await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
 });
 
 test('new names are limited per network; a key re-registering its own name is not', async () => {
@@ -577,14 +577,14 @@ test('the default name while new names from the network are limited: refused() s
   const s = await serveAt({ cfg: { newBurst: 1, newEveryMs: 400 } });
   let key = nameKey(PHRASE), changes = 0;
   const store = new Map();
-  // Another wallet on the same network takes the one new name allowed now.
-  assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(nameKey(OTHER), 'first'))).status, 200);
   const w = mountLnAddress({
     base: s.base, domain: DOMAIN, key: () => key, invoice: async () => { throw new Error('none') }, code: async () => null,
     store: { get: (x) => store.get(x) ?? null, set: (x, v) => (v == null ? store.delete(x) : store.set(x, v)) },
     retryMs: 100, onChange: () => { changes++ },
   });
   try {
+    // Another wallet on the same network takes the one new name allowed now.
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(nameKey(OTHER), 'first'))).status, 200);
     const ensured = w.ensure();
     await new Promise((ok) => setTimeout(ok, 60));
     assert.equal(w.refused(), 'busy'); assert.equal(w.name(), null); assert.equal(w.unreachable(), false);
@@ -649,10 +649,11 @@ test('a kept name is shown only once the service confirms it, and a lookup that 
   const slow = (url, opts) => (hang && String(url).includes('/mine')
     ? new Promise((_, no) => opts && opts.signal && opts.signal.addEventListener('abort', () => no(Object.assign(new Error('aborted'), { name: 'AbortError' }))))
     : fetch(url, opts));
+  let w = null;
   try {
     await post(`${s.base}/lnaddr/-/register`, reg(k, 'keptname'));
     const store = new Map([['lnaddr.name', 'keptname']]);
-    const w = mountLnAddress({ base: s.base, domain: DOMAIN, key: () => k, invoice: async () => { throw new Error('none') }, code: async () => null,
+    w = mountLnAddress({ base: s.base, domain: DOMAIN, key: () => k, invoice: async () => { throw new Error('none') }, code: async () => null,
       store: { get: (x) => store.get(x) ?? null, set: (x, v) => (v == null ? store.delete(x) : store.set(x, v)) }, fetch: slow, lookUpTimeoutMs: 200 });
     assert.equal(w.verified(), false, 'not shown before the service answers');
     const t0 = Date.now();
@@ -662,8 +663,7 @@ test('a kept name is shown only once the service confirms it, and a lookup that 
     hang = false;
     await w.recover();
     assert.equal(w.verified(), true); assert.equal(w.unreachable(), false);
-    w.stop();
-  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+  } finally { if (w) w.stop(); await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
 });
 
 test('the name a key holds (/mine) is looked up by an index and limited per network', async () => {
@@ -990,4 +990,28 @@ test('known global rejection preserves network and pair tokens', async () => {
     clock += 1000;
     assert.equal(sigTake(req('198.51.100.1'), b.pub), true);
   } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('stop() halts an in-flight ensure retry loop immediately so a failed test exits cleanly', async () => {
+  const s = await serveAt();
+  const k = nameKey(PHRASE);
+  const store = new Map();
+  let calls = 0;
+  const w = mountLnAddress({
+    base: s.base, domain: DOMAIN, key: () => k, invoice: async () => { throw new Error('none') }, code: async () => null,
+    store: { get: (x) => store.get(x) ?? null, set: (x, v) => (v == null ? store.delete(x) : store.set(x, v)) },
+    retryMs: 40, fetch: () => { calls++; return Promise.reject(new TypeError('fetch failed')); },
+  });
+  try {
+    const ensured = w.ensure();
+    await new Promise((ok) => setTimeout(ok, 100));
+    assert.equal(w.unreachable(), true);
+    assert.ok(calls >= 1);
+    w.stop();
+    const settled = await Promise.race([ensured.then(() => true), new Promise((ok) => setTimeout(() => ok(false), 500))]);
+    assert.equal(settled, true, 'stop() ends ensure() promptly instead of retrying forever');
+    const after = calls;
+    await new Promise((ok) => setTimeout(ok, 120));
+    assert.equal(calls, after, 'no further retries after stop()');
+  } finally { w.stop(); await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
 });
