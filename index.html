@@ -1990,7 +1990,7 @@ import { chainOf } from './covenant-fill-host.js';
 import { initCoinJoin, setCoinjoinBase, status as cjStatusApi, availableLanes, mix as cjMix, mixBitcoin as cjMixBtc } from './coinjoin.js';
 import { takeMarketWalk } from './swap.js';
 import { decodeBolt11 } from './bolt11.js';
-import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, namePinClick, namePinMark, readNamePinStore, namePinOf, storedNamePin, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
+import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, namePinClick, namePinMark, nameRegistrationInfo, readNamePinStore, namePinOf, storedNamePin, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
 import { createVault, ELECTRUM_SEGWIT, MIN_PASSWORD_LEN } from './vault.js';
 import { lnHistoryRows, swapLine as lnSwapLine, railLine as lnRailLine, plainLine as lnPlainLine } from './ln-history.js';
 import { displayPair } from './swap.js';
@@ -10811,15 +10811,40 @@ function modalRows(rows){
   // or a key another confirmation stored, is shown and the click stops.
   if(rows.pins && rows.pins.length){
     const seen=new Set();
+    const recentChecks=[];
     for(const p of rows.pins){
       if(!p || !p.address || seen.has(p.address)) continue;
       seen.add(p.address);
       let line='';
       try{ line=NAME_WORDS.firstPay(p.address, namePinMark(p.key)); }catch{ line=''; }
-      if(line) c.appendChild(el('p','sub name-pin', line));
+      if(line) c.insertBefore(el('p','sub name-pin', line), act);
+      const reg=p.registeredAt ? nameRegistrationInfo(p.registeredAt) : null;
+      if(reg){
+        c.insertBefore(el('p', reg.recent ? 'warn name-pin-age' : 'sub name-pin-age', reg.text), act);
+        if(reg.recent){
+          const lbl=el('label','name-pin-confirm');
+          lbl.style.cssText='display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:13px;cursor:pointer';
+          const cb=document.createElement('input'); cb.type='checkbox'; cb.className='name-pin-ack';
+          cb.style.cssText='width:auto;margin:3px 0 0;flex:0 0 auto';
+          lbl.appendChild(cb); lbl.appendChild(el('span','', NAME_WORDS.confirmRecent));
+          c.insertBefore(lbl, act);
+          recentChecks.push(cb);
+        }
+      }
+    }
+    let submitted=false;
+    if(recentChecks.length){
+      const syncAck=()=>{ if(submitted) return; ok.disabled = !recentChecks.every(cb=>cb.checked); };
+      for(const cb of recentChecks) cb.addEventListener('change', syncAck);
+      syncAck();
     }
     ok.addEventListener('click', (ev)=>{
-      namePinClick({ pins: rows.pins, store: rows.store }, ev, (text)=>{ st.className='status err'; st.textContent=text; });
+      const passed=namePinClick({ pins: rows.pins, store: rows.store }, ev, (text)=>{ st.className='status err'; st.textContent=text; },
+        recentChecks.length ? { recentConfirmed: ()=> recentChecks.every(cb=>cb.checked) } : undefined);
+      if(passed){
+        submitted=true;
+        for(const cb of recentChecks) cb.disabled=true;
+      }
     }, true);
   }
   return {m, ok, st};

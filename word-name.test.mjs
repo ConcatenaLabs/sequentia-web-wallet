@@ -69,14 +69,20 @@ function wallet (base, phrase, store = new Map()) {
 
 test('over the service: a third word only when two are taken; a restore gets the same name back', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wordname-'));
-  let s = await serveAt(dir);
   const mine = wordNameCandidates(nameKey(PHRASE).pub);
+  const o = nameKey(OTHER), t = Math.floor(Date.now() / 1000);
+  // Another wallet cannot claim a word name that does not derive from its own key.
+  let s = await serveAt(dir);
   try {
-    // Another wallet holds this wallet's two-word name already, written in capitals.
-    const o = nameKey(OTHER), t = Math.floor(Date.now() / 1000);
     const r = await fetch(`${s.base}/lnaddr/-/register`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: mine[0].name, pubkey: o.pub, ts: t, sig: signWith(o.priv, signedDigest('register', DOMAIN, mine[0].name, o.pub, t)) }) });
-    assert.equal(r.status, 200);
+    assert.equal(r.status, 409);
+    assert.equal((await r.json()).code, 'reserved');
+    await s.close(); for (const f of fs.readdirSync(dir)) if (f.startsWith('names.')) fs.rmSync(path.join(dir, f));
+    // Another wallet already holds this wallet's two-word name in the store (e.g. a hash collision
+    // or a pre-existing record): this wallet moves on to its three-word candidate.
+    fs.writeFileSync(path.join(dir, 'names.json'), JSON.stringify({ names: { [mine[0].name]: { pubkey: o.pub, at: t } } }));
+    s = await serveAt(dir);
     const w = wallet(s.base, PHRASE);
     assert.equal(await w.claimWordName(), mine[1].name, 'the next candidate: three words');
     assert.equal(w.display(), mine[1].words.map((x) => x[0].toUpperCase() + x.slice(1)).join('') + '@' + DOMAIN);
@@ -90,10 +96,8 @@ test('over the service: a third word only when two are taken; a restore gets the
     // The service lost its record: the wallet gets the same name again, since the other still
     // holds the first.
     await s.close(); for (const f of fs.readdirSync(dir)) if (f.startsWith('names.')) fs.rmSync(path.join(dir, f));
+    fs.writeFileSync(path.join(dir, 'names.json'), JSON.stringify({ names: { [mine[0].name]: { pubkey: o.pub, at: t } } }));
     s = await serveAt(dir);
-    const r2 = await fetch(`${s.base}/lnaddr/-/register`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: mine[0].name, pubkey: o.pub, ts: t, sig: signWith(o.priv, signedDigest('register', DOMAIN, mine[0].name, o.pub, t)) }) });
-    assert.equal(r2.status, 200);
     const fresh = wallet(s.base, PHRASE);
     assert.equal(await fresh.recover(), null);
     assert.equal(await fresh.claimWordName(), mine[1].name);

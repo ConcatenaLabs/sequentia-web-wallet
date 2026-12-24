@@ -37,8 +37,8 @@
 import { HDKey, mnemonicToSeedSync, schnorr, sha256 } from './btc.js';
 import { readPayCode, buildPayCode, readShortRequest, libraryRequest } from './pay-code.js';
 import { STOCK_SIZE, pickStockIndices, planTopUp, HANDED_KEEP } from './name-stock.js';
-import { wordNameCandidates, displayName } from './word-name.js';
-export { wordNameCandidates, displayName };
+import { wordNameCandidates, displayName, isWordName } from './word-name.js';
+export { wordNameCandidates, displayName, isWordName };
 
 // The name key's path, beside the Lightning keys' branches (seqln-keys.js uses m/1017'/0' to 3').
 export const NAME_KEY_PATH = "m/1017'/16'/0'";
@@ -89,6 +89,10 @@ export const NAME_WORDS = Object.freeze({
   firstPay: (address, mark) => mark
     ? `First payment to ${address}. Its mark is ${mark}. Check it with the recipient.`
     : `First payment to ${address}. Check it with the recipient.`,
+  registeredRecent: (when) => `This name was registered ${when}. Confirm it with the recipient before sending.`,
+  registeredSince: (date) => `This name has been registered since ${date}.`,
+  confirmRecent: 'I checked this mark with the recipient',
+  recentNotConfirmed: 'Confirm that you checked the mark with the recipient before sending.',
   yourMark: (mark) => /^[0-9a-f]{8}$/.test(String(mark || ''))
     ? `Your mark is ${mark}. Someone paying you at this name for the first time can check it.`
     : 'Someone paying you at this name for the first time can check your mark with you.',
@@ -170,6 +174,32 @@ export function requestUntil (code) {
 }
 // How long before its Sequentia part lapses a payer still pays it there.
 export const PAY_MARGIN_S = 600;
+// A name registered within this window is flagged as recent on a wallet's first payment to it
+// and requires active confirmation before sending.
+export const RECENT_NAME_S = 30 * 86400;
+
+// Describe when a payment name was registered and whether that is recent enough to warrant extra
+// confirmation on a first payment. Returns null when `registeredAt` is absent or invalid.
+export function nameRegistrationInfo (registeredAt, nowS = () => Math.floor(Date.now() / 1000)) {
+  if (!Number.isSafeInteger(registeredAt) || registeredAt <= 0) return null;
+  const now = typeof nowS === 'function' ? Math.floor(nowS()) : Math.floor(Number(nowS));
+  if (!Number.isFinite(now)) return null;
+  const age = Math.max(0, now - registeredAt);
+  if (age <= RECENT_NAME_S) {
+    let when;
+    if (age < 3600) when = 'less than an hour ago';
+    else if (age < 86400) {
+      const h = Math.max(1, Math.floor(age / 3600));
+      when = `${h} ${h === 1 ? 'hour' : 'hours'} ago`;
+    } else {
+      const d = Math.max(1, Math.floor(age / 86400));
+      when = `${d} ${d === 1 ? 'day' : 'days'} ago`;
+    }
+    return { recent: true, text: NAME_WORDS.registeredRecent(when) };
+  }
+  const date = new Date(registeredAt * 1000).toISOString().slice(0, 10);
+  return { recent: false, text: NAME_WORDS.registeredSince(date) };
+}
 
 // The LUD-06 metadata of a name: what the payer's wallet shows, as the raw string the payRequest
 // carries.
@@ -243,7 +273,8 @@ export async function resolveLnAddress ({ text, asset, msat = null, domain, base
     if (stale && !c.address) throw new Error(OFFLINE_WORDS);
     const code = stale ? buildPayCode({ address: c.address, ark: c.ark || undefined }) : j.code;
     const out = { code, fresh: !!j.fresh && !j.reused, reused: !!j.reused };
-    if (!pinned && pins) out.pin = { address: addr, key: pub };
+    const regAt = Number.isSafeInteger(j.registered_at) && j.registered_at > 0 ? j.registered_at : null;
+    if (!pinned && pins) out.pin = regAt ? { address: addr, key: pub, registeredAt: regAt } : { address: addr, key: pub };
     return out;
   }
   if (asset !== 'BTC') throw new Error('This address takes BTC only.');
@@ -327,9 +358,18 @@ export function commitPaymentPins (hold) {
   for (const p of hold.pins) commitNamePin(hold.store, p)
 }
 
-// The confirm click. The pins are stored before the payment is signed or sent.
-// A failure stops that click and is shown; the payment does not go on.
-export function namePinClick (hold, ev, show) {
+// The confirm click. If an active recent-registration check has not been confirmed, or if storing
+// the pins fails, stops the click and shows the reason; the payment does not go on.
+export function namePinClick (hold, ev, show, opts = null) {
+  if (opts && opts.recentConfirmed !== undefined) {
+    const ok = typeof opts.recentConfirmed === 'function' ? !!opts.recentConfirmed() : !!opts.recentConfirmed
+    if (!ok) {
+      if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation()
+      if (ev && ev.preventDefault) ev.preventDefault()
+      if (show) show(NAME_WORDS.recentNotConfirmed)
+      return false
+    }
+  }
   try { commitPaymentPins(hold) }
   catch (e) {
     if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation()
@@ -486,7 +526,7 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
           if (removed()) { if (!declinedThere) await decline().catch((e) => log('[lnaddr] decline:', e && e.message)); return name; }
           if (!want()) return name;
           try { const n = await claimWordName(); refuse(null); return n; } catch (e) {
-            if (e && (e.code === 'full' || e.code === 'taken' || e.message === NAME_WORDS.noWordName || e.status === 400 || e.status === 403)) { log('[lnaddr] no default name:', e.message); return name; }
+            if (e && (e.code === 'full' || e.code === 'taken' || e.code === 'reserved' || e.message === NAME_WORDS.noWordName || e.status === 400 || e.status === 403)) { log('[lnaddr] no default name:', e.message); return name; }
             // Too many new names from this network just now: asked again, and said meanwhile.
             if (e && e.code === 'busy') refuse('busy'); else reach(false);
           }
@@ -521,7 +561,7 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
   async function claimWordName () {
     const k = keyOrThrow();
     for (const c of wordNameCandidates(k.pub)) {
-      try { return await register(c.name); } catch (e) { if (e && e.code === 'taken') continue; throw e; }
+      try { return await register(c.name); } catch (e) { if (e && (e.code === 'taken' || e.code === 'reserved')) continue; throw e; }
     }
     throw new Error(NAME_WORDS.noWordName);
   }

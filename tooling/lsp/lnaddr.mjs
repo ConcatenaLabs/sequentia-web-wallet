@@ -70,6 +70,7 @@
 // false and leaves it alone; lsp-server.mjs calls it before its token check.
 import crypto from 'node:crypto';
 import { nameProblem, signedDigest, verifySig, verifyCode, codeId, requestUntil, lnurlMetadata, invoiceFitsMetadata, SKEW_S, NAME_WORDS } from '../../lnaddr.js';
+import { isWordName, wordsOf } from '../../word-name.js';
 import { decodeBolt11 } from '../../bolt11.js';
 import { openNameStore } from './lnaddr-store.mjs';
 import { readPayCode } from '../../pay-code.js';
@@ -281,7 +282,17 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
     rec.stock = (rec.stock || []).filter((c) => c.until == null || c.until - t >= serveMarginS);
     return rec.stock.length !== before;
   }
-  const codeOut = (n, rec, c, extra) => ({ ok: true, name: n, address: `${n}@${domain}`, pubkey: rec.pubkey, code: c.code, id: c.id, sig: c.sig, ...extra });
+  const codeOut = (n, rec, c, extra) => ({
+    ok: true,
+    name: n,
+    address: `${n}@${domain}`,
+    pubkey: rec.pubkey,
+    code: c.code,
+    id: c.id,
+    sig: c.sig,
+    ...(Number.isSafeInteger(rec.at) && rec.at > 0 ? { registered_at: rec.at } : {}),
+    ...extra,
+  });
   function remember (rec, c) {
     rec.last = { id: c.id, code: c.code, sig: c.sig, until: c.until ?? null, at: Math.floor(now() / 1000) };
     rec.served = [...(rec.served || []).filter((x) => x !== c.id), c.id].slice(-200);
@@ -408,6 +419,11 @@ export function makeLnaddr ({ domain, base, storePath, now = () => Date.now(), w
       // A name released by another key is still taken: it is never anyone else's.
       const had = store.get(n);
       if (had && had.pubkey !== pk) return fail(res, 409, 'That name is taken. Choose another.', { code: 'taken' });
+      // Defense-in-depth friction for pre-tombstone word names: only accept an unrecorded two- or
+      // three-word name from a key whose derived candidates include it. A 2-word name still has
+      // ~19 bits of search space (so a determined attacker can grind a matching key, and honest
+      // wallets collide at ~1/690k), so this raises claim cost rather than providing a hard guarantee.
+      if (!had && isWordName(n) && !wordsOf(n, pk)) return fail(res, 409, 'That word name is reserved for another wallet. Choose another.', { code: 'reserved' });
       if (!had && store.count() >= maxNames) return fail(res, 503, 'No more names can be registered here now.', { code: 'full' });
       if (!had && !newTake(clientNet(req))) return fail(res, 429, NEW_BUSY, { code: 'busy' });
       const old = store.nameOf(pk);
