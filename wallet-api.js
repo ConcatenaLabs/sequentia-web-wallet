@@ -79,8 +79,28 @@ const HEX64 = /^[0-9a-f]{64}$/
 const POOL_SIGNER_RE = /^0[23][0-9a-f]{64}$/
 const JOIN_ROWS = new Set([6, 7, 8, 9, 10])
 const SPEND_ROWS = new Set([3, 4])
+const REJOIN_ROWS = new Set([6, 7, 8, 9])
 const REJOIN_WORDS = { 6: 'joinLate', 7: 'joinPaid', 8: 'joinPayHeld', 9: 'joinUnseen' }
 const VALID_DELEG_STATES = new Set(['none', 'in-pool', 'waiting', 'leaving', 'unknown'])
+
+// Documented provider error codes allowed across the BroadcastChannel boundary.
+// Internal codes (join-short, not-now, NO_WALLET, etc.) and numeric DOMException
+// codes are never forwarded to sites.
+export const PUBLIC_ERROR_CODES = Object.freeze(new Set([
+  'INVALID_PARAMS',
+  'SELF_DELEGATION',
+  'ALREADY_DELEGATED',
+  'NOT_DELEGATED',
+  'PENDING_DELEGATION',
+  'STAKING_UNAVAILABLE',
+  'STAKING_BUSY',
+  'UNSUPPORTED_WALLET',
+]))
+
+export function publicErrorCode (err) {
+  const code = err && err.code
+  return typeof code === 'string' && PUBLIC_ERROR_CODES.has(code) ? code : undefined
+}
 
 function codedError (code, message) {
   const err = new Error(message)
@@ -151,7 +171,7 @@ export function formatDelegationState (raw) {
   else if ((state === 'waiting' || state === 'leaving') && s.waiting && typeof s.waiting.txid === 'string' && s.waiting.txid) recordTxid = s.waiting.txid
   else if (typeof input.recordTxid === 'string' && input.recordTxid) recordTxid = input.recordTxid
 
-  const confirmedRecord = s.record ? s.record.confirmed !== false : (state === 'in-pool')
+  const confirmedRecord = !!(s.record && s.record.confirmed !== false)
   const canJoin = typeof input.canJoin === 'boolean' && !input.stakingState ? input.canJoin : JOIN_ROWS.has(row)
   const canMove = typeof input.canMove === 'boolean' && !input.stakingState ? input.canMove : (SPEND_ROWS.has(row) && confirmedRecord)
   const canLeave = typeof input.canLeave === 'boolean' && !input.stakingState ? input.canLeave : (SPEND_ROWS.has(row) && confirmedRecord)
@@ -374,7 +394,10 @@ export function mountPageApi (ctx) {
         return
       }
       if (m.type !== 'request') return
-      const reply = (ok, v, code) => channel.postMessage({ type: 'answer', id: m.id, to: m.from, wallet: walletId, ok, ...(ok ? { result: v } : { error: v, ...(code ? { code } : {}) }) })
+      const reply = (ok, v, code) => {
+        const pubCode = typeof code === 'string' && PUBLIC_ERROR_CODES.has(code) ? code : undefined
+        channel.postMessage({ type: 'answer', id: m.id, to: m.from, wallet: walletId, ok, ...(ok ? { result: v } : { error: v, ...(pubCode ? { code: pubCode } : {}) }) })
+      }
       if (!m.wallet) {
         if (m.method === 'getWalletMode') reply(true, { mode: leaves.mode() })
         else reply(false, 'only getWalletMode is served to the wallet’s other pages; the leaf methods are on the wallet’s page (window.sequentiaWallet)')
@@ -382,7 +405,7 @@ export function mountPageApi (ctx) {
       }
       if (m.wallet !== walletId) return
       siteRequest(String(m.page || ''), String(m.method || ''), m.params || {})
-        .then((v) => reply(true, v), (e) => reply(false, (e && e.message) || String(e), e && e.code))
+        .then((v) => reply(true, v), (e) => reply(false, (e && e.message) || String(e), publicErrorCode(e)))
     }
   }
 
@@ -390,6 +413,12 @@ export function mountPageApi (ctx) {
   // doc/PROVIDER.md), served while this page is open and the wallet unlocked.
   let queue = Promise.resolve()
   const oneAtATime = (fn) => { const p = queue.then(fn, fn); queue = p.catch(() => {}); return p }
+  let stakingInFlight = false
+  async function runStakingExclusive (fn) {
+    if (stakingInFlight) throw codedError('STAKING_BUSY', 'STAKING_BUSY: another staking request is already in progress')
+    stakingInFlight = true
+    try { return await fn() } finally { stakingInFlight = false }
+  }
   async function siteRequest (page, method, params) {
     const site = ctx.site
     if (!site) throw new Error('this wallet page serves no site')
@@ -476,13 +505,16 @@ export function mountPageApi (ctx) {
       case 'delegateToPool': {
         if (!site.staking || typeof site.staking.prepareJoinReview !== 'function') throw new Error('unknown method: ' + method)
         const signer = validatePoolSigner(params && params.signer)
-        return oneAtATime(async () => {
+        return runStakingExclusive(() => oneAtATime(async () => {
           const ownPub = typeof site.staking.stakerPublicKey === 'function' ? await site.staking.stakerPublicKey() : null
           if (ownPub && signer === String(ownPub).toLowerCase()) {
-            throw codedError('INVALID_PARAMS', 'INVALID_PARAMS: cannot delegate to your own staking key')
+            throw codedError('SELF_DELEGATION', 'SELF_DELEGATION: cannot delegate to your own staking key')
           }
-          const st = formatDelegationState(await site.staking.delegationState())
-          if (st.state === 'unknown') throw new Error(STAKE_WORDS.couldNotRead)
+          const rawState = await site.staking.delegationState()
+          const rawObj = rawState && typeof rawState === 'object' && rawState.stakingState && typeof rawState.stakingState === 'object' ? rawState.stakingState : (rawState || {})
+          const row = inferDelegRow(rawObj)
+          const st = formatDelegationState(rawState)
+          if (st.state === 'unknown') throw codedError('STAKING_UNAVAILABLE', STAKE_WORDS.couldNotRead)
           let action, review, shown
           if (st.canMove && st.state === 'in-pool') {
             if (st.poolSigner && st.poolSigner.toLowerCase() === signer) {
@@ -496,81 +528,108 @@ export function mountPageApi (ctx) {
             review = await site.staking.prepareJoinReview(signer)
             shown = { kind: 'join', signer: review.signer, kept: review.kept, fee: review.fee, coin: review.coin }
           } else {
-            throw new Error(STEP_WAITS)
+            throw codedError('PENDING_DELEGATION', STEP_WAITS)
           }
-          const isSwitch = action === 'move'
-          const name = siteName(pageKey)
-          const recordAtoms = decimalAtoms(isSwitch ? review.keeps : (review.recordAtoms ?? review.kept ?? '0'))
-          const feeAtoms = decimalAtoms(review.fee ?? '0')
-          const rows = [
-            ['Site', pageKey],
-            ['Action', isSwitch ? 'Switch pool' : 'Join pool'],
-          ]
-          if (isSwitch && review.from) rows.push(['Current pool', review.from])
-          rows.push(
-            ['Target pool', review.signer],
-            ['Delegation record', ctx.fmtAtoms(BigInt(recordAtoms), 8) + ' tSEQ (' + recordAtoms + ' atoms)'],
-            ['Max network fee', 'at most ' + ctx.fmtAtoms(BigInt(feeAtoms), 8) + ' tSEQ (' + feeAtoms + ' atoms)'],
-            ['Your stake', STAKE_WORDS.rowStakeValue],
-          )
-          const display = {
-            title: isSwitch ? 'Switch staking pool for ' + name + '?' : 'Join staking pool for ' + name + '?',
-            text: isSwitch
-              ? name + ' asks you to switch your delegation to a different pool in one transaction. Your staked tSEQ does not move and neither pool can spend it.'
-              : name + ' asks you to delegate your stake to a pool. Your staked tSEQ does not move and the pool can never spend it.',
-            rows,
-            ...(isSwitch
-              ? { warning: 'Switching pools forfeits any unclaimed proportional pot rewards from your current pool (if it shares rewards via a split pot). Claim or have your share paid out before switching.' }
-              : { detail: 'You can leave without asking anyone. The delegation record returns to your wallet when you leave, less the network fee.' }),
-          }
-          site.attention && site.attention()
-          if (!(await confirm(display))) {
+          try {
+            const isSwitch = action === 'move'
+            const name = siteName(pageKey)
+            const recordAtoms = decimalAtoms(isSwitch ? review.keeps : (review.recordAtoms ?? review.kept ?? '0'))
+            const feeAtoms = decimalAtoms(review.fee ?? '0')
+            const replacingPending = !!(review.again || row === 3 || REJOIN_ROWS.has(row))
+            const rows = [
+              ['Site', pageKey],
+              ['Action', isSwitch ? 'Switch pool' : 'Join pool'],
+            ]
+            if (isSwitch && review.from) rows.push(['Current pool', review.from])
+            rows.push(
+              ['Target pool', review.signer],
+              ['Delegation record', ctx.fmtAtoms(BigInt(recordAtoms), 8) + ' tSEQ (' + recordAtoms + ' atoms)'],
+              ['Max network fee', 'at most ' + ctx.fmtAtoms(BigInt(feeAtoms), 8) + ' tSEQ (' + feeAtoms + ' atoms)'],
+              ['Your stake', STAKE_WORDS.rowStakeValue],
+            )
+            if (replacingPending) {
+              rows.push(['Pending step', st.pendingNotice || 'An earlier delegation step is still pending or unseen by the network; only one can go through.'])
+            }
+            const warnings = []
+            if (isSwitch) {
+              warnings.push('Switching pools forfeits any unclaimed proportional pot rewards from your current pool (if it shares rewards via a split pot). Claim or have your share paid out before switching.')
+            }
+            if (replacingPending) {
+              warnings.push('An earlier delegation step has not confirmed yet; confirming this action may replace or abandon it (only one can go through).')
+            }
+            const display = {
+              title: isSwitch ? 'Switch staking pool for ' + name + '?' : 'Join staking pool for ' + name + '?',
+              text: isSwitch
+                ? name + ' asks you to switch your delegation to a different pool in one transaction. Your staked tSEQ does not move and neither pool can spend it.'
+                : name + ' asks you to delegate your stake to a pool. Your staked tSEQ does not move and the pool can never spend it.',
+              rows,
+              ...(warnings.length ? { warning: warnings.join(' ') } : {}),
+              ...(!isSwitch ? { detail: 'You can leave without asking anyone. The delegation record returns to your wallet when you leave, less the network fee.' } : {}),
+            }
+            site.attention && site.attention()
+            if (!(await confirm(display))) throw new Error('the user rejected the request')
+            const res = await site.staking.confirmRecordReview(review.id, shown)
+            return { txid: res.txid, action, poolSigner: signer }
+          } catch (e) {
             try { site.staking.dropRecordReview && site.staking.dropRecordReview(review.id) } catch {}
-            throw new Error('the user rejected the request')
+            throw e
           }
-          const res = await site.staking.confirmRecordReview(review.id, shown)
-          return { txid: res.txid, action, poolSigner: signer }
-        })
+        }))
       }
       case 'undelegatePool': {
         if (!site.staking || typeof site.staking.prepareSpendReview !== 'function') throw new Error('unknown method: ' + method)
-        return oneAtATime(async () => {
-          const st = formatDelegationState(await site.staking.delegationState())
-          if (st.state === 'unknown') throw new Error(STAKE_WORDS.couldNotRead)
+        return runStakingExclusive(() => oneAtATime(async () => {
+          const rawState = await site.staking.delegationState()
+          const rawObj = rawState && typeof rawState === 'object' && rawState.stakingState && typeof rawState.stakingState === 'object' ? rawState.stakingState : (rawState || {})
+          const row = inferDelegRow(rawObj)
+          const st = formatDelegationState(rawState)
+          if (st.state === 'unknown') throw codedError('STAKING_UNAVAILABLE', STAKE_WORDS.couldNotRead)
           if (st.state === 'none') throw codedError('NOT_DELEGATED', 'this wallet is not currently delegated to a pool')
-          if (!st.canLeave) throw new Error(STEP_WAITS)
+          if (!st.canLeave) throw codedError('PENDING_DELEGATION', STEP_WAITS)
           const review = await site.staking.prepareSpendReview(null)
           const shown = { kind: 'leave', signer: review.signer, record: review.record, fee: review.fee }
-          const name = siteName(pageKey)
-          const backAtoms = decimalAtoms(review.back ?? '0')
-          const feeAtoms = decimalAtoms(review.fee ?? '0')
-          const rows = [
-            ['Site', pageKey],
-            ['Action', 'Leave pool'],
-            ['Current pool', review.from || review.signer],
-            ['Returned to wallet', 'at least ' + ctx.fmtAtoms(BigInt(backAtoms), 8) + ' tSEQ (' + backAtoms + ' atoms)'],
-            ['Max network fee', 'at most ' + ctx.fmtAtoms(BigInt(feeAtoms), 8) + ' tSEQ (' + feeAtoms + ' atoms)'],
-            ['Your stake', STAKE_WORDS.rowStakeStays],
-          ]
-          if (Array.isArray(review.waiting) && review.waiting.length) {
-            rows.push(['Pending join', STAKE_WORDS.leaveWaiting(poolName(review.waiting[0]))])
-          } else if (review.waitingUnchecked) {
-            rows.push(['Pending join', STAKE_WORDS.leaveWaitingUnchecked])
-          }
-          const display = {
-            title: 'Leave staking pool for ' + name + '?',
-            text: name + ' asks you to leave your current staking pool. Your tSEQ stays staked and can be delegated to another pool later.',
-            rows,
-            warning: 'Leaving a pool forfeits any unclaimed proportional pot rewards (if the pool shares rewards via a split pot). Claim or have your share paid out before leaving.',
-          }
-          site.attention && site.attention()
-          if (!(await confirm(display))) {
+          try {
+            const name = siteName(pageKey)
+            const backAtoms = decimalAtoms(review.back ?? '0')
+            const feeAtoms = decimalAtoms(review.fee ?? '0')
+            const replacingPending = row === 3
+            const rows = [
+              ['Site', pageKey],
+              ['Action', 'Leave pool'],
+              ['Current pool', review.from || review.signer],
+              ['Returned to wallet', 'at least ' + ctx.fmtAtoms(BigInt(backAtoms), 8) + ' tSEQ (' + backAtoms + ' atoms)'],
+              ['Max network fee', 'at most ' + ctx.fmtAtoms(BigInt(feeAtoms), 8) + ' tSEQ (' + feeAtoms + ' atoms)'],
+              ['Your stake', STAKE_WORDS.rowStakeStays],
+            ]
+            if (replacingPending) {
+              rows.push(['Pending step', st.pendingNotice || 'An earlier move or leave has not been shown by the network yet; only one can go through.'])
+            }
+            if (Array.isArray(review.waiting) && review.waiting.length) {
+              rows.push(['Pending join', STAKE_WORDS.leaveWaiting(poolName(review.waiting[0]))])
+            } else if (review.waitingUnchecked) {
+              rows.push(['Pending join', STAKE_WORDS.leaveWaitingUnchecked])
+            }
+            const warnings = [
+              'Leaving a pool forfeits any unclaimed proportional pot rewards (if the pool shares rewards via a split pot). Claim or have your share paid out before leaving.',
+            ]
+            if (replacingPending) {
+              warnings.push('An earlier move or leave has not been shown by the network yet; confirming this leave may replace or abandon it (only one can go through).')
+            }
+            const display = {
+              title: 'Leave staking pool for ' + name + '?',
+              text: name + ' asks you to leave your current staking pool. Your tSEQ stays staked and can be delegated to another pool later.',
+              rows,
+              warning: warnings.join(' '),
+            }
+            site.attention && site.attention()
+            if (!(await confirm(display))) throw new Error('the user rejected the request')
+            const res = await site.staking.confirmRecordReview(review.id, shown)
+            return { txid: res.txid, action: 'leave' }
+          } catch (e) {
             try { site.staking.dropRecordReview && site.staking.dropRecordReview(review.id) } catch {}
-            throw new Error('the user rejected the request')
+            throw e
           }
-          const res = await site.staking.confirmRecordReview(review.id, shown)
-          return { txid: res.txid, action: 'leave' }
-        })
+        }))
       }
     }
     if (typeof site.signPset !== 'function') throw new Error('unknown method: ' + method)

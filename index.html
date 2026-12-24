@@ -5329,7 +5329,18 @@ const SITE_STAKE_REVIEW_MS = 10 * 60_000;
 function siteStakingDeps(){
   const SIGNING_MARGIN = 3;
   const checkSupport = ()=>{
-    if(!stakeRecords.delegationSupported(lwk)) throw new Error(STAKE_WORDS.notInThisBuild);
+    if(!stakeRecords.delegationSupported(lwk)){
+      const e = new Error(STAKE_WORDS.notInThisBuild);
+      e.code = 'STAKING_UNAVAILABLE';
+      throw e;
+    }
+  };
+  const checkSignableSeed = ()=>{
+    if(!bip39Phrase()){
+      const e = new Error(isElectrumWallet() ? NO_BIP39 : 'this wallet has no seed loaded, so it cannot sign the delegation record');
+      e.code = 'UNSUPPORTED_WALLET';
+      throw e;
+    }
   };
   const checkSpendGuard = async (record, target)=>{
     checkSupport();
@@ -5373,14 +5384,14 @@ function siteStakingDeps(){
     },
     prepareJoinReview: async (target)=>{
       checkSupport();
+      checkSignableSeed();
       if(!FEE_RATES_READ) await fetchFeeRates();
       const ctx = stakeCtx();
       const now = await stakeRecords.stakingState(ctx);
-      if(now.row === 1) throw new Error(STAKE_WORDS.couldNotRead);
+      if(now.row === 1){ const e = new Error(STAKE_WORDS.couldNotRead); e.code = 'STAKING_UNAVAILABLE'; throw e; }
       let family = null;
       if(now.row >= 6 && now.row <= 9) family = now.family;
-      else if(now.row !== 10) throw new Error(stakeRecords.STEP_WAITS);
-      rememberSigner(target);
+      else if(now.row !== 10){ const e = new Error(stakeRecords.STEP_WAITS); e.code = 'PENDING_DELEGATION'; throw e; }
       if(_syncInFlight) await _syncInFlight.catch(()=>{});
       const scanFrom = Date.now();
       await sync();
@@ -5407,15 +5418,15 @@ function siteStakingDeps(){
     },
     prepareSpendReview: async (rotateTo)=>{
       checkSupport();
+      checkSignableSeed();
       if(!FEE_RATES_READ) await fetchFeeRates();
       const ctx = stakeCtx();
       const now = await stakeRecords.stakingState(ctx);
-      if(now.row === 1) throw new Error(STAKE_WORDS.couldNotRead);
-      if(now.row !== 3 && now.row !== 4) throw new Error(stakeRecords.STEP_WAITS);
+      if(now.row === 1){ const e = new Error(STAKE_WORDS.couldNotRead); e.code = 'STAKING_UNAVAILABLE'; throw e; }
+      if(now.row !== 3 && now.row !== 4){ const e = new Error(stakeRecords.STEP_WAITS); e.code = 'PENDING_DELEGATION'; throw e; }
       const record = now.record;
       const target = rotateTo || null;
       await checkSpendGuard(record, target);
-      if(target) rememberSigner(target);
       const plan = target ? stakeRecords.planMove(ctx, asDeleg(record), target) : stakeRecords.planLeave(ctx, asDeleg(record));
       const shown = { kind: plan.kind, signer: target || record.signer, record: `${record.txid}:${record.vout}`, fee: String(plan.fee) };
       const id = crypto.randomUUID();
@@ -5444,6 +5455,7 @@ function siteStakingDeps(){
         if(r.kind === 'join'){
           const p = await stakeRecords.executeJoin(ctx, r.plan);
           const sent = await stakeRecords.sendJoin(ctx, p);
+          rememberSigner(r.plan.signer);
           refreshDelegation().catch(()=>{}); sync().catch(()=>{});
           return { kind: 'join', txid: sent.createTxid };
         }
@@ -5456,6 +5468,7 @@ function siteStakingDeps(){
         const txid = r.kind === 'move'
           ? await stakeRecords.sendMove(ctx, built, r.plan)
           : await stakeRecords.sendLeave(ctx, built, r.plan);
+        if(r.kind === 'move' && r.plan.target) rememberSigner(r.plan.target);
         refreshDelegation().catch(()=>{});
         return { kind: r.kind, txid };
       }catch(e){

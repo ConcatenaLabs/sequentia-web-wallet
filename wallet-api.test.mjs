@@ -2,7 +2,7 @@
 // leaf module; the library itself is driven in a browser by tooling/leaves-drive.mjs.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mountPageApi, NOT_DEVELOPER, NOT_JOINED, METHODS } from './wallet-api.js'
+import { mountPageApi, NOT_DEVELOPER, NOT_JOINED, METHODS, PUBLIC_ERROR_CODES, publicErrorCode, formatDelegationState } from './wallet-api.js'
 
 const X = '75'.repeat(32)
 const hex = (v) => Buffer.from(JSON.stringify(v)).toString('hex')
@@ -524,10 +524,10 @@ test('a site over the channel: staking delegation methods (getStakerPublicKey, g
   assert.equal(calls.length, 0)
   assert.equal(shown.length, 0)
 
-  // Self-delegation rejected before any review or dialog.
+  // Self-delegation rejected with SELF_DELEGATION before any review or dialog.
   a = await req(8, 'delegateToPool', { signer: OWN_STAKER })
   assert.equal(a.ok, false)
-  assert.equal(a.code, 'INVALID_PARAMS')
+  assert.equal(a.code, 'SELF_DELEGATION')
   assert.equal(shown.length, 0)
 
   // 5. Join pool: cancel rejects without confirming and drops review; approve confirms.
@@ -612,4 +612,143 @@ test('a site over the channel: staking delegation methods (getStakerPublicKey, g
   assert.deepEqual(a.result, { txid: TX_LEAVE, action: 'leave' })
   assert.deepEqual(calls[1], ['prepareSpendReview', null])
   assert.equal(calls[2][0], 'confirmRecordReview')
+  shown.pop()
+
+  // 9. Pending replacement warning in dialog (row 6 rejoin with review.again, and row 3 unseen move/leave).
+  currentStakingState = { state: 'rejoin', row: 6, record: null, waiting: null }
+  const origJoin = site.staking.prepareJoinReview
+  site.staking.prepareJoinReview = async (signer) => ({ ...(await origJoin(signer)), again: true })
+  approve = false
+  a = await req(17, 'delegateToPool', { signer: POOL_A })
+  assert.equal(a.ok, false)
+  const rejoinDialog = shown.pop()
+  assert.ok(Object.fromEntries(rejoinDialog.rows)['Pending step'])
+  assert.match(rejoinDialog.warning, /only one can go through/i)
+  site.staking.prepareJoinReview = origJoin
+
+  currentStakingState = { state: 'in-pool', row: 3, record: { txid: TX_REC, vout: 0, signer: POOL_A, atoms: '1000000', confirmed: true }, waiting: { kind: 'move', signer: POOL_B, unseen: true } }
+  approve = false
+  a = await req(18, 'undelegatePool')
+  assert.equal(a.ok, false)
+  const row3LeaveDialog = shown.pop()
+  assert.ok(Object.fromEntries(row3LeaveDialog.rows)['Pending step'])
+  assert.match(row3LeaveDialog.warning, /only one can go through/i)
+
+  // 10. PENDING_DELEGATION and STAKING_UNAVAILABLE error codes.
+  currentStakingState = { state: 'waiting', row: 5, record: null, waiting: { kind: 'join', signer: POOL_A } }
+  a = await req(19, 'delegateToPool', { signer: POOL_B })
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'PENDING_DELEGATION')
+  a = await req(20, 'undelegatePool')
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'PENDING_DELEGATION')
+
+  currentStakingState = { state: 'unknown', row: 1, record: null, waiting: null }
+  a = await req(21, 'delegateToPool', { signer: POOL_A })
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'STAKING_UNAVAILABLE')
+  a = await req(22, 'undelegatePool')
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'STAKING_UNAVAILABLE')
+
+  // 11. Single-flight STAKING_BUSY mutex on concurrent delegateToPool/undelegatePool.
+  currentStakingState = { state: 'none', row: 10, record: null, waiting: null }
+  let releaseConfirm
+  const slowCh = { postMessage: (m) => posted.push(m), onmessage: null }
+  mountPageApi({
+    leaves: L, assetMeta: () => ({}), fmtAtoms, channel: slowCh, site,
+    confirm: (d) => {
+      if (/^Connect /.test(d.title)) return Promise.resolve(true)
+      return new Promise((resolve) => { releaseConfirm = resolve })
+    },
+  })
+  slowCh.onmessage({ data: { type: 'hello', from: 'busy1' } })
+  const W2 = posted.pop().wallet
+  const ask2 = async (msg) => {
+    const n = posted.length
+    slowCh.onmessage({ data: msg })
+    for (let i = 0; i < 50 && posted.length === n; i++) await new Promise((r) => setTimeout(r, 1))
+    return posted[posted.length - 1]
+  }
+  await ask2({ type: 'request', id: 1, from: 'busy1', wallet: W2, page, method: 'connect' })
+  slowCh.onmessage({ data: { type: 'request', id: 2, from: 'busy1', wallet: W2, page, method: 'delegateToPool', params: { signer: POOL_A } } })
+  for (let i = 0; i < 50 && !releaseConfirm; i++) await new Promise((r) => setTimeout(r, 1))
+  assert.ok(releaseConfirm, 'first staking request waiting on dialog')
+  const busyAns = await ask2({ type: 'request', id: 3, from: 'busy1', wallet: W2, page, method: 'delegateToPool', params: { signer: POOL_B } })
+  assert.equal(busyAns.ok, false)
+  assert.equal(busyAns.code, 'STAKING_BUSY')
+  releaseConfirm(false)
+  for (let i = 0; i < 50 && !posted.some((m) => m.id === 2 && m.to === 'busy1'); i++) await new Promise((r) => setTimeout(r, 1))
+})
+
+test('error-code allowlist strips internal and numeric codes; formatDelegationState and index.html signerHints/seed invariants hold', async () => {
+  for (const code of PUBLIC_ERROR_CODES) {
+    assert.equal(publicErrorCode(Object.assign(new Error('x'), { code })), code)
+  }
+  for (const bad of ['join-short', 'not-now', 'NO_WALLET', 'step-changed', 'no-answer', 11, 19, null, undefined, '', {}]) {
+    assert.equal(publicErrorCode(Object.assign(new Error('x'), { code: bad })), undefined, `must strip ${String(bad)}`)
+  }
+
+  // Channel drops internal and numeric error codes while forwarding allowlisted codes (e.g. UNSUPPORTED_WALLET).
+  const L = fakeLeaves({ mode: 'user' })
+  const posted = []
+  const ch = { postMessage: (m) => posted.push(m), onmessage: null }
+  let throwErr = null
+  const site = {
+    unlocked: () => true,
+    account: () => ({ network: 'sequentia-testnet', address: 'tb1qx' }),
+    staking: {
+      stakerPublicKey: () => '02' + 'cc'.repeat(32),
+      delegationState: async () => ({ stakerPubkey: '02' + 'cc'.repeat(32), stakingState: { state: 'none', row: 10 }, stakedAtoms: '0', liquidTseqAtoms: '0' }),
+      prepareJoinReview: async () => { throw throwErr },
+      prepareSpendReview: async () => { throw throwErr },
+      confirmRecordReview: async () => ({}),
+    },
+  }
+  mountPageApi({ leaves: L, assetMeta: () => ({}), fmtAtoms: String, confirm: async () => true, channel: ch, site })
+  const ask = async (msg) => {
+    const n = posted.length
+    ch.onmessage({ data: msg })
+    for (let i = 0; i < 50 && posted.length === n; i++) await new Promise((r) => setTimeout(r, 1))
+    return posted[posted.length - 1]
+  }
+  ch.onmessage({ data: { type: 'hello', from: 'allow1' } })
+  const W = posted.pop().wallet
+  const page = 'https://sequentiatestnet.com/pools/'
+  await ask({ type: 'request', id: 1, from: 'allow1', wallet: W, page, method: 'connect' })
+
+  for (const internal of ['join-short', 'not-now', 'NO_WALLET', 11, 19]) {
+    throwErr = Object.assign(new Error('internal failure'), { code: internal })
+    const res = await ask({ type: 'request', id: 2, from: 'allow1', wallet: W, page, method: 'delegateToPool', params: { signer: '02' + 'aa'.repeat(32) } })
+    assert.equal(res.ok, false)
+    assert.equal('code' in res, false, `channel must strip non-allowlisted code ${String(internal)}`)
+  }
+  throwErr = Object.assign(new Error('electrum wallet unsupported'), { code: 'UNSUPPORTED_WALLET' })
+  const allowedRes = await ask({ type: 'request', id: 3, from: 'allow1', wallet: W, page, method: 'delegateToPool', params: { signer: '02' + 'aa'.repeat(32) } })
+  assert.equal(allowedRes.ok, false)
+  assert.equal(allowedRes.code, 'UNSUPPORTED_WALLET')
+
+  // formatDelegationState alignment: in-pool with missing record does not claim confirmed/canMove/canLeave.
+  const noRec = formatDelegationState({ stakerPubkey: '02' + 'cc'.repeat(32), stakingState: { state: 'in-pool', row: 4, record: null } })
+  assert.equal(noRec.canMove, false)
+  assert.equal(noRec.canLeave, false)
+
+  // index.html siteStakingDeps: no rememberSigner before approval; bip39Phrase checked before opening dialog.
+  const { readFileSync } = await import('node:fs')
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  const start = html.indexOf('function siteStakingDeps(){')
+  const end = html.indexOf('// ---------- user mode: the composer ----------', start)
+  assert.ok(start > 0 && end > start)
+  const block = html.slice(start, end)
+  const prepJoin = block.slice(block.indexOf('prepareJoinReview:'), block.indexOf('prepareSpendReview:'))
+  const prepSpend = block.slice(block.indexOf('prepareSpendReview:'), block.indexOf('dropRecordReview:'))
+  const confirmBlk = block.slice(block.indexOf('confirmRecordReview:'))
+  assert.equal(prepJoin.includes('rememberSigner'), false, 'prepareJoinReview must not write signerHints before approval')
+  assert.equal(prepSpend.includes('rememberSigner'), false, 'prepareSpendReview must not write signerHints before approval')
+  assert.match(confirmBlk, /rememberSigner\(r\.plan\.signer\)/)
+  assert.match(confirmBlk, /rememberSigner\(r\.plan\.target\)/)
+  assert.match(prepJoin, /checkSignableSeed\(\)/)
+  assert.match(prepSpend, /checkSignableSeed\(\)/)
+  assert.match(block, /bip39Phrase\(\)/)
+  assert.match(block, /UNSUPPORTED_WALLET/)
 })
