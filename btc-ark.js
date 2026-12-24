@@ -1178,8 +1178,9 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
       async cancelInvoice () {},
       // `maxDelay`: the most blocks the payment may keep the wallet's coins locked before its
       // preimage is out (payRoute's `delay`, and a margin). An ark whose figures no longer keep to
-      // it is not paid: nothing leaves.
-      async pay ({ invoice: inv, maxFeeSats = 0n, maxDelay }) {
+      // it is not paid: nothing leaves. `wait`: defaults to true (wait for settlement); pass false
+      // for hold-invoice purchases so Bark sends the HTLC and returns 'pending' immediately.
+      async pay ({ invoice: inv, maxFeeSats = 0n, maxDelay, wait = true }) {
         // When `maxDelay` is passed, including null, it must be a positive whole number of blocks.
         // Zero, negative, NaN, a non-integer, a string or a boolean fails closed before anything
         // moves. Omitting the argument is a direct send and names no trade bound.
@@ -1205,9 +1206,10 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
           const allowed = hasMax ? bound : ARK_HTLC_SEND_MOST_BLOCKS
           return { state: 'failed', reason: `refused: a payment from the ark may now hold the wallet's coins ${why}, more than the ${allowed} the trade allowed` }
         }
+        const waitFlag = wait !== false
         let r
         try {
-          r = await run('pay', { invoice: inv, max_fee_sats: String(maxFeeSats), sats: String(sats), max_send_expiry: sendCap, max_delay: hasMax ? bound : hold, wait: true }, PAY_TIMEOUT_MS)
+          r = await run('pay', { invoice: inv, max_fee_sats: String(maxFeeSats), sats: String(sats), max_send_expiry: sendCap, max_delay: hasMax ? bound : hold, wait: waitFlag }, PAY_TIMEOUT_MS)
         } catch (e) {
           if (/^refused:/i.test(String(e && e.message))) return { state: 'failed', reason: e.message }
           throw e
@@ -1215,9 +1217,8 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         refresh().catch(() => {})
         if (r.state === 'complete') return { state: 'complete', preimage: r.preimage }
         if (r.state === 'failed') return { state: 'failed', reason: r.reason }
-        // Paid with `wait`, Bark answers only once the payment is done: one it no longer knows was
-        // failed back and revoked (Bark keeps a payment from before its first HTLC until it is paid or
-        // revoked), so it failed for certain.
+        // Bark keeps a payment from before its first HTLC until it is paid or revoked, so 'none'
+        // means the payment was failed back and revoked for certain.
         if (r.state === 'none') return { state: 'failed', reason: 'the payment did not go through, and its coins came back' }
         return { state: 'pending' }
       },

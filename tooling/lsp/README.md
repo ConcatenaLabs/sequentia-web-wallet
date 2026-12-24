@@ -612,8 +612,8 @@ began.
 
 | Method | Path | What it does |
 | --- | --- | --- |
-| `POST` | `/v1/btc/firm` `{give_asset, want_asset, give, invoice?}` | `give_asset: "BTC"`: `invoice` is the wallet's Bitcoin invoice for `give` sat, and the answer's `invoice` the operator's, for `want` of the asset under the same hash. `want_asset: "BTC"`: the answer's `invoice` is the maker's Bitcoin invoice for `want` sat, and `lock` the ways it locks the asset straight to the wallet (`["htlc-2"]` while the operator co-signs locks, `[]` otherwise) |
-| `POST` | `/v1/btc/lock` `{swap, invoice, lock?}` | the maker gives the asset: with `lock`, the wallet's lock request under the maker's hash for `give` of the asset, the maker locks straight to the wallet; else `invoice`, the operator's for the wallet's receive under the hash, and the maker's leaves pay it. `{swap, state, leg}`, `leg` `htlc-2` or `htlc-1`; logged with the coins the library spent and its change (`btc locked <swap> <amount> <asset> straight to the wallet (htlc-2) until median time <t> from <leaves> change <atoms>`, or `through the operator (htlc-1)`) |
+| `POST` | `/v1/btc/firm` `{give_asset, want_asset, give, invoice?, hold?}` | `give_asset: "BTC"`: `invoice` is the wallet's Bitcoin invoice for `give` sat, and the answer's `invoice` the operator's, for `want` of the asset under the same hash. `want_asset: "BTC"`: the answer's `invoice` is the maker's Bitcoin invoice for `want` sat, and `lock` the ways it locks the asset straight to the wallet (`["htlc-2"]` while the operator co-signs locks, `[]` otherwise). With `hold: true` and `btc.hold_invoice: true`, the desk registers a hold invoice (`holdinvoice-seq`) and replies with `hold: true`; no asset is locked until the buyer's BTC HTLC is held with sufficient amount and CLTV margin |
+| `POST` | `/v1/btc/lock` `{swap, invoice, lock?}` | the maker gives the asset: with `lock`, the wallet's lock request under the maker's hash for `give` of the asset, the maker locks straight to the wallet; else `invoice`, the operator's for the wallet's receive under the hash, and the maker's leaves pay it. In hold-invoice mode, this validates and records the receive / lock request and moves the swap to `awaiting_hold` without locking any asset until the BTC HTLC is held. `{swap, state, leg}`, `leg` `htlc-2` or `htlc-1` once locked; logged with the coins the library spent and its change (`btc locked <swap> <amount> <asset> straight to the wallet (htlc-2) until median time <t> from <leaves> change <atoms>`, or `through the operator (htlc-1)`) |
 | `POST` | `/v1/btc/paid` `{swap}` | the wallet paid: the maker follows at once |
 | `POST` | `/v1/btc/release` `{swap}` | a firm offer nobody took |
 | `POST` | `/v1/btc/invoice` `{swap}` | the maker gives the asset and has locked: a new Bitcoin invoice under the same hash and for the same amount when the one given runs out within half an hour, `{swap, invoice, expires_at}` |
@@ -651,6 +651,20 @@ is final, after Bitcoin blocks, which can take longer than that. The wallet then
 `/v1/btc/invoice` and pays the new invoice only if it carries the same hash, the same amount, and
 no longer a lock or higher fee than the trade allowed. Otherwise the trade comes back, nothing
 paid.
+
+With `"hold_invoice": true` in the `btc` section (requires `holdinvoice-seq` on the Bitcoin
+Lightning node; startup fails closed if its RPC is unavailable), a buyer passing `hold: true` to
+`/v1/btc/firm` uses hold-first settlement: the desk mints a BOLT11 under a held payment hash
+(default final CLTV delta `btc.hold_cltv`: 36 blocks), records the buyer's receive / lock request
+at `/v1/btc/lock` in `awaiting_hold` without locking any asset, and locks its asset only once
+`holdinvoicelookup` reports `accepted` with `received_msat >= want * 1000` and
+`cltv_expiry - blockheight >= btc.hold_min_cltv_margin` (default 18 blocks). If the offer expires
+unpaid, the held amount or CLTV margin is short, or the asset lock fails before any commitment is
+signed, the desk cancels the hold (`holdinvoicecancel`) so the buyer's HTLC returns immediately and
+no asset is locked. Once the lock is confirmed (`htlc-2`: on `lock_to` success; `htlc-1`: once the
+operator reports the receive round final, guarded by `btc.hold_settle_min_cltv_margin`, default 6
+blocks), the desk settles the hold (`holdinvoicesettle`) and posts the preimage to the operator.
+Set `"allow_v1_unheld": false` (default `true`) to refuse unheld BTC purchases that omit `hold: true`.
 
 A pair may say `"price": true` in place of its rate, priced from the maker's feed, whose
 `assets` then names `"BTC"` too.
