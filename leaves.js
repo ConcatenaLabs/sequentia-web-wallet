@@ -1127,9 +1127,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
     })
   }
   function inferPrio (command) {
-    if (command === 'restore_history' || command === 'deposits') return PRIORITY_IDLE
+    if (command === 'restore_history') return PRIORITY_IDLE
     if (S.fgDepth > 0 || S.asked > 0 || S.starting) return PRIORITY_FOREGROUND
-    if (command === 'watch_bond') return PRIORITY_IDLE
+    if (command === 'deposits' || command === 'watch_bond') return PRIORITY_IDLE
     return PRIORITY_BACKGROUND
   }
   let _nextRunOpts = null
@@ -1188,11 +1188,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
     S.reloadPrio = Math.max(S.reloadPrio || PRIORITY_BACKGROUND, prio)
     clearTimeout(S.reloadTimer)
     S.reloadTimer = setTimeout(async () => {
-      if (!S.reloadDue || !S.open || S.stopped) return
+      if (!S.reloadDue || !S.open || S.stopped) { S.reloadPrio = PRIORITY_BACKGROUND; return }
       const wantPrio = S.reloadPrio || PRIORITY_BACKGROUND
       const prompt = wantPrio >= PRIORITY_NORMAL
       if (prompt) {
         if (S.busy || S.queued || S.asked) { reloadAfter(50, { prio: wantPrio }); return }
+        if (reviewing()) { reloadAfter(Math.min(Math.max(50, (S.holdUntil || 0) - now()), 1_000), { prio: wantPrio }); return }
       } else if (S.busy || S.bgBusy || S.queued || S.asked || reviewing()) {
         reloadAfter(200, { prio: wantPrio })
         return
@@ -3724,7 +3725,13 @@ export function mountLeaves (ctx, root, settingsRoot) {
     channels: () => S.channels || [],
     // Holds the channel reads for `ms` (0 lets them go on): while a person reviews a payment,
     // so the payment never waits for one.
-    holdReads: (ms) => { S.holdUntil = ms > 0 ? now() + ms : 0; if (!(ms > 0)) wakeBackground() },
+    holdReads: (ms) => {
+      S.holdUntil = ms > 0 ? now() + ms : 0
+      if (!(ms > 0)) {
+        wakeBackground()
+        if (S.reloadDue && !S.stopped) reloadAfter(0, { prio: S.reloadPrio || PRIORITY_BACKGROUND })
+      }
+    },
     // The assets the operator serves in the tree.
     servedAssets: () => (((S.info && S.info.server_info && S.info.server_info.assets) || []).map((a) => a && a.asset).filter(Boolean)),
     stop: () => { S.stopped = true; S.seenLiveReceived = null; S.idleRefreshDeadline = null; clearTimeout(S.idleRefreshTimer); clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer); clearTimeout(S.reloadTimer); if (S.client) S.client.failAll(Object.assign(new Error('the wallet is stopped'), { kind: 'stopped' })); wakeBusy(); wakeBackground() },

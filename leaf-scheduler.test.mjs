@@ -572,7 +572,7 @@ test('mid-sync error clears activeSync cleanly and api.stop() cancels queued cal
   assert.equal(w2.completedSyncs, 0)
 })
 
-test('P1-1 regression: NORMAL-priority roundWait sync joining an in-flight deposits:false sync inside api.hold() completes without deadlock', async () => {
+test('NORMAL-priority roundWait sync joining an in-flight deposits:false sync inside api.hold() completes without deadlock', async () => {
   const order = []
   let takes = 0
   let syncSlices = 0
@@ -677,7 +677,7 @@ test('runDeposits aggregates deposits across slices into the complete list', asy
   } finally { api.stop() }
 })
 
-test('P2-1 & P2-2: overlapping upkeep() and background syncNow() serialize deposits, care, boardArrivals, and watch_bond', async () => {
+test('overlapping upkeep() and background syncNow() serialize deposits, care, boardArrivals, and watch_bond', async () => {
   let clock = 1_000_000
   let releaseDeposit
   const depositGate = new Promise((r) => { releaseDeposit = r })
@@ -754,7 +754,7 @@ test('P2-1 & P2-2: overlapping upkeep() and background syncNow() serialize depos
   } finally { api.stop() }
 })
 
-test('P2-3 & P2-4: post-payment reloadAfter updates balance while autoSync holds bgBusy, and yielded background reload never commits stale pre-payment balance', async () => {
+test('post-payment reloadAfter updates balance while autoSync holds bgBusy', async () => {
   let balanceNow = '10000'
   let coinsNow = [{ leaf_id: 'c1', asset: ASSET, value: '10000', state: 'live' }]
   let pauseSyncSlice1
@@ -831,7 +831,7 @@ test('P2-3 & P2-4: post-payment reloadAfter updates balance while autoSync holds
   } finally { api.stop() }
 })
 
-test('P2-4: a background reload that yields after reading balance does not commit stale balance beside older coins', async () => {
+test('a background reload that yields after reading balance does not commit stale balance beside older coins', async () => {
   let balanceNow = '9000'
   let coinsNow = [{ leaf_id: 'old-coin', asset: ASSET, value: '9000', state: 'live' }]
   let holdNextBalance = false
@@ -902,7 +902,7 @@ test('P2-4: a background reload that yields after reading balance does not commi
   } finally { api.stop() }
 })
 
-test('P2-3: background care chain stays at background priority and yields to foreground commands arriving mid-chain', async () => {
+test('background care chain stays at background priority and yields to foreground commands arriving mid-chain', async () => {
   const order = []
   let holdInfoOnce = true
   let infoEntered, releaseInfo
@@ -959,5 +959,57 @@ test('P2-3: background care chain stays at background priority and yields to for
     const quoteIdx = order.indexOf('send_quote')
     const careIdx = order.indexOf('care')
     assert.ok(quoteIdx >= 0 && careIdx >= 0 && quoteIdx < careIdx, `send_quote (${quoteIdx}) ran ahead of background care (${careIdx}): ${order.join(', ')}`)
+  } finally { api.stop() }
+})
+
+test('foreground api.command("deposits") and api.pay("deposits") run at foreground priority without stalling', async () => {
+  const w = slicedRestoredWorker({ depositSlices: 3, historyLeft: 0, sliceMs: 10 })
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    const r1 = await api.command('deposits', {})
+    assert.deepEqual(r1.deposits.map((d) => d.leaf_id), ['d1', 'd2', 'done'])
+    const r2 = await api.hold(() => api.pay('deposits', {}))
+    assert.deepEqual(r2.deposits.map((d) => d.leaf_id), ['d1', 'd2', 'done'])
+    assert.equal(w.completedDeposits, 2)
+  } finally { api.stop() }
+})
+
+test('sendQuote followed by holdReads() fires zero balance reads while held, then reloads once released', async () => {
+  const w = slicedRestoredWorker({ syncSlices: 1, historyLeft: 0, sliceMs: 5 })
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    w.order.length = 0
+    const q = await api.sendQuote('req', 100n, ASSET)
+    assert.equal(q.fee, '10')
+    api.holdReads(120_000)
+    const balanceBeforeHold = w.order.filter((c) => c === 'balance').length
+    await sleep(300)
+    const balanceDuringHold = w.order.filter((c) => c === 'balance').length
+    assert.equal(balanceDuringHold, balanceBeforeHold, 'zero balance reads fired while holdReads is active')
+
+    // Releasing the hold immediately lets the deferred reload complete.
+    api.holdReads(0)
+    await until(() => w.order.filter((c) => c === 'balance').length > balanceBeforeHold)
+    assert.ok(w.order.includes('coins'), 'deferred reload ran to completion once holdReads ended')
   } finally { api.stop() }
 })
