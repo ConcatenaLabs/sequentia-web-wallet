@@ -7,6 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { workingSizes, shapeFor, budgetedSpendable, roomNow, pastHalfBudget, settleGroups, mergeMost, coinsToMerge, capQuotes, quotesFrom, budgetRoom,
+  receivedDue, deepDue, whyUnoffered, gaveUpFrom, gaveUpText, pruneGaveUp,
   WORKING_COUNT, WORKING_FEEDER, GIVE_UP_AGAIN_MS } from './leaf-maker.mjs'
 
 const coin = (id, value, asset = 'G', kind = 'batch', state = 'live') => ({ leaf_id: id, asset, value: String(value), kind, state })
@@ -208,4 +209,66 @@ test('#652: a taken-back or completed cut cannot permanently block another reser
   assert.equal(shapeFor(live, 'G', size, gave, at + GIVE_UP_AGAIN_MS).leaf, 'g1')
   assert.equal(shapeFor([live[1]], 'G', size, gave, at).leaf, 'g2')
   assert.equal(shapeFor(live, 'G', size).leaf, 'g1', 'a live reserve without retry history is immediately eligible')
+})
+
+test('#654: unpriced assets quote 0 under any budget while priced assets and unlimited mode work', () => {
+  const unpriced = [coin('x1', 10n ** 15n, 'X'), coin('x2', 5_000n, 'X', 'transfer')]
+  const priced = [coin('g1', 100n, 'G'), coin('t1', 200n, 'T')]
+  const ratesWithoutX = new Map([['G', 100_000_000n], ['T', 100_000_000n]])
+  const sp = new Map([['X', 10n ** 15n], ['G', 100n], ['T', 200n]])
+  // Minimal positive budget: unpriced X is 0 even for an already out-of-round transfer coin.
+  assert.equal(budgetedSpendable(new Map([['X', 10n ** 15n]]), [coin('x1', 10n ** 15n, 'X')], 1n, ratesWithoutX).get('X'), 0n)
+  assert.equal(budgetedSpendable(new Map([['X', 5_000n]]), [coin('x2', 5_000n, 'X', 'transfer')], 1n, ratesWithoutX).get('X'), 0n)
+  // Zero or negative rates are treated as unpriced; priced assets (including the native asset when priced) stay quoted.
+  const zeroRate = new Map([...ratesWithoutX, ['X', 0n]])
+  const out = budgetedSpendable(sp, [...unpriced, ...priced], 1000n, zeroRate)
+  assert.equal(out.get('X'), 0n)
+  assert.equal(out.get('G'), 100n)
+  assert.equal(out.get('T'), 200n)
+  // Without a budget, unpriced assets pass through unchanged.
+  assert.equal(budgetedSpendable(sp, [...unpriced, ...priced], null, ratesWithoutX), sp)
+  // Explain/log helper states why an unpriced asset is held at 0 under budget, and clears without a budget.
+  assert.equal(whyUnoffered(unpriced, 'X', 1n, ratesWithoutX), 'its node does not price it')
+  assert.equal(whyUnoffered(unpriced, 'X', null, ratesWithoutX), null)
+})
+
+test('#655: past half budget, taken-back received coins wait GIVE_UP_AGAIN_MS, prune cleanly, and survive restarts', () => {
+  const t0 = 1_000_000
+  const r1 = coin('r1', 50_000n, 'U', 'transfer')
+  const r2 = coin('r2', 40_000n, 'U', 'transfer')
+  const seen = new Map()
+  const gaveUp = new Map()
+  // Past half budget: both live received coins are due immediately.
+  assert.equal(pastHalfBudget(bond(BUDGET / 2n + 1n)), true)
+  assert.deepEqual(receivedDue([r1, r2], seen, t0, 600_000, { all: true, gaveUp }), ['r1', 'r2'])
+  // Submitted to a round at t0; library withdraws r1 after 120 s (live again) while r2 stays given.
+  seen.delete('r1'); seen.delete('r2')
+  gaveUp.set('r1', t0); gaveUp.set('r2', t0)
+  for (const dt of [120_000, 240_000, 360_000, 480_000, GIVE_UP_AGAIN_MS - 1]) {
+    const coins = [r1, { ...r2, state: 'given' }]
+    pruneGaveUp(gaveUp, coins, t0 + dt)
+    assert.deepEqual(receivedDue(coins, seen, t0 + dt, 600_000, { all: true, gaveUp }), [], `skipped at +${dt} ms`)
+    assert.deepEqual(deepDue(coins, new Map([['r1', 4]]), 5, { gaveUp, now: t0 + dt }), [], `deepDue also skips at +${dt} ms`)
+  }
+  // Once GIVE_UP_AGAIN_MS elapses, r1 is retried and expired cooldowns prune cleanly.
+  pruneGaveUp(gaveUp, [r1], t0 + GIVE_UP_AGAIN_MS)
+  assert.equal(gaveUp.size, 0)
+  assert.deepEqual(receivedDue([r1], seen, t0 + GIVE_UP_AGAIN_MS, 600_000, { all: true, gaveUp }), ['r1'])
+  assert.deepEqual(deepDue([r1], new Map([['r1', 4]]), 5, { gaveUp, now: t0 + GIVE_UP_AGAIN_MS }), ['r1'])
+  // Spent/settled coins are pruned immediately on the next pass, while live/given coins stay tracked.
+  const active = new Map([['r1', t0], ['spent', t0], ['future', t0 + 50_000]])
+  pruneGaveUp(active, [r1], t0 + 120_000)
+  assert.deepEqual([...active], [['r1', t0]])
+  // When no coin reading exists yet (null), only expired/future entries are pruned.
+  const noRead = new Map([['r1', t0], ['expired', t0 - GIVE_UP_AGAIN_MS]])
+  pruneGaveUp(noRead, null, t0 + 120_000)
+  assert.deepEqual([...noRead], [['r1', t0]])
+  // Restart safety: persisted cooldown survives restart even on the first pass, and retries once elapsed.
+  const saved = gaveUpText(new Map([['r1', t0], ['old', t0 - GIVE_UP_AGAIN_MS], ['skew', t0 + 999_999]]))
+  const loaded = gaveUpFrom(saved, t0 + 180_000)
+  assert.deepEqual([...loaded], [['r1', t0]])
+  const afterRestartSeen = new Map()
+  assert.deepEqual(receivedDue([r1], afterRestartSeen, t0 + 180_000, 600_000, { all: true, first: true, gaveUp: loaded }), [])
+  assert.deepEqual(receivedDue([r1], afterRestartSeen, t0 + GIVE_UP_AGAIN_MS, 600_000, { all: false, first: false, gaveUp: loaded }), ['r1'])
+  assert.equal(gaveUpFrom('not-json', t0).size, 0)
 })

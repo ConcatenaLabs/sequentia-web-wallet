@@ -146,7 +146,7 @@
 // A coin of a round is refreshed again only when it is merged (past `max_coins`): every refresh of
 // a coin of a round keeps the operator's capital out until the node it leaves comes back.
 import { createServer } from 'node:http'
-import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, existsSync, chmodSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { leafLibraryThread } from '../leaf-node.mjs'
@@ -723,6 +723,37 @@ export function workingSizes (bond, rates, given = 1) {
 // left before it is given up again: the library's own RETRY_AFTER for received coins. Without it
 // the maker would give the coin up and take it back every pass while the cap stays full.
 export const GIVE_UP_AGAIN_MS = 600_000
+function onRetryCooldown (gaveUp, id, now, retryAfterMs = GIVE_UP_AGAIN_MS) {
+  const at = gaveUp && gaveUp.get(id)
+  return Number.isFinite(at) && now >= at && now - at < retryAfterMs
+}
+// Coins recently given up to a round, kept in the store across a restart so a restarted maker does
+// not immediately re-submit coins taken back within GIVE_UP_AGAIN_MS. Expired, malformed, or future
+// timestamps are dropped on load. -> Map leaf_id -> ms.
+export function gaveUpFrom (text, now = Date.now(), retryAfterMs = GIVE_UP_AGAIN_MS) {
+  try {
+    const j = JSON.parse(text || '{}')
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return new Map()
+    const out = new Map()
+    for (const [id, v] of Object.entries(j)) {
+      const at = Number(v)
+      if (typeof id === 'string' && id.length > 0 && Number.isFinite(at) && at > 0 && at <= now && now - at < retryAfterMs) out.set(id, at)
+    }
+    return out
+  } catch { return new Map() }
+}
+export const gaveUpText = (m) => JSON.stringify(Object.fromEntries([...(m || [])]))
+// Drop cooldown entries for coins no longer held (spent or settled), past GIVE_UP_AGAIN_MS, or
+// stamped in the future after a clock jump. When `coins` is null (no reading yet), only expired or
+// future entries are dropped.
+export function pruneGaveUp (gaveUp, coins, now = Date.now(), retryAfterMs = GIVE_UP_AGAIN_MS) {
+  if (!gaveUp || !gaveUp.size) return gaveUp
+  const held = Array.isArray(coins) ? new Set(coins.map((c) => c && c.leaf_id).filter(Boolean)) : null
+  for (const [id, at] of gaveUp) {
+    if (!Number.isFinite(at) || at > now || now - at >= retryAfterMs || (held && !held.has(id))) gaveUp.delete(id)
+  }
+  return gaveUp
+}
 
 // What a coin of `value` atoms is beside the asset's working-coin size `size` (web wallet #783),
 // the one rule the cut (shapeFor) and the merge (coinsToMerge) both read, so neither takes what the
@@ -783,7 +814,7 @@ export function shapeFor (coins, asset, size, gaveUp = new Map(), now = Date.now
   const working = live.filter((c) => coinShape(c.value, s, least) === 'working').length
   if (working >= WORKING_COUNT) return null
   const reserve = live.filter(reserveOf).sort((x, y) => (big(x.value) < big(y.value) ? -1 : big(x.value) > big(y.value) ? 1 : 0))
-  if (reserve.some((c) => gaveUp && now - (gaveUp.get(c.leaf_id) ?? -Infinity) < GIVE_UP_AGAIN_MS)) return null
+  if (reserve.some((c) => onRetryCooldown(gaveUp, c.leaf_id, now))) return null
   if (!reserve.length) return null
   const holds = (c) => Number((afterFee(c.value) - cutFloor(s, least)) / s)
   const want = WORKING_COUNT - working + WORKING_FEEDER
@@ -1108,16 +1139,19 @@ export function capQuotes (quotes, room) {
 
 // The received coins (`kind` transfer or fill, live) to refresh now: each one rested `restMs` since
 // `seen` first noted it at `now`; every one when `all` (an offer was refused for what the maker
-// holds out of round); and on the `first` pass after a start, every one already held, whose rest is
-// unknown and was most likely spent already: a restart never makes them wait out a whole rest
-// again. A coin a fill made is out of round like a payment's (a fill coin of 4,843 USDX waited 17.7
-// hours on the testnet when only kind transfer was settled); a resting order's own coin is not
-// (isOrderCoin: refreshing it would cancel the order).
-export function receivedDue (coins, seen, now, restMs, { all = false, first = false } = {}) {
+// holds out of round, or past half its budget); and on the `first` pass after a start, every one
+// already held, whose rest is unknown and was most likely spent already: a restart never makes them
+// wait out a whole rest again. Coins given up within `retryAfterMs` (`gaveUp`) are skipped so a
+// refresh taken back at the operator's cap waits GIVE_UP_AGAIN_MS before being submitted again. A
+// coin a fill made is out of round like a payment's (a fill coin of 4,843 USDX waited 17.7 hours on
+// the testnet when only kind transfer was settled); a resting order's own coin is not (isOrderCoin:
+// refreshing it would cancel the order).
+export function receivedDue (coins, seen, now, restMs, { all = false, first = false, gaveUp = null, retryAfterMs = GIVE_UP_AGAIN_MS } = {}) {
   const due = []
   for (const c of coins || []) {
     if (!c || c.state !== 'live' || (c.kind !== 'transfer' && c.kind !== 'fill') || isOrderCoin(c)) continue
     if (!seen.has(c.leaf_id)) seen.set(c.leaf_id, first ? now - restMs - 1 : now)
+    if (onRetryCooldown(gaveUp, c.leaf_id, now, retryAfterMs)) continue
     if (all || now - seen.get(c.leaf_id) > restMs) due.push(c.leaf_id)
   }
   return due
@@ -1151,7 +1185,7 @@ export function ownToRefresh (coins, { lineageOf = null, hopsOf = null, depthLim
     if (!c || c.state !== 'live' || (c.kind !== 'transfer' && c.kind !== 'fill') || isOrderCoin(c)) continue
     const l = lineageOf && lineageOf.get(c.leaf_id)
     if (l !== 'own' && l !== 'trade') continue
-    if (gaveUp && now - (gaveUp.get(c.leaf_id) ?? -Infinity) < GIVE_UP_AGAIN_MS) continue
+    if (onRetryCooldown(gaveUp, c.leaf_id, now)) continue
     const hops = hopsOf && hopsOf.get(c.leaf_id)
     if (!(depthLimit != null && Number.isFinite(hops) && hops >= depthLimit - 2)) continue
     const r = headroom && headroom.get(c.asset)
@@ -1175,9 +1209,9 @@ export function payableView (coins, hopsOf, depthLimit) {
 // The received coins (kind transfer, live) within two reassignments of the operator's depth limit,
 // due now whatever their rest: a round is the only way such a coin pays again, and a swap paying
 // from it makes change one reassignment deeper (ownToRefresh does the same for its own coins).
-export function deepDue (coins, hopsOf, depthLimit) {
+export function deepDue (coins, hopsOf, depthLimit, { gaveUp = null, now = Date.now(), retryAfterMs = GIVE_UP_AGAIN_MS } = {}) {
   if (depthLimit == null || !hopsOf) return []
-  return (coins || []).filter((c) => c && c.state === 'live' && (c.kind === 'transfer' || c.kind === 'fill') && !isOrderCoin(c) && (hopsOf.get(c.leaf_id) ?? -1) >= depthLimit - 2).map((c) => c.leaf_id)
+  return (coins || []).filter((c) => c && c.state === 'live' && (c.kind === 'transfer' || c.kind === 'fill') && !isOrderCoin(c) && (hopsOf.get(c.leaf_id) ?? -1) >= depthLimit - 2 && !onRetryCooldown(gaveUp, c.leaf_id, now, retryAfterMs)).map((c) => c.leaf_id)
 }
 
 // The arguments of a library command. One ahead of the queue (`first`) answers a taker (a firm
@@ -1671,7 +1705,14 @@ async function main () {
   }
   const gone = new Map()   // swap whose completion the operator refused -> { body, at }
   const completing = new Map()   // swap -> acceptances of it being answered now
-  const gaveUp = new Map()    // leaf -> when the maker gave it up in a round (a cut or a settle)
+  const gaveUpFile = join(cfg.store_dir, 'gave-up.json')
+  const gaveUp = gaveUpFrom(existsSync(gaveUpFile) ? readFileSync(gaveUpFile, 'utf8') : null) // leaf -> when the maker gave it up in a round (a cut or a settle)
+  let gaveUpSaved = gaveUpText(gaveUp)
+  const saveGaveUp = () => {
+    const next = gaveUpText(gaveUp)
+    if (next === gaveUpSaved) return
+    try { const tmp = gaveUpFile + '.tmp'; writeFileSync(tmp, next); renameSync(tmp, gaveUpFile); gaveUpSaved = next } catch (e) { log('gave up:', e.message) }
+  }
   let noPieces = false        // the library answered a refresh in pieces with one leaf: no cuts
   const seen = new Map()   // leaf_id -> first seen (ms), for settling received coins
   // An offer refused because the maker holds too much out of round (the operator's bond caps it):
@@ -1899,14 +1940,20 @@ async function main () {
       }
       // Past half its budget out of round, every received coin is settled now, not on its timer.
       const half = pastHalfBudget(bondNow)
+      const settleNow = Date.now()
+      pruneGaveUp(gaveUp, holdings ? coins : null, settleNow)
+      saveGaveUp()
+      if (holdings) {
+        const heldIds = new Set(coins.map((c) => c && c.leaf_id).filter(Boolean))
+        for (const id of seen.keys()) if (!heldIds.has(id)) seen.delete(id)
+      }
       // A coin given up already and taken back (its refresh waited for the operator) waits
       // GIVE_UP_AGAIN_MS before it is given up again, so a full in-flight cap is not met with the
       // same participation every pass (#655).
-      const due = receivedDue(coins, seen, t, (cfg.settle_seconds ?? 600) * 1000, { all: outOfRoundFull || half, first: firstPass })
-        .filter((id) => t - (gaveUp.get(id) ?? -Infinity) >= GIVE_UP_AGAIN_MS)
+      const due = receivedDue(coins, seen, settleNow, (cfg.settle_seconds ?? 600) * 1000, { all: outOfRoundFull || half, first: firstPass, gaveUp })
       firstPass = false
       // Received coins near the operator's depth limit, due now whatever their rest (deepDue).
-      for (const id of deepDue(coins, hopsOf, depthLimitOf(lastInfo))) if (!due.includes(id) && t - (gaveUp.get(id) ?? -Infinity) >= GIVE_UP_AGAIN_MS) due.push(id)
+      for (const id of deepDue(coins, hopsOf, depthLimitOf(lastInfo), { gaveUp, now: settleNow })) if (!due.includes(id)) due.push(id)
       // Settled only when received (receivedOnly).
       { const ids = new Set(due); await learnLineage(coins.filter((c) => c && ids.has(c.leaf_id))) }
       const ownDue = due.filter((id) => !receivedOnly([id], lineageOf).length)
@@ -1916,11 +1963,10 @@ async function main () {
       if (lineageOf.size > 4096) for (const id of [...lineageOf.keys()].slice(0, 2048)) { lineageOf.delete(id); hopsOf.delete(id); if (lineageOf.atRisk) lineageOf.atRisk.delete(id) }
       // Its own coins too deep to keep, when the operator can take each now.
       const own = ownToRefresh(coins, { lineageOf, hopsOf, depthLimit: depthLimitOf(lastInfo),
-        headroom: lastInfo ? headroomOf(lastInfo) : null, gaveUp, now: t }).filter((id) => !due.includes(id))
+        headroom: lastInfo ? headroomOf(lastInfo) : null, gaveUp, now: settleNow }).filter((id) => !due.includes(id))
       const ownRefText = own.slice().sort().join()
       if (ownRefText !== ownRefLog) { if (own.length) log('refreshes', own.length, 'coin(s) of its own lineage near the depth limit that the operator can take now'); ownRefLog = ownRefText }
       due.push(...own)
-      for (const [id, at] of gaveUp) if (t - at > 6 * GIVE_UP_AGAIN_MS) gaveUp.delete(id)
       // Never the last free coin of an asset it quotes (keepFree): of each asset, the coin its
       // largest quote is sized on stays out while nothing else free fills a working coin's trade,
       // and goes in a later turn; an asset's only free coin, due itself, waits until the maker must
@@ -1945,7 +1991,9 @@ async function main () {
           log('settling', g.leaves.length, 'received coins of', tickerOf(g.asset) + (g.piece ? ' in pieces of ' + g.piece : '') +
             (outOfRoundFull ? ' (offers refused for what it holds out of round)' : half ? ' (past half its budget out of round)' : '') + ':',
             JSON.stringify((r.participations || []).map((p) => p.state || p.error)))
-          for (const d of g.leaves) { seen.delete(d); gaveUp.set(d, t); gave.add(d) }
+          const at = Date.now()
+          for (const d of g.leaves) { seen.delete(d); gaveUp.set(d, at); gave.add(d) }
+          saveGaveUp()
           noteChange('given', g.leaves)
         } catch (e) { log('settle:', e.message) }
       }
@@ -1983,7 +2031,7 @@ async function main () {
           // coin back whole, and the next pass would cut it again, so nothing is given up.
           if (!q || !q.pieces) { if (!noPieces) log('working coins: this leaf library does not cut a refresh into pieces; coins are left as they are'); noPieces = true; continue }
           const r = await cmd('participate', { ...args, shown: q.coins })
-          gaveUp.set(s.leaf, Date.now()); gave.add(s.leaf); noteChange('given', [s.leaf])
+          gaveUp.set(s.leaf, Date.now()); saveGaveUp(); gave.add(s.leaf); noteChange('given', [s.leaf])
           log('cutting a coin of', tickerOf(a), 'into', s.pieces, 'working coins of', s.piece, 'and a reserve:', JSON.stringify((r.participations || []).map((p) => p.state || p.error)))
         } catch (e) { log('working coins:', e.message) }
       }

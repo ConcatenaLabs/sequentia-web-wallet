@@ -560,7 +560,9 @@ library weighs them) and widens its own share by what they are worth over the bo
 widening stays while the maker holds at least that much of the asset out of round, since the cap
 freeing lets the refresh run only in the operator's next round, and it is kept in the store
 (`held-back.json`) so a restart does not forget it; once they are refreshed the share goes back to
-`instant_budget`. Each change is logged ("held out of
+`instant_budget`. Coins recently given up to a round are also kept in the store (`gave-up.json`)
+for `GIVE_UP_AGAIN_MS` (ten minutes) so a restart does not immediately re-submit refreshes taken
+back at the operator's cap. Each change is logged ("held out of
 round while the operator refreshes no more of it: …"). The library still takes the lower of this
 share and the operator's suggestion, and refuses whatever the bond does not cover, so the widening
 never goes past either; an asset the node does not price widens nothing.
