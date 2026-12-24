@@ -388,7 +388,9 @@ witnesses, and boundary refusals stay identical to Go:
 
 | Key | Contents |
 |---|---|
-| `swk.sequentia.mnemonic` | the recovery phrase, plaintext (see README security notes) |
+| `swk.sequentia.vault` | password-encrypted recovery phrase and seed kind (`vault.js`: AES-256-GCM, PBKDF2-SHA256 310k iterations) |
+| `swk.sequentia.mnemonic` | legacy/unencrypted plaintext recovery phrase; removed once encrypted into `swk.sequentia.vault` (see README security notes) |
+| `swk.sequentia.seedKind` | seed type (`electrum-segwit` when imported from an Electrum seed; absent for BIP39), restored from the authenticated vault payload on unlock |
 | `swk.sequentia.assets` | user asset labels `{assetHex: {name,ticker,precision}}`; a reissuance token's label also names its asset, `token_of` |
 | `swk.sequentia.stakes` | tracked stake outputs (re-verified against the chain each sync, unbond and claim read from it) |
 | `swk.sequentia.stakeNotes.<staking key>` | the notes of the pool steps this wallet sent, newest first, in one value: each step's id, the coin it spends, its last block, a join's payment and every coin that payment spends. Kept until a block ends them, pruned 10,080 blocks after; nothing in them can be signed or sent. Removed with the wallet |

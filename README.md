@@ -1217,10 +1217,13 @@ for tests rather than exporting internals).
 - **Non-custodial, client-side keys.** The mnemonic and every derived key live only in your
   browser. Transactions are signed locally; servers see only signed transactions, sealed swap
   messages, or (for Lightning) individual signature requests approved by the on-device signer.
-- **The phrase is stored in plaintext `localStorage`** so the wallet reopens without re-typing
-  it. There is no passphrase encryption. Anyone with access to your browser profile can
-  read it. Do not use this wallet pattern for real value; this is testnet proof-of-concept
-  software.
+- **Encrypted local vault (`vault.js`).** When protected with a password (during create, import,
+  or via Settings / the upgrade banner), the recovery phrase and seed kind are encrypted with
+  AES-256-GCM under a PBKDF2-SHA256 key (310,000 iterations) in `localStorage` under
+  `swk.sequentia.vault`. While unlocked, the plaintext phrase lives in memory only and locks on
+  reload. Wallets created without a password (or migrated from older versions before setting one)
+  keep the phrase in plaintext `swk.sequentia.mnemonic` until encrypted. Do not use a browser
+  wallet for real value; this is testnet proof-of-concept software.
 - The swap handshakes are end-to-end encrypted (ECDH + AES-256-GCM) so the relay cannot read
   or tamper with them, and offer signatures are verified client-side against the maker key in
   the signed offer, not against anything the relay claims.
