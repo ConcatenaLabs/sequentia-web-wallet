@@ -406,6 +406,15 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
   // on another device meanwhile.
   let verified = false, lookedOkAt = 0;
   let running = false, stopped = true, ctl = null;
+  let stopGen = 0;
+  const lookCtls = new Set(), sleepers = new Set();
+  function sleep (ms) {
+    return new Promise((ok) => {
+      const entry = { ok, t: null };
+      entry.t = setTimeout(() => { sleepers.delete(entry); ok(); }, ms);
+      sleepers.add(entry);
+    });
+  }
   let topping = null, toppedAt = 0;
   // Whether the service failed to answer the last time it was asked (cleared by its next answer),
   // and the one run of `ensure` under way.
@@ -487,13 +496,17 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
   // being unreachable: what is shown stays as it is, and the next check asks again.
   async function lookUp () {
     const k = key(); if (!k) return false;
+    const myGen = stopGen;
     const ctl2 = typeof AbortController === 'function' ? new AbortController() : null;
+    if (ctl2) lookCtls.add(ctl2);
     const t = ctl2 ? setTimeout(() => ctl2.abort(), lookUpTimeoutMs) : null;
     try {
       const ts0 = ts(), sig = signWith(k.priv, signedDigest('mine', domain, '-', k.pub, ts0));
       const r = await fetchFn(`${base}/lnaddr/-/mine?pubkey=${k.pub}&ts=${ts0}&sig=${sig}`, ctl2 ? { signal: ctl2.signal } : undefined);
+      if (stopGen !== myGen) return false;
       if (r.status === 429) return false;
       const j = await r.json();
+      if (stopGen !== myGen) return false;
       if (r.ok && j && j.ok) {
         reach(true);
         if (!j.name && j.declined) { try { store.set('lnaddr.removed', '1'); } catch {} }
@@ -503,7 +516,8 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
         else if (name && !verified) { verified = true; try { onChange(name) } catch {} }
         return true;
       }
-    } catch {} finally { if (t) clearTimeout(t); }
+    } catch {} finally { if (t) clearTimeout(t); if (ctl2) lookCtls.delete(ctl2); }
+    if (stopGen !== myGen) return false;
     reach(false);
     return false;
   }
@@ -517,24 +531,30 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
   // without a reload (`onChange`). -> the name, or null.
   function ensure ({ want = () => true } = {}) {
     if (ensuring) return ensuring;
-    ensuring = (async () => {
+    const myGen = stopGen;
+    const p = (async () => {
       for (let wait = retryMs; ; wait = Math.min(wait * 2, 60_000)) {
-        if (!key()) return name;
+        if (stopGen !== myGen || !key()) return name;
         // The page's start asks once (`recover`); a fresh answer is not asked for again.
-        if ((verified || !name) && lookedOkAt && now() - lookedOkAt < 5_000 || await lookUp()) {
+        const ok = ((verified || !name) && lookedOkAt && now() - lookedOkAt < 5_000) || await lookUp();
+        if (stopGen !== myGen) return name;
+        if (ok) {
           if (name) return name;
           if (removed()) { if (!declinedThere) await decline().catch((e) => log('[lnaddr] decline:', e && e.message)); return name; }
           if (!want()) return name;
           try { const n = await claimWordName(); refuse(null); return n; } catch (e) {
+            if (stopGen !== myGen) return name;
             if (e && (e.code === 'full' || e.code === 'taken' || e.code === 'reserved' || e.message === NAME_WORDS.noWordName || e.status === 400 || e.status === 403)) { log('[lnaddr] no default name:', e.message); return name; }
             // Too many new names from this network just now: asked again, and said meanwhile.
             if (e && e.code === 'busy') refuse('busy'); else reach(false);
           }
         }
-        await new Promise((ok) => setTimeout(ok, wait));
+        if (stopGen !== myGen) return name;
+        await sleep(wait);
       }
-    })().finally(() => { ensuring = null; });
-    return ensuring;
+    })().finally(() => { if (ensuring === p) ensuring = null; });
+    ensuring = p;
+    return p;
   }
   // Whether the person removed this wallet's name: it is then not given one again by itself.
   function removed () { try { return store.get('lnaddr.removed') === '1'; } catch { return false; } }
@@ -549,11 +569,12 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
   async function register (wanted) {
     const n = String(wanted || '').trim().toLowerCase();
     const p = nameProblem(n); if (p) throw new Error(p);
-    const k = keyOrThrow(), t = ts();
+    const k = keyOrThrow(), t = ts(), myGen = stopGen;
     await post('register', { name: n, pubkey: k.pub, ts: t, sig: signWith(k.priv, signedDigest('register', domain, n, k.pub, t)) });
     try { store.set('lnaddr.removed', null); } catch {}
     declinedThere = false;
-    reach(true); lookedOkAt = now(); keep(n); start(); topUp();
+    reach(true); lookedOkAt = now(); keep(n);
+    if (stopGen === myGen) { start(); topUp(); }
     return n;
   }
   // The wallet's word name (word-name.js): the first of its key's candidates the service does not
@@ -621,7 +642,8 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
         // so a release or a move on another device still shows here.
         if (!k || !lim) {
           if (now() - checkedAt >= recheckMs) { checkedAt = now(); await lookUp(); }
-          await new Promise((ok) => setTimeout(ok, retryMs)); continue;
+          if (stopped) break;
+          await sleep(retryMs); continue;
         }
         const n = name, t = ts();
         ctl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -633,10 +655,10 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
           if (stopped) break;
           // The service no longer knows the name under this key: it was released or moved
           // elsewhere. Not shown from now on; the name the key holds now, if any, is asked for.
-          if (e && (e.status === 404 || e.status === 403)) { keep(null); lookUp().then(() => { if (name) start(); }); break; }
+          if (e && (e.status === 404 || e.status === 403)) { keep(null); lookUp().then(() => { if (!stopped && name) start(); }); break; }
           if (!e || e.status == null || e.status >= 500) reach(false);
           log('[lnaddr] wait:', e && e.message);
-          await new Promise((ok) => setTimeout(ok, retryMs));
+          await sleep(retryMs);
           continue;
         }
         reach(true);
@@ -654,7 +676,14 @@ export function mountLnAddress ({ base, domain, key, invoice, code, limits = () 
     } finally { running = false; ctl = null; }
   }
   function start () { stopped = false; if (!running && name) { loop(); topUp(); } }
-  function stop () { stopped = true; try { if (ctl) ctl.abort(); } catch {} }
+  function stop () {
+    stopGen++;
+    stopped = true;
+    ensuring = null;
+    try { if (ctl) ctl.abort(); } catch {}
+    for (const c of [...lookCtls]) { lookCtls.delete(c); try { c.abort(); } catch {} }
+    for (const s of [...sleepers]) { sleepers.delete(s); clearTimeout(s.t); s.ok(); }
+  }
 
   return { name: () => name, verified: () => !!name && verified, address: () => (name ? `${name}@${domain}` : null), display, isWordName, register, claimWordName, release, recover, ensure, removed, unreachable: () => unreachable, refused: () => refusal, start, stop, topUp, stock: () => stockRec(), running: () => running };
 }
