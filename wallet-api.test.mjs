@@ -375,10 +375,11 @@ test('a wallet page that cannot sign a site’s transaction serves none of those
 })
 
 // Each site of this origin is named in the wallet's dialogs by the path it is served at.
-test('a site over the channel: the dialogs name SeqDEX, Emissio and Compages by their paths', async () => {
+test('a site over the channel: the dialogs name SeqDEX, Emissio, Compages, Pignus and Staking Pools by their paths', async () => {
   const L = fakeLeaves({ mode: 'user' })
   for (const [page, name] of [['https://sequentiatestnet.com/dex/', 'SeqDEX'], ['https://sequentiatestnet.com/emissio/tasks/', 'Emissio'],
-    ['https://sequentiatestnet.com/bridge/', 'Compages'], ['https://sequentiatestnet.com/lending/', 'Pignus'], ['https://sequentiatestnet.com/levo/', 'This site']]) {
+    ['https://sequentiatestnet.com/bridge/', 'Compages'], ['https://sequentiatestnet.com/lending/', 'Pignus'],
+    ['https://sequentiatestnet.com/pools/', 'Staking Pools'], ['https://sequentiatestnet.com/levo/', 'This site']]) {
     const posted = []
     const ch = { postMessage: (m) => posted.push(m), onmessage: null }
     const shown = []
@@ -389,5 +390,226 @@ test('a site over the channel: the dialogs name SeqDEX, Emissio and Compages by 
     ch.onmessage({ data: { type: 'request', id: 1, from: 's', wallet: W, page, method: 'connect' } })
     for (let i = 0; i < 50 && !shown.length; i++) await new Promise((r) => setTimeout(r, 1))
     assert.equal(shown[0].title, 'Connect ' + name + '?')
+    if (name === 'Staking Pools') {
+      assert.match(shown[0].text, /to delegate or leave a staking pool\. Every action is shown here for your approval\./)
+    }
   }
+})
+
+test('a site over the channel: staking delegation methods (getStakerPublicKey, getDelegationState, delegateToPool, undelegatePool)', async () => {
+  const POOL_A = '02' + 'aa'.repeat(32)
+  const POOL_B = '03' + 'bb'.repeat(32)
+  const OWN_STAKER = '02' + 'cc'.repeat(32)
+  const TX_REC = '11'.repeat(32)
+  const TX_JOIN = '22'.repeat(32)
+  const TX_MOVE = '33'.repeat(32)
+  const TX_LEAVE = '44'.repeat(32)
+
+  const L = fakeLeaves({ mode: 'user' })
+  const posted = []
+  const ch = { postMessage: (m) => posted.push(m), onmessage: null }
+  const shown = []
+  const calls = []
+  let approve = true
+  let currentStakingState = { state: 'none', row: 10, record: null, waiting: null, privateKey: 'secret-never-exposed' }
+
+  const site = {
+    unlocked: () => true,
+    account: () => ({ network: 'sequentia-testnet', address: 'tb1qx' }),
+    staking: {
+      stakerPublicKey: () => OWN_STAKER,
+      delegationState: async () => {
+        calls.push(['delegationState'])
+        return {
+          stakerPubkey: OWN_STAKER,
+          stakingState: currentStakingState,
+          stakedAtoms: '5000000000',
+          liquidTseqAtoms: '250000000',
+          mnemonic: 'secret-mnemonic',
+        }
+      },
+      prepareJoinReview: async (signer) => {
+        calls.push(['prepareJoinReview', signer])
+        return { id: 'join-1', kind: 'join', signer, kept: '1000000', recordAtoms: '1000000', fee: '15000', coin: 'ab:0' }
+      },
+      prepareSpendReview: async (rotateTo) => {
+        calls.push(['prepareSpendReview', rotateTo])
+        if (rotateTo) {
+          return { id: 'move-1', kind: 'move', signer: rotateTo, from: POOL_A, record: TX_REC + ':0', keeps: '985000', fee: '15000', waiting: [] }
+        }
+        return { id: 'leave-1', kind: 'leave', signer: POOL_A, from: POOL_A, record: TX_REC + ':0', back: '985000', fee: '15000', waiting: [] }
+      },
+      dropRecordReview: (id) => { calls.push(['dropRecordReview', id]) },
+      confirmRecordReview: async (id, s) => {
+        calls.push(['confirmRecordReview', id, s])
+        return { kind: s.kind, txid: s.kind === 'join' ? TX_JOIN : s.kind === 'move' ? TX_MOVE : TX_LEAVE }
+      },
+    },
+  }
+  const fmtAtoms = (atoms, d) => {
+    const base = 10n ** BigInt(d)
+    const n = BigInt(atoms)
+    const frac = (n % base).toString().padStart(d, '0').replace(/0+$/, '')
+    return (n / base).toString() + (frac ? '.' + frac : '')
+  }
+  mountPageApi({ leaves: L, assetMeta: () => ({}), fmtAtoms, confirm: async (d) => { shown.push(d); return approve }, channel: ch, site })
+  const ask = async (msg) => {
+    const n = posted.length
+    ch.onmessage({ data: msg })
+    for (let i = 0; i < 50 && posted.length === n; i++) await new Promise((r) => setTimeout(r, 1))
+    return posted[posted.length - 1]
+  }
+  ch.onmessage({ data: { type: 'hello', from: 'pools1' } })
+  const W = posted.pop().wallet
+  const page = 'https://sequentiatestnet.com/pools/?view=list'
+  const pageKey = 'https://sequentiatestnet.com/pools/'
+  const req = (id, method, params) => ask({ type: 'request', id, from: 'pools1', wallet: W, page, method, params })
+
+  // 1. Capabilities advertise all staking methods.
+  let a = await req(1, 'getCapabilities')
+  for (const m of ['getStakerPublicKey', 'getDelegationState', 'delegateToPool', 'undelegatePool']) {
+    assert.ok(a.result.methods.includes(m), `capabilities missing ${m}`)
+  }
+
+  // 2. Unconnected site is rejected before any wallet work or dialog.
+  for (const [m, p] of [['getStakerPublicKey', {}], ['getDelegationState', {}], ['delegateToPool', { signer: POOL_A }], ['undelegatePool', {}]]) {
+    a = await req(2, m, p)
+    assert.equal(a.ok, false)
+    assert.match(a.error, /not connected/)
+  }
+  assert.equal(calls.length, 0)
+  assert.equal(shown.length, 0)
+
+  // Connect Staking Pools.
+  a = await req(3, 'connect')
+  assert.equal(a.ok, true)
+  assert.equal(shown.pop().title, 'Connect Staking Pools?')
+
+  // 3. Silent getStakerPublicKey and getDelegationState (no secrets, exact 11 fields).
+  a = await req(4, 'getStakerPublicKey')
+  assert.deepEqual(a.result, { staker_pubkey: OWN_STAKER })
+  a = await req(5, 'getDelegationState')
+  assert.deepEqual(a.result, {
+    stakerPubkey: OWN_STAKER,
+    state: 'none',
+    poolSigner: null,
+    recordAtoms: '0',
+    recordTxid: null,
+    stakedAtoms: '5000000000',
+    liquidTseqAtoms: '250000000',
+    canJoin: true,
+    canMove: false,
+    canLeave: false,
+    pendingNotice: null,
+  })
+  assert.equal(JSON.stringify(a.result).includes('secret'), false)
+  assert.equal(shown.length, 0)
+
+  // Rejoin state sanitizes to 'none' with canJoin: true and pendingNotice.
+  currentStakingState = { state: 'rejoin', row: 6, record: null, waiting: null }
+  a = await req(6, 'getDelegationState')
+  assert.equal(a.result.state, 'none')
+  assert.equal(a.result.canJoin, true)
+  assert.ok(a.result.pendingNotice)
+  currentStakingState = { state: 'none', row: 10, record: null, waiting: null }
+
+  // 4. Malformed signer pubkeys rejected with INVALID_PARAMS before any wallet work.
+  calls.length = 0
+  for (const bad of [undefined, null, '', '04' + 'aa'.repeat(64), '01' + 'aa'.repeat(32), '02' + 'aa'.repeat(31), '02' + 'zz'.repeat(32), ' ' + POOL_A, 123]) {
+    a = await req(7, 'delegateToPool', { signer: bad })
+    assert.equal(a.ok, false)
+    assert.equal(a.code, 'INVALID_PARAMS')
+    assert.match(a.error, /INVALID_PARAMS/)
+  }
+  assert.equal(calls.length, 0)
+  assert.equal(shown.length, 0)
+
+  // Self-delegation rejected before any review or dialog.
+  a = await req(8, 'delegateToPool', { signer: OWN_STAKER })
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'INVALID_PARAMS')
+  assert.equal(shown.length, 0)
+
+  // 5. Join pool: cancel rejects without confirming and drops review; approve confirms.
+  calls.length = 0
+  approve = false
+  a = await req(9, 'delegateToPool', { signer: POOL_A })
+  assert.equal(a.ok, false)
+  assert.equal(a.error, 'the user rejected the request')
+  assert.deepEqual(calls.map((c) => c[0]), ['delegationState', 'prepareJoinReview', 'dropRecordReview'])
+  const joinDialog = shown.pop()
+  assert.equal(joinDialog.title, 'Join staking pool for Staking Pools?')
+  const joinRows = Object.fromEntries(joinDialog.rows)
+  assert.equal(joinRows['Site'], pageKey)
+  assert.equal(joinRows['Action'], 'Join pool')
+  assert.equal(joinRows['Target pool'], POOL_A)
+  assert.match(joinRows['Delegation record'], /1000000 atoms/)
+  assert.match(joinRows['Max network fee'], /15000 atoms/)
+
+  calls.length = 0
+  approve = true
+  a = await req(10, 'delegateToPool', { signer: POOL_A.toUpperCase() })
+  assert.deepEqual(a.result, { txid: TX_JOIN, action: 'join', poolSigner: POOL_A })
+  assert.deepEqual(calls.map((c) => c[0]), ['delegationState', 'prepareJoinReview', 'confirmRecordReview'])
+  shown.pop()
+
+  // 6. Undelegate when not in a pool is rejected before dialog.
+  a = await req(11, 'undelegatePool')
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'NOT_DELEGATED')
+  assert.equal(shown.length, 0)
+
+  // 7. In-pool: already delegated rejected with ALREADY_DELEGATED; switch shows pot forfeit warning.
+  currentStakingState = { state: 'in-pool', row: 4, record: { txid: TX_REC, vout: 0, signer: POOL_A, atoms: '1000000', confirmed: true }, waiting: null }
+  calls.length = 0
+  a = await req(12, 'delegateToPool', { signer: POOL_A })
+  assert.equal(a.ok, false)
+  assert.equal(a.code, 'ALREADY_DELEGATED')
+  assert.equal(shown.length, 0)
+
+  calls.length = 0
+  approve = false
+  a = await req(13, 'delegateToPool', { signer: POOL_B })
+  assert.equal(a.ok, false)
+  assert.equal(a.error, 'the user rejected the request')
+  assert.deepEqual(calls.map((c) => c[0]), ['delegationState', 'prepareSpendReview', 'dropRecordReview'])
+  const switchDialog = shown.pop()
+  assert.equal(switchDialog.title, 'Switch staking pool for Staking Pools?')
+  const switchRows = Object.fromEntries(switchDialog.rows)
+  assert.equal(switchRows['Action'], 'Switch pool')
+  assert.equal(switchRows['Current pool'], POOL_A)
+  assert.equal(switchRows['Target pool'], POOL_B)
+  assert.match(switchDialog.warning, /proportional pot/i)
+  assert.match(switchDialog.warning, /forfeit/i)
+
+  calls.length = 0
+  approve = true
+  a = await req(14, 'delegateToPool', { signer: POOL_B })
+  assert.deepEqual(a.result, { txid: TX_MOVE, action: 'move', poolSigner: POOL_B })
+  assert.deepEqual(calls[1], ['prepareSpendReview', POOL_B])
+  assert.equal(calls[2][0], 'confirmRecordReview')
+  shown.pop()
+
+  // 8. Undelegate from in-pool: cancel drops review; approve leaves and returns { txid, action: 'leave' }.
+  calls.length = 0
+  approve = false
+  a = await req(15, 'undelegatePool')
+  assert.equal(a.ok, false)
+  assert.equal(a.error, 'the user rejected the request')
+  assert.deepEqual(calls.map((c) => c[0]), ['delegationState', 'prepareSpendReview', 'dropRecordReview'])
+  assert.deepEqual(calls[1], ['prepareSpendReview', null])
+  const leaveDialog = shown.pop()
+  assert.equal(leaveDialog.title, 'Leave staking pool for Staking Pools?')
+  const leaveRows = Object.fromEntries(leaveDialog.rows)
+  assert.equal(leaveRows['Action'], 'Leave pool')
+  assert.equal(leaveRows['Current pool'], POOL_A)
+  assert.match(leaveDialog.warning, /proportional pot/i)
+  assert.match(leaveDialog.warning, /forfeit/i)
+
+  calls.length = 0
+  approve = true
+  a = await req(16, 'undelegatePool')
+  assert.deepEqual(a.result, { txid: TX_LEAVE, action: 'leave' })
+  assert.deepEqual(calls[1], ['prepareSpendReview', null])
+  assert.equal(calls[2][0], 'confirmRecordReview')
 })
