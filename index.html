@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'">
 <title>Sequentia Wallet</title>
 <link rel="icon" type="image/png" href="./sequentia-mark.png">
 <style>
@@ -751,16 +752,33 @@
     <label class="lbl">Your recovery phrase: write it down</label>
     <div class="words" id="words"></div>
     <div class="warn">Anyone with these 12 words controls the wallet. Back them up before continuing.</div>
+    <div class="field">
+      <label class="lbl" for="createPass">Protect with a password (recommended, 8+ characters)</label>
+      <input type="password" id="createPass" autocomplete="new-password" placeholder="Optional password to encrypt this wallet">
+    </div>
+    <div class="field">
+      <input type="password" id="createPass2" autocomplete="new-password" placeholder="Confirm password">
+      <p class="sub" style="margin:6px 0 0">If you forget this password, remove the wallet and restore it from your recovery phrase.</p>
+    </div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="btnConfirm">I've backed it up</button>
       <button class="ghost" id="btnCancelCreate">Cancel</button>
     </div>
+    <div class="status err" id="createErr"></div>
   </div>
 
   <!-- import -->
   <div class="card hide" id="importView">
     <label class="lbl">Recovery phrase (12, 15, 18, 21, or 24 words, or an Electrum seed)</label>
     <textarea id="importPhrase" rows="3" placeholder="abandon abandon abandon …"></textarea>
+    <div class="field">
+      <label class="lbl" for="importPass">Protect with a password (recommended, 8+ characters)</label>
+      <input type="password" id="importPass" autocomplete="new-password" placeholder="Optional password to encrypt this wallet">
+    </div>
+    <div class="field">
+      <input type="password" id="importPass2" autocomplete="new-password" placeholder="Confirm password">
+      <p class="sub" style="margin:6px 0 0">If you forget this password, remove the wallet and restore it from your recovery phrase.</p>
+    </div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="btnDoImport">Import</button>
       <button class="ghost" id="btnCancelImport">Cancel</button>
@@ -768,8 +786,27 @@
     <div class="status err" id="importErr"></div>
   </div>
 
+  <!-- unlock -->
+  <div class="card hide" id="unlockView">
+    <label class="lbl" for="unlockPass">Unlock your wallet</label>
+    <p class="sub" style="margin:0 0 10px">Enter your password to decrypt your recovery phrase. If you forgot it, remove the wallet and restore it from your recovery phrase.</p>
+    <input type="password" id="unlockPass" autocomplete="current-password" placeholder="Password">
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="btnUnlock">Unlock</button>
+      <button class="danger ghost" id="btnUnlockRemove">Remove wallet</button>
+    </div>
+    <div class="status err" id="unlockErr"></div>
+  </div>
+
   <!-- ===== app ===== -->
   <div class="hide" id="app">
+    <div class="warn hide" id="vaultUpgradeBanner" style="margin:0 0 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <span>Your recovery phrase is stored unencrypted in this browser. Set a password to encrypt it.</span>
+      <span class="row" style="gap:6px">
+        <button class="primary" id="btnVaultUpgradeNow" style="padding:6px 11px;font-size:13px">Encrypt wallet</button>
+        <button class="ghost" id="btnVaultUpgradeLater" style="padding:6px 10px;font-size:13px">Later</button>
+      </span>
+    </div>
     <div class="hide" id="electrumNote" style="font-size:13px;color:var(--amber2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:12px">Imported from an Electrum seed: on-chain only. Lightning, Ark, swaps, staking, delegation, CoinJoin and leaves need a BIP39 recovery phrase. Create a new wallet and move your funds to it to use them.</div>
     <!-- The five things most visits are for in one row; the rest behind More; Settings is the gear above. -->
     <div class="tabs" id="tabs">
@@ -1788,10 +1825,58 @@
         <div class="kv"><span class="k">Policy asset (tSEQ)</span><span class="v" id="setPolicy"></span></div>
       </div>
       <div class="card hide" id="setNameCard"></div>
+      <div class="card" id="vaultCard">
+        <label class="lbl">Wallet encryption</label>
+        <p class="sub" id="vaultStatusText" style="margin:0 0 10px"></p>
+        <div id="vaultSetupBox" class="hide">
+          <div class="field" style="margin-top:0">
+            <input type="password" id="vaultNewPass" autocomplete="new-password" placeholder="New password (at least 8 characters)">
+          </div>
+          <div class="field">
+            <input type="password" id="vaultNewPass2" autocomplete="new-password" placeholder="Confirm password">
+            <p class="sub" style="margin:6px 0 0">If you forget this password, remove the wallet and restore it from your recovery phrase.</p>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <button class="primary" id="btnVaultEncrypt">Encrypt wallet</button>
+          </div>
+        </div>
+        <div id="vaultManageBox" class="hide">
+          <div class="row">
+            <button id="btnVaultLock">Lock wallet</button>
+            <button class="ghost" id="btnVaultChangeToggle">Change password</button>
+          </div>
+          <div id="vaultChangeForm" class="hide" style="margin-top:10px">
+            <div class="field" style="margin-top:0">
+              <input type="password" id="vaultCurPass" autocomplete="current-password" placeholder="Current password">
+            </div>
+            <div class="field">
+              <input type="password" id="vaultChgPass" autocomplete="new-password" placeholder="New password (at least 8 characters)">
+            </div>
+            <div class="field">
+              <input type="password" id="vaultChgPass2" autocomplete="new-password" placeholder="Confirm new password">
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button class="primary" id="btnVaultChangeSave">Update password</button>
+              <button class="ghost" id="btnVaultChangeCancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+        <div class="status" id="vaultStatus"></div>
+      </div>
       <div class="card">
         <label class="lbl">Recovery phrase</label>
         <p class="sub" style="margin:0 0 10px">Keep it safe; it's the only way to restore this wallet.</p>
         <div class="mono hide" id="seedReveal"></div>
+        <div id="revealPassBox" class="hide" style="margin-top:8px">
+          <div class="field" style="margin-top:0">
+            <input type="password" id="revealPass" autocomplete="current-password" placeholder="Enter your password to reveal">
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button class="primary" id="btnRevealConfirm">Confirm</button>
+            <button class="ghost" id="btnRevealCancel">Cancel</button>
+          </div>
+          <div class="status err" id="revealErr"></div>
+        </div>
         <div class="row" style="margin-top:8px">
           <button id="btnReveal">Reveal phrase</button>
           <button class="danger" id="btnLock">Remove wallet</button>
@@ -1905,7 +1990,8 @@ import { chainOf } from './covenant-fill-host.js';
 import { initCoinJoin, setCoinjoinBase, status as cjStatusApi, availableLanes, mix as cjMix, mixBitcoin as cjMixBtc } from './coinjoin.js';
 import { takeMarketWalk } from './swap.js';
 import { decodeBolt11 } from './bolt11.js';
-import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, namePinClick, namePinMark, readNamePinStore, namePinOf, storedNamePin, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
+import { mountLnAddress, nameKey, parseLnAddress, resolveLnAddress, namePinClick, namePinMark, nameRegistrationInfo, readNamePinStore, namePinOf, storedNamePin, nameProblem, nameQrText, NAME_WORDS, metadataHash } from './lnaddr.js';
+import { createVault, ELECTRUM_SEGWIT, MIN_PASSWORD_LEN } from './vault.js';
 import { lnHistoryRows, swapLine as lnSwapLine, railLine as lnRailLine, plainLine as lnPlainLine } from './ln-history.js';
 import { displayPair } from './swap.js';
 import { esc, multiTxTrades, lnTradeHistory, initSwap, renderSwap, scanLostOrders, resumeCrossMakers, resumeCovenantOrders, resumePegIns, resumePegOuts, resumeMixedSwap, resumeSell, resumeBuy, resumeBridged, resumeSubswap, hasBuyInFlight, hasBridgeInFlight, hasSubswapInFlight, companionWollet, applyCompanionUpdate, resetCompanion, setConfidentialReceive, confidentialReceive, logTrade, partitionHidden, setAssetHidden, isAssetHidden, walletTag as swapWalletTag } from './swap.js';
@@ -1980,19 +2066,18 @@ new MutationObserver((ms) => {
 }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class'] });
 let _tipWatch = null;   // the new-block watch (tip-watch.js), started once the wallet is open
 const OPENAMP = location.origin + '/openamp';   // OpenAMP restricted-asset enclave (same-origin proxy)
-const KEY = 'swk.sequentia.mnemonic';
-// What the phrase under KEY is. Absent: a BIP39 mnemonic. 'electrum-segwit': an Electrum segwit
-// seed, whose keys come from Electrum's own seed function and sit at m/0'/0/i and m/0'/1/i.
-const SEED_KIND_KEY = 'swk.sequentia.seedKind';
-const ELECTRUM_SEGWIT = 'electrum-segwit';
-function seedKind(){ try{ return localStorage.getItem(SEED_KIND_KEY) === ELECTRUM_SEGWIT ? ELECTRUM_SEGWIT : 'bip39'; }catch{ return 'bip39'; } }
+// Encrypted mnemonic vault (vault.js): keeps the unlocked phrase in memory only when encrypted,
+// and stays backwards-compatible with legacy plaintext localStorage until upgraded with a password.
+const vault = createVault(localStorage);
+function seedKind(){ return vault.seedKind(); }
 function isElectrumWallet(){ return seedKind() === ELECTRUM_SEGWIT; }
+function activePhrase(){ return vault.activePhrase(); }
 // Lightning, trades, staking, delegation, CoinJoin and leaves re-derive their keys from a BIP39
 // mnemonic, and an Electrum seed is not one: those features read the phrase through bip39Phrase(),
 // which has none to give for an Electrum wallet, and say so through lockedMsg().
 const ELECTRUM_LIMITS = 'This is an Electrum seed. With it you can receive and send on-chain, on Sequentia and on Bitcoin, but Lightning, Ark, swaps, staking, delegation, CoinJoin and leaves will not be available: they need a BIP39 recovery phrase.';
 const NO_BIP39 = 'This needs a BIP39 recovery phrase; a wallet imported from an Electrum seed cannot use it. Create a new wallet and move your funds to it.';
-function bip39Phrase(){ return isElectrumWallet() ? '' : (localStorage.getItem(KEY)||'').trim(); }
+function bip39Phrase(){ return isElectrumWallet() ? '' : activePhrase(); }
 function lockedMsg(){ return isElectrumWallet() ? NO_BIP39 : 'Your wallet is locked; unlock it and try again.'; }
 const LBL = 'swk.sequentia.assets';      // { assetHex: {name,ticker,precision} }
 var _histCounts = { seq: null, btc: null, oamp: 0 };   // History's cards, by what they hold (arrangeHistory)
@@ -4344,7 +4429,7 @@ async function btcWaitConf(txid, spkHex, tries=300){
 
 // ---------- views ----------
 function show(id,on=true){ $(id).classList.toggle('hide', !on); }
-function views(active){ for(const v of ['welcome','createView','importView','app']) show(v, v===active); }
+function views(active){ for(const v of ['welcome','createView','importView','unlockView','app']) show(v, v===active); }
 // Help: open the tab on one question, unfolded and in view. Links anywhere name it with data-help.
 // From inside a dialog the answer opens over it instead, so a move or a payment in progress there
 // keeps its window.
@@ -4569,8 +4654,13 @@ async function boot(){
   $('net').textContent = network.toString();
   $('setApi').textContent = ESPLORA; $('setNet').textContent = network.toString(); $('setPolicy').textContent = POLICY_HEX;
   show('boot', false);
-  const saved = localStorage.getItem(KEY);
-  if(saved) await openWallet(saved, seedKind()); else views('welcome');
+  if(vault.hasVault()){
+    views('unlockView');
+    try{ $('unlockPass').focus(); }catch{}
+  } else {
+    const saved = vault.activePhrase();
+    if(saved) await openWallet(saved, seedKind()); else views('welcome');
+  }
 }
 
 // The wallet, built with its signer's own staking key, so the coins at the staking address are its
@@ -4809,13 +4899,39 @@ async function refreshScanCacheBase(){
   catch(e){ console.warn('[scan-cache] persist failed:', e?.message??e); }
 }
 
-async function openWallet(phrase, kind = 'bip39'){
+let _vaultBannerDismissed = false;
+function renderVaultUI(){
+  const encrypted = vault.hasVault();
+  const hasPlain = vault.hasPlaintext();
+  const banner = $('vaultUpgradeBanner');
+  if(banner){
+    const showBanner = !encrypted && hasPlain && !_vaultBannerDismissed;
+    banner.classList.toggle('hide', !showBanner);
+    banner.style.display = showBanner ? 'flex' : 'none';
+  }
+  const txt = $('vaultStatusText');
+  if(txt){
+    txt.textContent = encrypted
+      ? 'Encrypted with AES-256-GCM (PBKDF2-SHA256) in this browser. Your recovery phrase stays in memory while unlocked and locks on reload.'
+      : 'Not encrypted yet: your recovery phrase is stored in plain text in this browser. Set a password below to encrypt it.';
+  }
+  show('vaultSetupBox', !encrypted);
+  show('vaultManageBox', encrypted);
+  if(!encrypted) show('vaultChangeForm', false);
+}
+
+let _openingWallet = false;
+async function openWallet(phrase, kind = 'bip39', { encrypted = false } = {}){
+  if(_openingWallet || walletReady) return;
+  _openingWallet = true;
+  try{
   const endOpen = timer('open wallet');
-  buildWollet(phrase, kind);
+  const clean = phrase.trim().replace(/\s+/g,' ');
+  buildWollet(clean, kind);
   loadSnapshot();
-  localStorage.setItem(KEY, phrase.trim().replace(/\s+/g,' '));
-  if(kind === ELECTRUM_SEGWIT) localStorage.setItem(SEED_KIND_KEY, kind); else localStorage.removeItem(SEED_KIND_KEY);
+  if(!encrypted && !vault.hasVault()) vault.setPlaintext(clean, kind);
   show('electrumNote', kind === ELECTRUM_SEGWIT);
+  renderVaultUI();
   // Restore the last scan BEFORE first render, so the balance + UTXOs are live immediately
   // (the wallet is usable while sync() below just refreshes). Best-effort; falls back to a full scan.
   const endRestore = timer('open wallet › restore cached scan', { count:false });
@@ -4903,12 +5019,13 @@ async function openWallet(phrase, kind = 'bip39'){
   // Lightning (LSP): bring the on-device signer online so the "Instant (Lightning)"
   // swap rail becomes available. Non-fatal + opt-in: if the wss endpoint / host key
   // aren't configured, LN stays off and the composer uses the on-chain rail.
-  try{ initLightning(phrase); }catch(e){ console.warn('[ln] init failed:', e?.message??e); }
+  try{ initLightning(clean); }catch(e){ console.warn('[ln] init failed:', e?.message??e); }
   // The wallet is fully up: apply any OpenAMP deep-link route now (WW-2/WW-3, spec 1.9). This is
   // the ONLY place a deep link is acted on at startup — neither route does anything useful without
   // a signer, so this runs after openWallet() rather than at boot() before a wallet exists.
   walletReady=true;
   try{ handleDeepLinkRoute(); }catch(e){ console.warn('[deeplink] route handling failed:', e?.message??e); }
+  } finally { _openingWallet = false; }
 }
 
 // ---------- the mode, and leaves ----------
@@ -9324,7 +9441,7 @@ function accountXpub(){
   // wallet and wrong in a way a reader would not catch, so re-derive with the testnet
   // versions rather than reserialize btcRoot.
   try{
-    const phrase=localStorage.getItem(KEY)?.trim();
+    const phrase=activePhrase();
     if(phrase) return HDKey.fromMasterSeed(seedBytes(phrase, seedKind()), TESTNET_BIP32_VERSIONS)
       .derive(btcAccount).publicExtendedKey;
   }catch(e){ console.warn('[xpub] hd:', e?.message??e); }
@@ -10694,15 +10811,40 @@ function modalRows(rows){
   // or a key another confirmation stored, is shown and the click stops.
   if(rows.pins && rows.pins.length){
     const seen=new Set();
+    const recentChecks=[];
     for(const p of rows.pins){
       if(!p || !p.address || seen.has(p.address)) continue;
       seen.add(p.address);
       let line='';
       try{ line=NAME_WORDS.firstPay(p.address, namePinMark(p.key)); }catch{ line=''; }
-      if(line) c.appendChild(el('p','sub name-pin', line));
+      if(line) c.insertBefore(el('p','sub name-pin', line), act);
+      const reg=p.registeredAt ? nameRegistrationInfo(p.registeredAt) : null;
+      if(reg){
+        c.insertBefore(el('p', reg.recent ? 'warn name-pin-age' : 'sub name-pin-age', reg.text), act);
+        if(reg.recent){
+          const lbl=el('label','name-pin-confirm');
+          lbl.style.cssText='display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:13px;cursor:pointer';
+          const cb=document.createElement('input'); cb.type='checkbox'; cb.className='name-pin-ack';
+          cb.style.cssText='width:auto;margin:3px 0 0;flex:0 0 auto';
+          lbl.appendChild(cb); lbl.appendChild(el('span','', NAME_WORDS.confirmRecent));
+          c.insertBefore(lbl, act);
+          recentChecks.push(cb);
+        }
+      }
+    }
+    let submitted=false;
+    if(recentChecks.length){
+      const syncAck=()=>{ if(submitted) return; ok.disabled = !recentChecks.every(cb=>cb.checked); };
+      for(const cb of recentChecks) cb.addEventListener('change', syncAck);
+      syncAck();
     }
     ok.addEventListener('click', (ev)=>{
-      namePinClick({ pins: rows.pins, store: rows.store }, ev, (text)=>{ st.className='status err'; st.textContent=text; });
+      const passed=namePinClick({ pins: rows.pins, store: rows.store }, ev, (text)=>{ st.className='status err'; st.textContent=text; },
+        recentChecks.length ? { recentConfirmed: ()=> recentChecks.every(cb=>cb.checked) } : undefined);
+      if(passed){
+        submitted=true;
+        for(const cb of recentChecks) cb.disabled=true;
+      }
     }, true);
   }
   return {m, ok, st};
@@ -11537,7 +11679,7 @@ function mountReport(){
   $('btnReportMenu').onclick = () => { closeMore(); tab('help'); paint(); $('reportCard').scrollIntoView({ block: 'start' }); $('reportText').focus(); };
   $('btnReport').onclick = async () => {
     const st = $('reportStatus'), r = report();
-    const no = refusal(r, localStorage.getItem(KEY));
+    const no = refusal(r, activePhrase());
     if (no) { st.className = 'status err'; st.textContent = no; return; }
     $('btnReport').disabled = true; st.className = 'status'; st.textContent = W.sending;
     const res = await sendReport(r, { url: window.SEQ_REPORT_URL });
@@ -11567,20 +11709,128 @@ $('btnMore').onclick=(e)=>{ e.stopPropagation(); const l=$('moreList'), open=l.c
 document.addEventListener('click', (e)=>{ if(!e.target.closest || !e.target.closest('#moreMenu')) closeMore(); });
 document.addEventListener('keydown', (e)=>{ if(e.key==='Escape') closeMore(); });
 $('btnGear').onclick=()=>tab('settings');
+function checkOptionalPassword(p1, p2){
+  if(!p1 && !p2) return null;
+  if(p1.length < MIN_PASSWORD_LEN) throw new Error('Choose a password of at least '+MIN_PASSWORD_LEN+' characters.');
+  if(p1 !== p2) throw new Error('Passwords do not match.');
+  return p1;
+}
+let _creatingWallet = false;
 $('btnCreate').onclick=()=>{ const m=Mnemonic.fromRandom(12); window._pending=m.toString();
   const w=$('words'); w.innerHTML=''; window._pending.split(' ').forEach((x,i)=>{ const s=el('span'); s.innerHTML=`<b>${i+1}</b>${x}`; w.appendChild(s); });
+  $('createPass').value=''; $('createPass2').value=''; $('createErr').textContent='';
   views('createView'); };
 // Once the backup is confirmed, or the new wallet given up, the phrase leaves the page: its words
 // are taken out of the create view and the variable that held them is cleared.
 function forgetPendingPhrase(){ const w=$('words'); if(w) w.replaceChildren(); const m=window._pending; window._pending=null; return m; }
-$('btnConfirm').onclick=()=>openWallet(forgetPendingPhrase());
-$('btnCancelCreate').onclick=()=>{ forgetPendingPhrase(); views('welcome'); };
-$('btnImport').onclick=()=>{ $('importErr').textContent=''; $('importPhrase').value=''; views('importView'); };
-$('btnCancelImport').onclick=()=>views('welcome');
-$('btnDoImport').onclick=async()=>{ const f=$('importPhrase'); const m=f.value;
+$('btnConfirm').onclick=async()=>{
+  if(_creatingWallet || _openingWallet) return;
+  $('createErr').textContent='';
+  const btn=$('btnConfirm'); _creatingWallet=true; btn.disabled=true;
+  try{
+    const pass=checkOptionalPassword($('createPass').value, $('createPass2').value);
+    const pending=window._pending;
+    if(pass){
+      await vault.create(pending, pass, 'bip39');
+      const phrase=forgetPendingPhrase();
+      $('createPass').value=''; $('createPass2').value='';
+      await openWallet(phrase, 'bip39', { encrypted: true });
+    } else {
+      await openWallet(forgetPendingPhrase(), 'bip39');
+    }
+  }catch(e){ $('createErr').textContent=e?.message??String(e); }
+  finally{ _creatingWallet=false; btn.disabled=false; } };
+$('btnCancelCreate').onclick=()=>{ forgetPendingPhrase(); $('createPass').value=''; $('createPass2').value=''; $('createErr').textContent=''; views('welcome'); };
+$('btnImport').onclick=()=>{ $('importErr').textContent=''; $('importPhrase').value=''; $('importPass').value=''; $('importPass2').value=''; views('importView'); };
+$('btnCancelImport').onclick=()=>{ $('importPass').value=''; $('importPass2').value=''; $('importErr').textContent=''; views('welcome'); };
+let _importing = false;
+$('btnDoImport').onclick=async()=>{
+  if(_importing || _openingWallet) return;
+  const f=$('importPhrase'), btn=$('btnDoImport'); const m=f.value; $('importErr').textContent='';
   if(!String(m||'').trim()){ $('importErr').textContent='Enter your recovery phrase'; return; }
-  try{ const kind=importSeedKind(m); if(!kind) return; await openWallet(m, kind); f.value=''; }
-  catch(e){ $('importErr').textContent='Invalid phrase: '+(e?.message??e); } };
+  _importing=true; btn.disabled=true;
+  try{
+    let kind, clean;
+    try{
+      kind=importSeedKind(m); if(!kind) return;
+      clean=m.trim().replace(/\s+/g,' ');
+      if(kind === ELECTRUM_SEGWIT) Signer.fromElectrumSeed(clean, '', network).free();
+      else new Mnemonic(clean).free();
+    }catch(e){ $('importErr').textContent='Invalid phrase: '+(e?.message??e); return; }
+    try{
+      const pass=checkOptionalPassword($('importPass').value, $('importPass2').value);
+      if(pass){
+        await vault.create(clean, pass, kind);
+        $('importPass').value=''; $('importPass2').value=''; f.value='';
+        await openWallet(clean, kind, { encrypted: true });
+      } else {
+        await openWallet(clean, kind); f.value='';
+      }
+    }catch(e){ $('importErr').textContent=e?.message??String(e); }
+  }finally{ _importing=false; btn.disabled=false; } };
+
+let _unlocking = false;
+async function doUnlock(){
+  if(_unlocking || _openingWallet) return;
+  $('unlockErr').textContent='';
+  const pass=$('unlockPass').value;
+  if(!pass){ $('unlockErr').textContent='Enter your password.'; return; }
+  _unlocking=true; $('btnUnlock').disabled=true;
+  try{
+    const res=await vault.unlock(pass);
+    $('unlockPass').value='';
+    await openWallet(res.phrase, res.kind, { encrypted: true });
+  }catch(e){
+    $('unlockErr').textContent=e?.message??String(e);
+  }finally{
+    _unlocking=false; $('btnUnlock').disabled=false;
+  }
+}
+$('btnUnlock').onclick=doUnlock;
+$('unlockPass').addEventListener('keydown', (e)=>{ if(e.key==='Enter') doUnlock(); });
+$('btnUnlockRemove').onclick=()=>{ if(confirm('Remove this encrypted wallet from the browser? Make sure you have your recovery phrase backed up.')){
+  vault.remove(); location.reload(); } };
+
+$('btnVaultUpgradeNow').onclick=()=>{ tab('settings'); try{ $('vaultNewPass').focus(); }catch{} };
+$('btnVaultUpgradeLater').onclick=()=>{ _vaultBannerDismissed=true; renderVaultUI(); };
+$('btnVaultEncrypt').onclick=async()=>{
+  const st=$('vaultStatus'); st.className='status'; st.textContent='';
+  const p1=$('vaultNewPass').value, p2=$('vaultNewPass2').value;
+  if(p1.length < MIN_PASSWORD_LEN){ st.className='status err'; st.textContent='Choose a password of at least '+MIN_PASSWORD_LEN+' characters.'; return; }
+  if(p1 !== p2){ st.className='status err'; st.textContent='Passwords do not match.'; return; }
+  $('btnVaultEncrypt').disabled=true;
+  try{
+    await vault.migratePlaintext(p1);
+    $('vaultNewPass').value=''; $('vaultNewPass2').value='';
+    renderVaultUI();
+    st.className='status ok'; st.textContent='Wallet encrypted. Your recovery phrase is no longer stored in plain text.';
+  }catch(e){
+    st.className='status err'; st.textContent=e?.message??String(e);
+  }finally{
+    $('btnVaultEncrypt').disabled=false;
+  }
+};
+$('btnVaultLock').onclick=()=>{ vault.lock(); location.reload(); };
+$('btnVaultChangeToggle').onclick=()=>{ $('vaultStatus').textContent=''; $('vaultCurPass').value=''; $('vaultChgPass').value=''; $('vaultChgPass2').value=''; show('vaultChangeForm', $('vaultChangeForm').classList.contains('hide')); };
+$('btnVaultChangeCancel').onclick=()=>{ $('vaultCurPass').value=''; $('vaultChgPass').value=''; $('vaultChgPass2').value=''; show('vaultChangeForm', false); };
+$('btnVaultChangeSave').onclick=async()=>{
+  const st=$('vaultStatus'); st.className='status'; st.textContent='';
+  const cur=$('vaultCurPass').value, p1=$('vaultChgPass').value, p2=$('vaultChgPass2').value;
+  if(!cur){ st.className='status err'; st.textContent='Enter your current password.'; return; }
+  if(p1.length < MIN_PASSWORD_LEN){ st.className='status err'; st.textContent='Choose a password of at least '+MIN_PASSWORD_LEN+' characters.'; return; }
+  if(p1 !== p2){ st.className='status err'; st.textContent='New passwords do not match.'; return; }
+  $('btnVaultChangeSave').disabled=true;
+  try{
+    await vault.changePassword(cur, p1);
+    $('vaultCurPass').value=''; $('vaultChgPass').value=''; $('vaultChgPass2').value='';
+    show('vaultChangeForm', false);
+    st.className='status ok'; st.textContent='Password updated.';
+  }catch(e){
+    st.className='status err'; st.textContent=e?.message??String(e);
+  }finally{
+    $('btnVaultChangeSave').disabled=false;
+  }
+};
 
 $('btnSync').onclick=sync;
 let _faucetWatch=null;   // the wait for the last faucet payment to reach the wallet
@@ -11991,11 +12241,39 @@ $('btnBurn').onclick=()=>busyButton($('btnBurn'), async()=>{ $('raErr').textCont
       ['Afterwards', 'nobody can spend it, you included: this cannot be undone'] ] });
   }catch(e){ $('raErr').textContent=plainErr(e); } });
 
-$('btnReveal').onclick=()=>{ $('seedReveal').textContent=localStorage.getItem(KEY)||''; show('seedReveal'); $('btnReveal').classList.add('hide'); };
+let _revealing = false;
+$('btnReveal').onclick=()=>{
+  if(vault.hasVault()){
+    $('revealErr').textContent=''; $('revealPass').value='';
+    show('revealPassBox', true); $('btnReveal').classList.add('hide');
+    try{ $('revealPass').focus(); }catch{}
+    return;
+  }
+  $('seedReveal').textContent=activePhrase(); show('seedReveal'); $('btnReveal').classList.add('hide');
+};
+async function confirmReveal(){
+  if(_revealing) return;
+  $('revealErr').textContent='';
+  const pass=$('revealPass').value;
+  if(!pass){ $('revealErr').textContent='Enter your password.'; return; }
+  _revealing=true; $('btnRevealConfirm').disabled=true;
+  try{
+    await vault.verifyPassword(pass);
+    $('revealPass').value=''; show('revealPassBox', false);
+    $('seedReveal').textContent=activePhrase(); show('seedReveal');
+  }catch(e){
+    $('revealErr').textContent=e?.message??String(e);
+  }finally{
+    _revealing=false; $('btnRevealConfirm').disabled=false;
+  }
+}
+$('btnRevealConfirm').onclick=confirmReveal;
+$('revealPass').addEventListener('keydown', (e)=>{ if(e.key==='Enter') confirmReveal(); });
+$('btnRevealCancel').onclick=()=>{ $('revealPass').value=''; $('revealErr').textContent=''; show('revealPassBox', false); $('btnReveal').classList.remove('hide'); };
 $('btnLock').onclick=()=>{ if(confirm('Remove this wallet from the browser? Make sure you have your recovery phrase.')){
   // What the staking steps noted for this wallet's key goes with it (stake-records.js forgetStakeNotes).
   try{ stakeRecords.forgetStakeNotes(localStorage, signer.stakerPublicKey()); }catch{}
-  localStorage.removeItem(KEY); localStorage.removeItem(SEED_KIND_KEY); location.reload(); } };
+  vault.remove(); location.reload(); } };
 
 // ---------- history ----------
 // One History for everything: each source (Bitcoin, Sequentia, Lightning, restricted transfers)

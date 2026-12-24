@@ -134,6 +134,32 @@ export function wordsOf (name, pubHex, count = CANDIDATES) {
   return c ? c.words : null;
 }
 
+const WORD_SET = new Set(WORDS);
+const MIN_WORD_LEN = 3;
+const MAX_WORD_LEN = 5;
+
+function splitDistinctWords (s, count, used) {
+  if (count === 0) return s.length === 0;
+  const maxLen = Math.min(MAX_WORD_LEN, s.length - (count - 1) * MIN_WORD_LEN);
+  for (let len = MIN_WORD_LEN; len <= maxLen; len++) {
+    const w = s.slice(0, len);
+    if (!WORD_SET.has(w) || used.has(w)) continue;
+    used.add(w);
+    if (splitDistinctWords(s.slice(len), count - 1, used)) return true;
+    used.delete(w);
+  }
+  return false;
+}
+
+// Whether `name` has the shape of a two- or three-word name from WORDS (distinct words joined in
+// lower case). Used by the name service as a defense-in-depth friction guard to restrict
+// unrecorded word names to keys whose derived candidates include them.
+export function isWordName (name) {
+  const n = String(name || '').toLowerCase();
+  if (!/^[a-z]{6,15}$/.test(n)) return false;
+  return splitDistinctWords(n, 2, new Set()) || splitDistinctWords(n, 3, new Set());
+}
+
 // How a name is shown: each word with a capital (AmberFalcon) when it is one of the key's word
 // names, else as it is.
 export function displayName (name, pubHex) {
