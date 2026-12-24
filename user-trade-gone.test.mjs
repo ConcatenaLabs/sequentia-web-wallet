@@ -5,7 +5,7 @@
 // answer that cannot change.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createEngine, tradeStateWord } from './user-trade.js'
+import { createEngine, tradeStateWord, acceptRefusalGone } from './user-trade.js'
 import { tradeRows } from './instant-history.js'
 
 const X = 'aa'.repeat(32), Y = 'bb'.repeat(32)
@@ -400,4 +400,133 @@ test('a swap_accept refused with kind "shaped" avoids that maker so a single bad
   assert.match(r.error, /no other maker priced it after an offer was gone/)
   assert.deepEqual(r.feesPaid, [{ asset: X, atoms: '792' }], 'only one shaping fee paid, never two')
   assert.equal(s.calls.filter((c) => c === 'swap_accept').length, 1)
+})
+
+test('acceptRefusalGone classifies terminal 409 refusals and never treats sending, cancelled, or transient errors as gone', () => {
+  const err = (status, body, msg) => {
+    const e = new Error(msg || (body && body.error) || 'HTTP ' + status)
+    e.status = status
+    e.body = body
+    return e
+  }
+  // Structured gone: true passes through unchanged.
+  const explicit = { gone: true, swap: 's1', code: 'double_spend', whose: 'taker', error: 'refused' }
+  assert.deepEqual(acceptRefusalGone(err(409, explicit), 's1'), explicit)
+
+  // Structured fast-requote codes without gone: true.
+  for (const code of ['coin_spent', 'quote_stale', 'not_held', 'double_spend']) {
+    const g = acceptRefusalGone(err(409, { code, error: 'refused: ' + code }), 's2')
+    assert.equal(g && g.gone, true, `code ${code} triggers fast re-quote`)
+    assert.equal(g.code, code)
+    assert.equal(g.swap, 's2')
+  }
+
+  // Legacy unstructured 409 "is live now, not held for the swap" and double_spend.
+  const notHeld = acceptRefusalGone(err(409, { error: 'refused: coin b4b758ea1234 is live now, not held for the swap', kind: 'refused' }), 's3')
+  assert.equal(notHeld && notHeld.gone, true)
+  assert.equal(notHeld.code, 'not_held')
+  assert.equal(notHeld.coin, 'b4b758ea1234')
+
+  const dbl = acceptRefusalGone(err(409, { error: 'the server refused cosign_transfer (409 double_spend): leaf c00d5a07abcd is already spent' }), 's4')
+  assert.equal(dbl && dbl.gone, true)
+  assert.equal(dbl.code, 'double_spend')
+  assert.equal(dbl.coin, 'c00d5a07abcd')
+
+  // Safety exclusions: sending, cancelled, 503, network error MUST return null.
+  assert.equal(acceptRefusalGone(err(409, { error: 'refused: coin b4b758ea1234 is sending now, not held for the swap', kind: 'refused' }), 's5'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'the swap is cancelled here', state: 'cancelled' }), 's6'), null)
+  assert.equal(acceptRefusalGone(err(503, { error: 'refused: coin b4b758ea1234 is live now, not held for the swap' }), 's7'), null)
+  assert.equal(acceptRefusalGone(new Error('fetch failed'), 's8'), null)
+})
+
+test('a maker answering 409 "is live now, not held for the swap" without gone: true triggers immediate re-quote instead of 20 blind retries (#685)', async () => {
+  const s = standIn({ again: 'none', respend: 500n, refusals: 0 })
+  s.markRefused()
+  const baseFetch = s.fetchJson
+  const acceptCounts = new Map()
+  const fetchJson = async (url, init) => {
+    if (url.endsWith('/v1/accept')) {
+      const b = JSON.parse(init.body)
+      acceptCounts.set(b.swap, (acceptCounts.get(b.swap) || 0) + 1)
+      if (url.startsWith('http://m')) {
+        const e = new Error('refused: coin b4b758ea1234 is live now, not held for the swap')
+        e.status = 409
+        e.body = { error: e.message, kind: 'refused' }
+        throw e
+      }
+    }
+    return baseFetch(url, init)
+  }
+  const t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  assert.ok(q.ok, q.why)
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(rec.state, 'sent')
+  assert.ok(rec.gone && rec.gone.gone, 'terminal not-held refusal detected on first /v1/accept')
+  const deadSwap = rec.swap
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(t - rec.sentAt, 0, 're-quoted immediately with zero wait')
+  assert.equal(acceptCounts.get(deadSwap), 1, 'dead acceptance was never retried')
+  assert.notEqual(r.maker, 'http://m', 'switched away from the maker whose coin was not held')
+  const done = await eng.advance(eng.records()[0])
+  assert.equal(done.state, 'settled', JSON.stringify(done))
+  assert.equal([...s.swaps.values()].filter((x) => x.state === 'done').length, 1)
+})
+
+test('bounded re-quote: makers repeatedly returning structured coin_spent stop after GONE_MOST without looping (#685)', async () => {
+  const s = standIn({ again: 'none', refusals: 0 })
+  s.markRefused()
+  const baseFetch = s.fetchJson
+  let acceptCalls = 0
+  const fetchJson = async (url, init) => {
+    if (url.endsWith('/v1/accept')) {
+      acceptCalls++
+      const e = new Error('maker coin was already spent')
+      e.status = 409
+      e.body = { error: e.message, code: 'coin_spent' }
+      throw e
+    }
+    return baseFetch(url, init)
+  }
+  const t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m', 'http://n', 'http://p', 'http://q'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  await eng.confirm(q.choice, q.ticket)
+  let r = eng.records()[0]
+  for (let i = 0; i < 6 && r.state !== 'returned'; i++) r = await eng.advance(eng.records()[0])
+  assert.equal(r.state, 'returned', JSON.stringify(r))
+  assert.equal(r.gave.length, 3, 'stopped after GONE_MOST (3) attempts')
+  assert.equal(acceptCalls, 3, 'exactly one /v1/accept per dead swap, never retried 20 times')
+})
+
+test('a coin "is sending now, not held for the swap" is NOT treated as gone and still settles once done', async () => {
+  const s = standIn({ again: 'none', refusals: 0 })
+  s.markRefused()
+  const baseFetch = s.fetchJson
+  let sendingLeft = 2
+  const fetchJson = async (url, init) => {
+    if (url.endsWith('/v1/accept') && sendingLeft > 0) {
+      sendingLeft--
+      const e = new Error('refused: coin b4b758ea1234 is sending now, not held for the swap')
+      e.status = 409
+      e.body = { error: e.message, kind: 'refused' }
+      throw e
+    }
+    return baseFetch(url, init)
+  }
+  let t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(rec.gone, undefined, 'sending is not treated as gone')
+  t += 5_000
+  let r = await eng.advance(eng.records()[0])
+  assert.equal(r.state, 'sent')
+  assert.equal(r.swap, rec.swap, 'still waiting on the original swap')
+  assert.ok(!s.calls.includes('swap_cancel'), 'never cancelled while coin is sending')
+  t += 5_000
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.state, 'settled', JSON.stringify(r))
+  assert.equal([...s.swaps.values()].filter((x) => x.state === 'done').length, 1)
 })

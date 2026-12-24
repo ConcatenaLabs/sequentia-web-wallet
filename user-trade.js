@@ -114,6 +114,39 @@ export function operatorInfoCache (read, now = () => Date.now()) {
   }
 }
 
+// A refusal from POST /v1/accept that means the swap offer is terminally gone and retrying the
+// same acceptance can never succeed: either the maker set `gone: true`, returned a terminal
+// refusal code (`coin_spent`, `quote_stale`, `not_held`, `double_spend`) on HTTP 409, or (for
+// older makers) answered HTTP 409 with a non-sending "not held for the swap" or double_spend
+// message. A coin still `sending`, a swap reported `cancelled`/`unknown`, HTTP 5xx, or a network
+// error is never treated as gone (the completion may still have been co-signed). -> normalized gone
+// body, or null.
+const TERMINAL_ACCEPT_CODES = new Set(['coin_spent', 'quote_stale', 'not_held', 'double_spend'])
+const TERMINAL_NOT_HELD_RE = /\bcoin\s+([0-9a-f]{6,64})\S*\s+is\s+(live|spent|given|forfeited|offered|exited|lost)\s+now,\s*not held for the swap\b/i
+const TERMINAL_SPENT_RE = /\b409\s+double_spend\b|\bdouble_spend\b.*\balready spent\b|\bleaf\s+([0-9a-f]{6,64})\S*\s+is already spent\b/i
+const TERMINAL_COIN_RE = /\b(?:coin|leaf)\s+([0-9a-f]{6,64})\b/i
+export function acceptRefusalGone (e, swap = null) {
+  if (!e) return null
+  const body = e.body && typeof e.body === 'object' ? e.body : null
+  if (body && body.gone) return body
+  if (e.status !== 409) return null
+  const msg = String((body && body.error) || e.message || '')
+  const rawCode = body && body.code ? String(body.code).toLowerCase() : null
+  if (rawCode && TERMINAL_ACCEPT_CODES.has(rawCode)) {
+    return { ...(body || {}), error: msg, swap: (body && body.swap) || swap || null, gone: true, code: rawCode,
+      whose: (body && body.whose) || null, coin: (body && body.coin) || ((TERMINAL_COIN_RE.exec(msg) || [])[1]) || null }
+  }
+  if (TERMINAL_NOT_HELD_RE.test(msg)) {
+    return { ...(body || {}), error: msg, swap: (body && body.swap) || swap || null, gone: true, code: 'not_held',
+      whose: (body && body.whose) || null, coin: (body && body.coin) || ((TERMINAL_COIN_RE.exec(msg) || [])[1]) || null }
+  }
+  if (TERMINAL_SPENT_RE.test(msg)) {
+    return { ...(body || {}), error: msg, swap: (body && body.swap) || swap || null, gone: true, code: 'double_spend',
+      whose: (body && body.whose) || null, coin: (body && body.coin) || ((TERMINAL_COIN_RE.exec(msg) || [])[1]) || null }
+  }
+  return null
+}
+
 // Whether refusal `e` says a coin the wallet held (`held`, the leaf ids it held before the step)
 // is spent already: the operator's `double_spend`, naming the coin.
 export function spentElsewhere (e, held) {
@@ -2032,9 +2065,10 @@ export function createEngine (deps) {
           if (a && a.state === 'done') { rec.makerDone = true; rec.makerDoneAt = now() }
         } catch (e) {
           log('[user trade] the maker did not take the acceptance yet:', e.message)
-          // The operator refused the maker's completion: the offer is gone, and the next advance
-          // re-prices at once (advanceGone).
-          if (e.body && e.body.gone) rec.gone = e.body
+          // The operator refused the maker's completion (or the maker's coin is no longer held for
+          // the swap): the offer is gone, and the next advance re-prices at once (advanceGone).
+          const g = acceptRefusalGone(e, rec.swap)
+          if (g) rec.gone = g
         }
         return put(rec)
       }
@@ -2729,7 +2763,7 @@ export function createEngine (deps) {
         try {
           const a = await deps.fetchJson(rec.maker + '/v1/accept', { method: 'POST', body: JSON.stringify({ swap: rec.swap, accept: rec.accept }) })
           if (a && a.state === 'done') { rec.makerDone = true; rec.makerDoneAt = rec.makerDoneAt || now() }
-        } catch (e) { if (e.body && e.body.gone) { rec.gone = e.body; return advanceGone(rec) } }
+        } catch (e) { const g = acceptRefusalGone(e, rec.swap); if (g) { rec.gone = g; return advanceGone(rec) } }
       }
       // A done answer is waited on for MAKER_COMPLETE_MS more, then the coins are taken back as
       // before: a maker that says done and never completes holds no price of the person's for
