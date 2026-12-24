@@ -96,6 +96,11 @@ export const RECHECK_MS = 10 * 1000
 // certain. A call that was answered can start nothing more: Bark keeps a payment from before its first
 // HTLC until it is paid or revoked, and the LSP reads one in flight while its call for it runs.
 export const PAY_SETTLE_MS = 5 * 60 * 1000
+// Desk swap states accepted from /v1/btc/lock before sending a hold payment, and states from
+// /v1/btc/paid that confirm a hold swap is still active versus terminally closed.
+const HOLD_LOCK_READY_STATES = new Set(['awaiting_hold', 'locking', 'locked'])
+const HOLD_DESK_ACTIVE_STATES = new Set(['locking', 'locked', 'settled', 'done'])
+const HOLD_DESK_TERMINAL_STATES = new Set(['lapsed', 'void', 'released', 'returned'])
 
 // The seconds of median time the leaf received under the hash must keep before its home date,
 // for a Bitcoin payment of an invoice whose final delta is `minFinalCltv` blocks.
@@ -367,11 +372,19 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     if (rec.hold) {
       // Hold-first buy: hand the desk the receive / lock request first, then send the BTC hold
       // payment without blocking (`wait: false`) and nudge the desk so it locks and settles.
+      let ack
       try {
-        await post(rec.maker + '/v1/btc/lock', lockBody(rec))
+        ack = await post(rec.maker + '/v1/btc/lock', lockBody(rec))
       } catch (e) {
         log('[user trade] the maker did not accept the hold lock:', e && e.message)
         return returned(rec, { why: (e && e.message) || 'the other side did not accept the trade', release: true }, write)
+      }
+      const validAck = !!ack && typeof ack === 'object' && !Array.isArray(ack) &&
+        typeof ack.swap === 'string' && ack.swap.length > 0 && ack.swap === rec.swap &&
+        HOLD_LOCK_READY_STATES.has(ack.state)
+      if (!validAck) {
+        log('[user trade] unexpected hold lock acknowledgement:', ack && ack.swap, ack && ack.state)
+        return returned(rec, { why: 'the other side gave an unexpected hold acknowledgement', release: true }, write)
       }
       rec.state = 'sent'; rec.sentAt = now(); rec.paying = true
       write(rec)
@@ -623,8 +636,20 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
         // whether the desk already locked or settled the swap (protects against a reset BTC store
         // abandoning a live or settled hold trade).
         if (rec.payCalledAt) {
-          const desk = await post(rec.maker + '/v1/btc/paid', { swap: rec.swap }).catch(() => null)
-          if (desk && ['locking', 'locked', 'settled', 'done'].includes(desk.state)) return put(rec)
+          let desk = null
+          try {
+            desk = await post(rec.maker + '/v1/btc/paid', { swap: rec.swap })
+          } catch (e) {
+            log('[user trade] hold status check failed:', e && e.message)
+            if (st.state === 'none') return put(rec)
+          }
+          const validDesk = !!desk && typeof desk === 'object' && !Array.isArray(desk) &&
+            typeof desk.swap === 'string' && desk.swap.length > 0 && desk.swap === rec.swap
+          if (validDesk && HOLD_DESK_ACTIVE_STATES.has(desk.state)) return put(rec)
+          if (st.state === 'none') {
+            const explicitTerminal = validDesk && HOLD_DESK_TERMINAL_STATES.has(desk.state)
+            if (!explicitTerminal) return put(rec)
+          }
         }
         const why = !rec.payCalledAt ? 'the trade did not finish starting' : (st.reason || 'the payment did not go through')
         return returned(rec, { why, release: true })
