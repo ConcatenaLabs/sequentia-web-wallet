@@ -964,7 +964,10 @@ part of BTC's one figure. Its address there is part of the receive code. The wor
   says "This trade isn't available right now. It usually is again within a few minutes. Nothing
   moved." Before
   the operator first offers it, the wallet trades as it always has; once it has, the wallet keeps
-  asking that operator for it, also when a later answer no longer offers it. Only the page's own
+  asking that operator for it, also when a later answer no longer offers it. While the switch is
+  not yet on, the wallet re-reads the operator's `info` when the operator answers after an outage,
+  whenever `info` is read, and before default-mode trades, refusing to trade if the operator's
+  capability cannot be confirmed. Only the page's own
   operator, answering in default mode, sets this, and it holds for that operator alone.
 - Every trade is instant at any size, what it brings is in the figure at once and can be traded
   on at once, and the wallet never leaves change of its own in a trade (it pays itself the exact

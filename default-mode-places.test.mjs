@@ -411,3 +411,207 @@ test('the kept fact belongs to the wallet and its operator: another operator\'s,
   assert.equal(r.m.get(EXIT_SEEN_KEY + '.t.' + K), '1', 'the pinned operator offering it: kept for it')
   assert.deepEqual(r.set, [true])
 })
+
+test('a page opened while the operator is unreachable turns the exit on as soon as the operator answers again on sync', async () => {
+  const m = new Map()
+  const store = { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let si = { unreachable: 'connection refused' }
+  let syncRes = { unreachable: { why: 'connection refused' } }
+  const set = []
+  const w = {}
+  w.postMessage = (msg) => {
+    const reply = (value) => Promise.resolve().then(() => w.onmessage({ data: { id: msg.id, ok: true, value } }))
+    if (msg.op === 'exists') return reply(true)
+    if (msg.op === 'open') return reply({})
+    const c = msg.args.command
+    if (c === 'require_checkpoint_exit') set.push(msg.args.args.on)
+    const result = c === 'info' ? { operator: 'k', server_info: si }
+      : c === 'sync' ? syncRes
+      : c === 'schedule' ? { now: 1 } : c === 'balance' ? {}
+      : (c === 'care' || c === 'mailbox' || c === 'instant_limit' || c === 'require_checkpoint_exit' || c === 'claims') ? {} : []
+    reply({ result, start: {} })
+  }
+  const clock = { t: 1_000_000 }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}), now: () => clock.t, tickMs: 3_600_000,
+    careEveryMs: 600_000, log: () => {} }, null, null)
+  try {
+    await api.start()
+    assert.deepEqual(set, [], 'operator unreachable at open: switch not set yet')
+    // Operator comes back online with checkpoint_exit enabled well before careEveryMs elapses.
+    si = { checkpoint_exit: true }
+    syncRes = {}
+    clock.t += 1_000
+    await api.syncNow()
+    assert.deepEqual(set, [true], 'operator answers again on sync: exit switch turned on without reloading or waiting for care')
+  } finally { api.stop() }
+})
+
+test('a default-mode trade refreshes operator info and turns the exit on before signing when the operator enables it mid-session', async () => {
+  const m = new Map()
+  const store = { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let si = { checkpoint_exit: false }
+  const log = []
+  const w = {}
+  w.postMessage = (msg) => {
+    const reply = (value) => Promise.resolve().then(() => w.onmessage({ data: { id: msg.id, ok: true, value } }))
+    if (msg.op === 'exists') return reply(true)
+    if (msg.op === 'open') return reply({})
+    const c = msg.args.command
+    log.push(c === 'require_checkpoint_exit' ? `require_checkpoint_exit:${msg.args.args.on}` : c)
+    const result = c === 'info' ? { operator: 'k', server_info: si }
+      : c === 'schedule' ? { now: 1 } : c === 'balance' ? {}
+      : (c === 'sync' || c === 'care' || c === 'mailbox' || c === 'instant_limit' || c === 'require_checkpoint_exit' || c === 'claims' || c === 'swap_accept' || c === 'order_fill_resting') ? { ok: true } : []
+    reply({ result, start: {} })
+  }
+  const clock = { t: 1_000_000 }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}), now: () => clock.t, tickMs: 3_600_000,
+    careEveryMs: 600_000, log: () => {} }, null, null)
+  try {
+    await api.start()
+    log.length = 0
+    // Operator enables checkpoint_exit with zero downtime and before careEveryMs or exitInfoFreshMs.
+    si = { checkpoint_exit: true }
+    await api.pay('swap_accept', { offer: 'o1' })
+    const infoIdx = log.indexOf('info')
+    const exitOnIdx = log.indexOf('require_checkpoint_exit:true')
+    const acceptIdx = log.indexOf('swap_accept')
+    assert.ok(infoIdx >= 0 && exitOnIdx > infoIdx && acceptIdx > exitOnIdx,
+      `info and require_checkpoint_exit:true must run before swap_accept: ${log.join(', ')}`)
+    // Once enabled in default mode, subsequent trades skip redundant info calls.
+    log.length = 0
+    await api.pay('order_fill_resting', { order: 'ord1', amount: '10' })
+    assert.deepEqual(log, ['order_fill_resting'], 'once exit is enabled, subsequent trades incur no extra info round trip')
+  } finally { api.stop() }
+})
+
+test('a stale default-mode quote read refreshes operator info and turns the exit on before quoting', async () => {
+  const m = new Map()
+  const store = { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let si = { checkpoint_exit: false }
+  const log = []
+  const w = {}
+  w.postMessage = (msg) => {
+    const reply = (value) => Promise.resolve().then(() => w.onmessage({ data: { id: msg.id, ok: true, value } }))
+    if (msg.op === 'exists') return reply(true)
+    if (msg.op === 'open') return reply({})
+    const c = msg.args.command
+    log.push(c === 'require_checkpoint_exit' ? `require_checkpoint_exit:${msg.args.args.on}` : c)
+    const result = c === 'info' ? { operator: 'k', server_info: si }
+      : c === 'schedule' ? { now: 1 } : c === 'balance' ? {}
+      : (c === 'sync' || c === 'care' || c === 'mailbox' || c === 'instant_limit' || c === 'require_checkpoint_exit' || c === 'claims' || c === 'swap_read') ? { ok: true } : []
+    reply({ result, start: {} })
+  }
+  const clock = { t: 1_000_000 }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}), now: () => clock.t, tickMs: 3_600_000,
+    careEveryMs: 600_000, exitInfoFreshMs: 5_000, log: () => {} }, null, null)
+  try {
+    await api.start()
+    log.length = 0
+    si = { checkpoint_exit: true }
+    clock.t += 6_000
+    await api.pay('swap_read', { offer: 'o1' })
+    const infoIdx = log.indexOf('info')
+    const exitOnIdx = log.indexOf('require_checkpoint_exit:true')
+    const readIdx = log.indexOf('swap_read')
+    assert.ok(infoIdx >= 0 && exitOnIdx > infoIdx && readIdx > exitOnIdx,
+      `stale swap_read refreshes info and turns exit on before quoting: ${log.join(', ')}`)
+  } finally { api.stop() }
+})
+
+test('a default-mode trade attempted while operator capability is unknown refreshes info first and fails closed if still unreachable', async () => {
+  const m = new Map()
+  const store = { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let si = { unreachable: 'connection refused' }
+  const log = []
+  const w = {}
+  w.postMessage = (msg) => {
+    const reply = (value) => Promise.resolve().then(() => w.onmessage({ data: { id: msg.id, ok: true, value } }))
+    if (msg.op === 'exists') return reply(true)
+    if (msg.op === 'open') return reply({})
+    const c = msg.args.command
+    log.push(c === 'require_checkpoint_exit' ? `require_checkpoint_exit:${msg.args.args.on}` : c)
+    const result = c === 'info' ? { operator: 'k', server_info: si }
+      : c === 'sync' ? { unreachable: { why: 'connection refused' } }
+      : c === 'schedule' ? { now: 1 } : c === 'balance' ? {}
+      : (c === 'care' || c === 'mailbox' || c === 'instant_limit' || c === 'require_checkpoint_exit' || c === 'claims' || c === 'swap_read' || c === 'swap_accept') ? { ok: true } : []
+    reply({ result, start: {} })
+  }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}), now: () => 1_000_000, tickMs: 3_600_000,
+    careEveryMs: 600_000, log: () => {} }, null, null)
+  try {
+    await api.start()
+    log.length = 0
+    // Still unreachable: both quote and signing trades fail closed without reaching the library.
+    await assert.rejects(api.pay('swap_read', { offer: 'o1' }), (e) => e && e.kind === 'refused' && /require-checkpoint-exit/.test(e.message))
+    await assert.rejects(api.pay('swap_accept', { offer: 'o1' }), (e) => e && e.kind === 'refused' && /require-checkpoint-exit/.test(e.message))
+    assert.ok(!log.includes('swap_read') && !log.includes('swap_accept'), `unreachable trades must never reach worker: ${log.join(', ')}`)
+    // Operator becomes reachable with checkpoint_exit: trade refreshes info, turns exit on, and runs.
+    log.length = 0
+    si = { checkpoint_exit: true }
+    await api.pay('swap_accept', { offer: 'o1' })
+    const infoIdx = log.indexOf('info')
+    const exitOnIdx = log.indexOf('require_checkpoint_exit:true')
+    const acceptIdx = log.indexOf('swap_accept')
+    assert.ok(infoIdx >= 0 && exitOnIdx > infoIdx && acceptIdx > exitOnIdx,
+      `unknown capability recovers before signing: ${log.join(', ')}`)
+  } finally { api.stop() }
+})
+
+test('any direct info read applies the exit switch immediately, and mode switches or failing switch writes fail safely', async () => {
+  const m = new Map()
+  let throwOnSet = false
+  const store = {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { if (throwOnSet && k.startsWith(EXIT_SEEN_KEY)) throw new Error('quota'); m.set(k, String(v)) },
+    removeItem: (k) => m.delete(k),
+  }
+  store.setItem(JOINED_KEY + '.t', '1')
+  let si = { checkpoint_exit: false }
+  let failExitOn = false
+  const set = []
+  const w = {}
+  w.postMessage = (msg) => {
+    const reply = (value) => Promise.resolve().then(() => w.onmessage({ data: { id: msg.id, ok: true, value } }))
+    const fail = (error) => Promise.resolve().then(() => w.onmessage({ data: { id: msg.id, ok: false, error } }))
+    if (msg.op === 'exists') return reply(true)
+    if (msg.op === 'open') return reply({})
+    const c = msg.args.command
+    if (c === 'require_checkpoint_exit') {
+      if (failExitOn && msg.args.args.on === true) return fail({ kind: 'refused', message: 'store busy' })
+      set.push(msg.args.args.on)
+    }
+    const result = c === 'info' ? { operator: 'k', server_info: si }
+      : c === 'schedule' ? { now: 1 } : c === 'balance' ? {}
+      : (c === 'sync' || c === 'care' || c === 'mailbox' || c === 'instant_limit' || c === 'require_checkpoint_exit' || c === 'claims' || c === 'swap_accept') ? { ok: true } : []
+    reply({ result, start: {} })
+  }
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}), now: () => 1_000_000, tickMs: 3_600_000,
+    careEveryMs: 600_000, log: () => {} }, null, null)
+  try {
+    await api.start()
+    assert.deepEqual(set, [false])
+    // Even if localStorage cannot persist EXIT_SEEN_KEY, reading info applies the switch and keeps it in session memory.
+    throwOnSet = true
+    si = { checkpoint_exit: true }
+    await api.pay('info', { shared_view: true })
+    assert.deepEqual(set, [false, true], 'direct info read enables exit immediately')
+    // Switch to developer mode (off), operator flakes to false, switch back to default mode: stays on.
+    await api.setMode('developer')
+    assert.deepEqual(set, [false, true, false], 'developer mode turns exit off')
+    si = { checkpoint_exit: false }
+    // Developer mode trades proceed without enforcing exit.
+    await api.pay('swap_accept', { offer: 'dev-offer' })
+    // Returning to default mode with failing require_checkpoint_exit fails closed on trade.
+    failExitOn = true
+    await api.setMode('user')
+    await assert.rejects(api.pay('swap_accept', { offer: 'o2' }), (e) => e && e.kind === 'refused' && /require-checkpoint-exit/.test(e.message))
+    // Once require_checkpoint_exit succeeds again, switch turns back on despite operator flaking to false.
+    failExitOn = false
+    await api.pay('swap_accept', { offer: 'o2' })
+    assert.deepEqual(set, [false, true, false, true], 'in-memory seen prevents downgrade even if localStorage failed')
+  } finally { api.stop() }
+})

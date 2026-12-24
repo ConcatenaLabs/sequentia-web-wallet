@@ -70,6 +70,7 @@ import { minimumPaymentWords } from './default-arca.js'
 //   careEveryMs         optional: how often `care` runs at most (default CARE_EVERY_MS)
 //   refreshNeedMs       optional: how often the library's refresh rule is asked (default REFRESH_NEED_MS)
 //   claimsEveryMs       optional: how often `claims` is read at most (default CLAIMS_EVERY_MS)
+//   exitInfoFreshMs     optional: how long a non-exit operator `info` stays fresh before quote reads refresh it (default EXIT_INFO_FRESH_MS)
 //   boardRoom(asset)    optional: how many more atoms of the asset the wallet moves into the tree
 //                       by itself (ark-limits.js), null for no limit
 //   now()               optional clock, ms
@@ -302,9 +303,17 @@ export function requireExitArgs (developer, info) {
 // operator's answer (it could not be reached) changes nothing. Developer mode is off whatever the
 // operator says.
 export const EXIT_SEEN_KEY = 'leaves.exitSeen'
+export const EXIT_INFO_FRESH_MS = 5_000
+export const CHECKPOINT_EXIT_READS = new Set(['swap_read', 'order_fill_resting_quote'])
+export const CHECKPOINT_EXIT_WRITES = new Set(['swap_offer', 'swap_accept', 'swap_complete', 'order_fill_resting'])
+export const CHECKPOINT_EXIT_COMMANDS = new Set([...CHECKPOINT_EXIT_READS, ...CHECKPOINT_EXIT_WRITES])
+export function infoReached (info) {
+  const si = info && info.server_info
+  return !!si && typeof si === 'object' && !si.unreachable
+}
 export function exitSwitch (developer, info, applied, seen = false) {
   const si = info && info.server_info
-  const reached = !!si && typeof si === 'object' && !si.unreachable
+  const reached = infoReached(info)
   let args
   if (developer) args = { on: false }
   else if (seen || (reached && si.checkpoint_exit === true)) args = { on: true }
@@ -1042,10 +1051,11 @@ export function mountLeaves (ctx, root, settingsRoot) {
   const careEvery = ctx.careEveryMs || CARE_EVERY_MS
   const needEvery = ctx.refreshNeedMs || REFRESH_NEED_MS
   const claimsEvery = ctx.claimsEveryMs || CLAIMS_EVERY_MS
+  const exitInfoFreshMs = ctx.exitInfoFreshMs ?? EXIT_INFO_FRESH_MS
   const sleep = ctx.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)))
   const log = (m) => { try { (ctx.log || console.log)(m) } catch {} }
   const S = { client: null, open: false, busy: false, balance: null, coins: [], participations: [], schedule: null,
-    refusals: [], last: null, drill: null, quote: null, timer: null, showHistory: false, error: null, info: null, form: {},
+    refusals: [], last: null, drill: null, quote: null, timer: null, showHistory: false, error: null, info: null, infoAt: null, exitSeenOps: new Set(), form: {},
     careAt: null, lastCare: null, plans: null, claims: null, distributions: null, kept: null, claimsAt: null, vesting: null }
   // What is typed into a form survives a re-render (sync re-renders the panels by itself).
   const bind = (node) => {
@@ -1334,6 +1344,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     const prio = (opts && opts.prio != null) ? opts.prio : inferPrio(command)
     if (command === 'sync' && !(opts && opts.rawSlice)) return await runSync(args || {}, { prio })
     if (command === 'deposits' && !(opts && opts.rawSlice)) return await runDeposits(args || {}, { prio })
+    await preRunExit(command, prio, opts)
     const t0 = now()
     const behind = (S.inflight || []).map((x) => x.command)
     const me = { command }
@@ -1376,7 +1387,19 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (v && v.start && v.start.recheck && Array.isArray(v.start.recheck.changes) && v.start.recheck.changes.length) S.recheckNote = v.start.recheck
     // Every completed sync's answer, whoever asked it, is read once here (synced); intermediate
     // sliced answers (`more: true`) carry partial progress only.
-    if (command === 'sync' && !(v && v.result && v.result.more === true)) synced(v.result)
+    if (command === 'sync' && !(v && v.result && v.result.more === true)) {
+      const refreshInfo = synced(v.result)
+      if (refreshInfo && S.open && !S.stopped && !S.infoRefreshing) {
+        S.infoRefreshing = true
+        try { await infoAgain(prio) } finally { S.infoRefreshing = false }
+      }
+    }
+    if (command === 'info') {
+      noteInfo(v && v.result)
+      if (S.open && !S.stopped && !(opts && opts.skipAutoExit)) {
+        await applyExit(S.exitApplied ?? null, prio)
+      }
+    }
     return v.result
   }
 
@@ -1532,7 +1555,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
     const a = catchUpAfterSync(S.catchUp, { sync: v || {}, now: now() })
     setCatchUp(a.wait)
     caughtIn(a.arrived)
-    noteUnreachable(unreachableOf(v, 'sync'))
+    const wasUnreachable = !!S.unreachable
+    const u = unreachableOf(v, 'sync')
+    noteUnreachable(u)
+    const reconnected = wasUnreachable && u === null
+    const needExitInfo = !dev() && u === null && !infoReached(S.info) && S.exitApplied !== JSON.stringify({ on: true })
+    return reconnected || needExitInfo
   }
   // A coin paid to a code another store of the phrase handed out waits for the library's catch-up
   // (catchUpWait): the page keeps its leaf id and syncs once the catch-up is open, until the wallet
@@ -1825,7 +1853,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     const si = await ctx.serverInfo(cfg.server)
     checkPinned(si && si.operator, cfg, 'the server')
     const info = await S.client.create(m, { server: cfg.server, node_url: cfg.node_url })
-    S.info = info && info.result
+    noteInfo(info && info.result)
     checkPinned(S.info && S.info.operator, cfg, 'the wallet')
     setJoined(ctx.store, tag())
     try { ctx.store.removeItem(NODE_PASSWORD_KEY) } catch {}
@@ -2205,32 +2233,151 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // moment its operator offers the exit (`info.checkpoint_exit`). Before that it trades as it always
   // has, with no exit asked and nothing refused for the want of one (requireExitArgs).
   // The operator can begin offering the exit while the page is open: its `info` is read again at
-  // each care, and the switch set on when it does (exitSwitch). Once offered, it stays on.
+  // each care, whenever the operator answers again after an outage, on any direct `info` read, and
+  // before default-mode trades while the switch is not yet on (failing closed if the operator's
+  // capability cannot be confirmed). Once offered, it stays on.
+  function exitOp (info = S.info) {
+    if (info && typeof info.operator === 'string' && info.operator) return info.operator
+    const pin = !dev() ? pinned() : null
+    return pin && typeof pin.operator === 'string' && pin.operator ? pin.operator : null
+  }
+  function exitSeenKey (op = exitOp()) {
+    return op ? tagged(EXIT_SEEN_KEY, tag()) + '.' + op : null
+  }
+  function noteExitSeen (info = S.info) {
+    const si = info && info.server_info
+    const op = info && typeof info.operator === 'string' && info.operator ? info.operator : null
+    const pin = pinned()
+    const key = op ? tagged(EXIT_SEEN_KEY, tag()) + '.' + op : null
+    if (key && !dev() && (!pin || pin.operator === op) && si && typeof si === 'object' && !si.unreachable && si.checkpoint_exit === true) {
+      S.exitSeenOps.add(key)
+      try { ctx.store.setItem(key, '1') } catch {}
+    }
+  }
+  function hasExitSeen (op = exitOp()) {
+    const key = exitSeenKey(op)
+    if (!key) return false
+    if (S.exitSeenOps.has(key)) return true
+    try { return ctx.store.getItem(key) === '1' } catch { return false }
+  }
+  function noteInfo (v) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      S.info = v
+      if (infoReached(v)) S.infoAt = now()
+      noteUnreachable(unreachableOf(v, 'info'))
+      if (S.open) noteExitSeen(v)
+    } else if (v && typeof v === 'object') {
+      S.info = v
+    }
+  }
   async function applyLimit () {
     try { await run('instant_limit', instantLimitArgs(dev())) } catch (e) { log('[leaves] instant limit: ' + ((e && e.message) || e)) }
     await applyExit(null)
   }
-  async function applyExit (applied, prio = null) {
-    const si = S.info && S.info.server_info
+  async function applyExit (applied, prio = null, { strict = false } = {}) {
     // Kept for the wallet and its operator together, and written only from default mode's own
     // operator's answer (the page's pinned one, when it pins one): a developer-mode join to another
     // server, or another operator, neither sets it nor reads it.
-    const op = S.info && typeof S.info.operator === 'string' ? S.info.operator : null
-    const pin = pinned()
-    const key = op ? tagged(EXIT_SEEN_KEY, tag()) + '.' + op : null
-    if (key && !dev() && (!pin || pin.operator === op) && si && typeof si === 'object' && si.checkpoint_exit === true) { try { ctx.store.setItem(key, '1') } catch {} }
-    let seen = false; try { seen = !!key && ctx.store.getItem(key) === '1' } catch {}
+    noteExitSeen(S.info)
+    const seen = hasExitSeen()
     const args = exitSwitch(dev(), S.info, applied, seen)
     if (!args) return
-    try { await (prio != null ? runAt(prio, 'require_checkpoint_exit', args) : run('require_checkpoint_exit', args)); S.exitApplied = JSON.stringify(args) } catch (e) { log('[leaves] checkpoint exit: ' + ((e && e.message) || e)) }
-  }
-  async function infoAgain (prio = PRIORITY_BACKGROUND) {
     try {
-      const v = await runAt(prio, 'info')
-      if (v && typeof v === 'object') S.info = v
-      noteUnreachable(unreachableOf(v, 'info'))
-    } catch (e) { log('[leaves] info: ' + ((e && e.message) || e)); return }
-    await applyExit(S.exitApplied ?? null, prio)
+      await (prio != null ? runAt(prio, 'require_checkpoint_exit', args) : run('require_checkpoint_exit', args))
+      S.exitApplied = JSON.stringify(args)
+    } catch (e) {
+      log('[leaves] checkpoint exit: ' + ((e && e.message) || e))
+      if (strict && args.on) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'could not enable checkpoint exit protection (require-checkpoint-exit): ' + ((e && e.message) || e),
+        })
+      }
+    }
+  }
+  async function infoAgain (prio = PRIORITY_BACKGROUND, { strict = false, forceApply = false } = {}) {
+    let v
+    try {
+      v = await runAt(prio, 'info', {}, { skipAutoExit: true })
+    } catch (e) {
+      log('[leaves] info: ' + ((e && e.message) || e))
+      if (forceApply) await applyExit(null, prio, { strict })
+      if (strict) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'cannot confirm whether the operator offers checkpoint exits (require-checkpoint-exit): ' + ((e && e.message) || e),
+        })
+      }
+      return null
+    }
+    await applyExit(forceApply ? null : (S.exitApplied ?? null), prio, { strict })
+    return v
+  }
+  async function preRunExit (command, prio, opts) {
+    if (CHECKPOINT_EXIT_COMMANDS.has(String(command)) && !(opts && opts.exitChecked)) await ensureExitSwitch(String(command), prio)
+  }
+  async function ensureExitSwitch (cmd, prio) {
+    if (S.stopped) throw Object.assign(new Error('the wallet is stopped'), { kind: 'stopped' })
+    if (dev()) return
+    const onJson = JSON.stringify({ on: true })
+    if (S.exitApplied === onJson) return
+    if (hasExitSeen()) {
+      await applyExit(S.exitApplied ?? null, prio, { strict: true })
+      if (S.stopped) throw Object.assign(new Error('the wallet is stopped'), { kind: 'stopped' })
+      if (dev()) return
+      if (S.exitApplied !== onJson) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'could not enable checkpoint exit protection (require-checkpoint-exit)',
+        })
+      }
+      return
+    }
+    const isWrite = CHECKPOINT_EXIT_WRITES.has(cmd)
+    const unknown = !infoReached(S.info) || S.infoAt == null
+    const stale = S.infoAt == null || now() - S.infoAt >= exitInfoFreshMs
+    if (isWrite || unknown || stale) {
+      const v = await infoAgain(prio, { strict: true })
+      if (S.stopped) throw Object.assign(new Error('the wallet is stopped'), { kind: 'stopped' })
+      if (dev()) return
+      if (S.exitApplied === onJson) return
+      const unreach = unreachableOf(v, 'info')
+      if (unreach) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'cannot confirm whether the operator offers checkpoint exits (require-checkpoint-exit): ' + (unreach.why || 'operator unreachable'),
+        })
+      }
+      if (isWrite && !infoReached(S.info)) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'cannot confirm whether the operator offers checkpoint exits (require-checkpoint-exit): operator info unavailable',
+        })
+      }
+      if ((hasExitSeen() || (infoReached(S.info) && S.info.server_info.checkpoint_exit === true)) && S.exitApplied !== onJson) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'could not enable checkpoint exit protection (require-checkpoint-exit)',
+        })
+      }
+    } else {
+      await applyExit(S.exitApplied ?? null, prio, { strict: true })
+      if (S.stopped) throw Object.assign(new Error('the wallet is stopped'), { kind: 'stopped' })
+      if (dev()) return
+      if ((hasExitSeen() || (infoReached(S.info) && S.info.server_info.checkpoint_exit === true)) && S.exitApplied !== onJson) {
+        throw new LeafError({
+          kind: 'refused',
+          code: 'require_checkpoint_exit',
+          message: 'could not enable checkpoint exit protection (require-checkpoint-exit)',
+        })
+      }
+    }
   }
   const receiveArgs = () => (dev() ? {} : { channels: false })
   async function careIfDue ({ prio = PRIORITY_BACKGROUND } = {}) {
@@ -2496,8 +2643,13 @@ export function mountLeaves (ctx, root, settingsRoot) {
     let notLiveSince = null
     const waiting = async () => { if (typeof stage === 'function') await stage('waiting') }
     for (let i = 0; ; i++) {
+      let checked = false
+      if (typeof stage === 'function' && CHECKPOINT_EXIT_COMMANDS.has(String(command))) {
+        await ensureExitSwitch(String(command), inferPrio(command))
+        checked = true
+      }
       if (typeof stage === 'function') await stage('asking')
-      try { return await run(command, args) } catch (e) {
+      try { return await (checked ? runAt(inferPrio(command), command, args, { exitChecked: true }) : run(command, args)) } catch (e) {
         // A coin just moved in that the wallet reads final and the operator does not yet ("pending,
         // not live": its view of the chain a block behind the wallet's, at anchor depth 0): asked
         // again every few seconds, up to NOT_LIVE_MS, after reading the wallet again. Never shown.
@@ -2754,7 +2906,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
           try { if (config.node_password) ctx.store.setItem(NODE_PASSWORD_KEY, config.node_password); else ctx.store.removeItem(NODE_PASSWORD_KEY) } catch {}
           S.open = true
           S.joined = info.result
-          S.info = info.result
+          noteInfo(info.result)
           await applyLimit()
           try { await run('set_default_watchtowers', { urls: defaultWatchtowers(ctx.pinned && ctx.pinned()) }) } catch (e) {
             log('[leaves] default watchtowers not set: ' + ((e && e.message) || e))
@@ -3412,7 +3564,17 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // page may reach, follows it.
   async function changeMode (m) {
     setWalletMode(ctx.store, tag(), m)
-    if (S.open) { await applyLimit(); S.places = null; reloadAfter(0, { prio: PRIORITY_NORMAL }) }
+    if (S.open) {
+      S.infoAt = null
+      if (!dev()) {
+        S.exitApplied = null
+        try { await run('instant_limit', instantLimitArgs(false)) } catch (e) { log('[leaves] instant limit: ' + ((e && e.message) || e)) }
+        await infoAgain(PRIORITY_FOREGROUND, { forceApply: true })
+      } else {
+        await applyLimit()
+      }
+      S.places = null; reloadAfter(0, { prio: PRIORITY_NORMAL })
+    }
     if (ctx.onModeChange) try { ctx.onModeChange(m) } catch {}
     if (m === 'developer') { try { await start() } catch (e) { log('[leaves] open: ' + ((e && e.stack) || e)); S.error = { what: 'open', e } } }
     else watchMailbox()
