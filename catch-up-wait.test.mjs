@@ -12,7 +12,7 @@
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountLeaves, JOINED_KEY, setWalletMode, requestWaits, phraseCoinsRefused, catchUpWait, catchUpAfterSync, catchUpHeld, catchUpAttempt,
-  catchUpGate, catchUpSyncIn, CATCH_UP_RETRY_MS, CATCH_UP_TRIES, CATCH_UP_EVERY_S, REQUEST_HOLDS_S } from './leaves.js'
+  catchUpGate, catchUpSyncIn, CATCH_UP_RETRY_MS, CATCH_UP_TRIES, CATCH_UP_EVERY_S, REQUEST_HOLDS_S, SYNC_SLICE_MS } from './leaves.js'
 
 const NEVER = 'refused: a coin for owner nonce ab12, which this wallet never drew'
 const OP = 'ab'.repeat(32)
@@ -152,7 +152,7 @@ test('user mode, idle: a payment to another store\'s code shows within seconds o
   console.log(`coin-a: ${at ? (at - paid) / 1000 + ' s' : 'not shown'} after it was paid; ${L.syncs.length - n} sync(s)`)
   assert.ok(at && at - paid <= 15_000)
   assert.equal(L.syncs.length - n, 1)
-  assert.deepEqual(L.syncs.at(-1).args, { deposits: false })
+  assert.deepEqual(L.syncs.at(-1).args, { deposits: false, budget_ms: SYNC_SLICE_MS })
   const syncIndex = L.calls.findLastIndex(c => c.command === 'sync')
   assert.ok(L.calls.slice(syncIndex + 1).some(c => c.command === 'deposits'))
   api.stop()
@@ -184,7 +184,7 @@ test('M1: a refusal read by the mailbox watch never pushes the next ask back', t
   const first = after(L, paid)[0]
   console.log(`M1: schedule due at +20 s; first sync after the refusal at +${first ? (first.at - paid) / 1000 : '-'} s`)
   assert.ok(first && first.at - (paid + 20_000) <= 61_000)
-  assert.deepEqual(first.args, {}, 'the schedule\'s own sync, whole')
+  assert.deepEqual(first.args, { budget_ms: SYNC_SLICE_MS }, 'the schedule\'s own sync, sliced')
   api.stop()
 }))
 
