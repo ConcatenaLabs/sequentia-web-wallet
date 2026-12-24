@@ -225,12 +225,14 @@ test('user-trade-btc hold-first buy: desk cancelling hold returns trade cleanly 
   const origDecode = btc.decode.bind(btc)
   btc.decode = async (inv) => ({ ...(await origDecode(inv)), expires_at: Math.floor(nowMs / 1000) + 300 })
 
+  let deskState = 'awaiting_hold'
   const fetchJson = async (url, init) => {
     const b = init && init.body ? JSON.parse(init.body) : null
     if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
     s.posts.push([url.split('/v1/btc/')[1], b])
     if (url.endsWith('/v1/btc/firm')) return { swap: 's-cancel', invoice: LNTB, give: b.give, want: '20000', expires_at: Math.floor(nowMs / 1000) + 300, lock: ['htlc-2'], hold: true }
     if (url.endsWith('/v1/btc/lock')) return { swap: 's-cancel', state: 'awaiting_hold', leg: null }
+    if (url.endsWith('/v1/btc/paid')) return { swap: 's-cancel', state: deskState }
     return {}
   }
 
@@ -240,6 +242,7 @@ test('user-trade-btc hold-first buy: desk cancelling hold returns trade cleanly 
   assert.equal(r.state, 'sent')
 
   // Desk cancels hold -> Bark fails back and drops payment -> payStatus returns 'none'.
+  deskState = 'void'
   bark.holds = false
   bark.paid = false
   r = await eng.advance(eng.records()[0])
@@ -495,4 +498,171 @@ test('user-trade-btc hold-first buy: local payStatus returning none does not aba
   r = await eng.advance(eng.records()[0])
   assert.equal(r.preimage, P)
   assert.equal(r.receiveState, 'received')
+})
+
+test('user-trade-btc hold-first buy: payStatus none with transient /v1/btc/paid network or 5xx error keeps trade active and succeeds on next pass', async (t) => {
+  const bark = { next: 'held', payArgs: [] }
+  const ark = mountBtcArk({ makeWorker: () => barkWorker(bark), mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  t.after(() => ark.close())
+  await ark.open()
+  const s = walletStandIn()
+  const nowMs = 1_700_000_000_000
+  const btc = ark.lightning()
+  const origDecode = btc.decode.bind(btc)
+  btc.decode = async (inv) => ({ ...(await origDecode(inv)), expires_at: Math.floor(nowMs / 1000) + 300 })
+
+  let paidMode = 'awaiting'
+  let paidCalls = 0
+  const fetchJson = async (url, init) => {
+    const b = init && init.body ? JSON.parse(init.body) : null
+    if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
+    if (url.endsWith('/v1/btc/firm')) return { swap: 's-neterr', invoice: LNTB, give: b.give, want: '20000', expires_at: Math.floor(nowMs / 1000) + 300, lock: ['htlc-2'], hold: true }
+    if (url.endsWith('/v1/btc/lock')) return { swap: 's-neterr', state: 'awaiting_hold', leg: null }
+    if (url.endsWith('/v1/btc/paid')) {
+      paidCalls++
+      if (paidMode === 'net-error') throw new Error('network timeout')
+      if (paidMode === 'http-503') { const e = new Error('HTTP 503'); e.status = 503; throw e }
+      if (paidMode === 'malformed') return {}
+      if (paidMode === 'mismatch') return { swap: 'other-swap', state: 'void' }
+      if (paidMode === 'unknown-null') return { swap: 's-neterr', state: null }
+      if (paidMode === 'awaiting') return { swap: 's-neterr', state: 'awaiting_hold' }
+      return { swap: 's-neterr', state: paidMode }
+    }
+    return {}
+  }
+
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc, now: () => nowMs })
+  const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '20125' })
+  await eng.confirm(q.choice, q.ticket)
+
+  // Local payStatus returns 'none' while /v1/btc/paid suffers transient errors, inconclusive
+  // answers (including null unknown-swap state), or active desk states before preimage arrives.
+  bark.holds = false
+  bark.paid = false
+  for (const mode of ['net-error', 'http-503', 'malformed', 'mismatch', 'unknown-null', 'awaiting', 'locking', 'locked', 'settled', 'done']) {
+    const beforeCalls = paidCalls
+    paidMode = mode
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(paidCalls, beforeCalls + 1, `/v1/btc/paid queried for ${mode}`)
+    assert.equal(r.state, 'sent', `must stay active when /v1/btc/paid is ${mode}`)
+    assert.equal(r.preimage, undefined)
+  }
+
+  // Next pass: operator delivers preimage -> trade claims and settles cleanly.
+  s.locks[0].state = 'held'
+  s.locks[0].preimage = P
+  let r = await eng.advance(eng.records()[0])
+  assert.equal(r.preimage, P)
+  assert.equal(r.receiveState, 'received')
+  s.parts.forEach((p) => { p.state = 'released'; p.new_leaves = [{ state: 'live' }] })
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.state, 'settled')
+})
+
+test('user-trade-btc hold-first buy: payStatus none with explicit desk terminal state transitions to returned', async (t) => {
+  for (const terminalState of ['lapsed', 'void', 'returned', 'released']) {
+    const bark = { next: 'held', payArgs: [] }
+    const ark = mountBtcArk({ makeWorker: () => barkWorker(bark), mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    t.after(() => ark.close())
+    await ark.open()
+    const s = walletStandIn()
+    const nowMs = 1_700_000_000_000
+    const btc = ark.lightning()
+    const origDecode = btc.decode.bind(btc)
+    btc.decode = async (inv) => ({ ...(await origDecode(inv)), expires_at: Math.floor(nowMs / 1000) + 300 })
+
+    const swapId = `s-term-${terminalState}`
+    let deskState = 'awaiting_hold'
+    const fetchJson = async (url, init) => {
+      const b = init && init.body ? JSON.parse(init.body) : null
+      if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
+      if (url.endsWith('/v1/btc/firm')) return { swap: swapId, invoice: LNTB, give: b.give, want: '20000', expires_at: Math.floor(nowMs / 1000) + 300, lock: ['htlc-2'], hold: true }
+      if (url.endsWith('/v1/btc/lock')) return { swap: swapId, state: 'awaiting_hold', leg: null }
+      if (url.endsWith('/v1/btc/paid')) return { swap: swapId, state: deskState }
+      return {}
+    }
+
+    const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc, now: () => nowMs })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '20125' })
+    await eng.confirm(q.choice, q.ticket)
+
+    bark.holds = false
+    bark.paid = false
+    deskState = terminalState
+    const r = await eng.advance(eng.records()[0])
+    assert.equal(r.state, 'returned', `terminal desk state ${terminalState} returns trade`)
+    assert.equal(r.preimage, undefined)
+  }
+})
+
+test('user-trade-btc hold-first buy: malformed or mismatched /v1/btc/lock acknowledgement refuses to call btc.pay; ready states proceed', async (t) => {
+  const badAcks = [
+    ['null body', null],
+    ['array body', []],
+    ['empty object', {}],
+    ['missing swap', { state: 'awaiting_hold', leg: null }],
+    ['mismatched swap', { swap: 'other-swap', state: 'awaiting_hold', leg: null }],
+    ['unexpected offered state', { swap: 's-bad-ack', state: 'offered', leg: null }],
+    ['unexpected void state', { swap: 's-bad-ack', state: 'void', leg: null }],
+    ['unexpected settled state', { swap: 's-bad-ack', state: 'settled', leg: null }],
+    ['unexpected done state', { swap: 's-bad-ack', state: 'done', leg: null }],
+    ['missing state', { swap: 's-bad-ack', leg: null }],
+  ]
+  for (const [label, ack] of badAcks) {
+    const bark = { next: 'held', payArgs: [] }
+    const ark = mountBtcArk({ makeWorker: () => barkWorker(bark), mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    t.after(() => ark.close())
+    await ark.open()
+    const s = walletStandIn()
+    const nowMs = 1_700_000_000_000
+    const btc = ark.lightning()
+    const origDecode = btc.decode.bind(btc)
+    btc.decode = async (inv) => ({ ...(await origDecode(inv)), expires_at: Math.floor(nowMs / 1000) + 300 })
+
+    const eng = createEngine({
+      leaves: s.lib, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc, now: () => nowMs,
+      fetchJson: async (url, init) => {
+        const b = init && init.body ? JSON.parse(init.body) : null
+        if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
+        s.posts.push([url.split('/v1/btc/')[1], b])
+        if (url.endsWith('/v1/btc/firm')) return { swap: 's-bad-ack', invoice: LNTB, give: b.give, want: '20000', expires_at: Math.floor(nowMs / 1000) + 300, lock: ['htlc-2'], hold: true }
+        if (url.endsWith('/v1/btc/lock')) return ack
+        return {}
+      },
+    })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '20125' })
+    const r = await eng.confirm(q.choice, q.ticket)
+    assert.equal(r.state, 'returned', `${label}: returns trade cleanly`)
+    assert.equal(bark.payArgs.length, 0, `${label}: never calls btc.pay`)
+    assert.ok(s.posts.some(([p, b]) => p === 'release' && b && b.swap === 's-bad-ack'), `${label}: releases offer`)
+  }
+
+  for (const readyState of ['awaiting_hold', 'locking', 'locked']) {
+    const bark = { next: 'held', payArgs: [] }
+    const ark = mountBtcArk({ makeWorker: () => barkWorker(bark), mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    t.after(() => ark.close())
+    await ark.open()
+    const s = walletStandIn()
+    const nowMs = 1_700_000_000_000
+    const btc = ark.lightning()
+    const origDecode = btc.decode.bind(btc)
+    btc.decode = async (inv) => ({ ...(await origDecode(inv)), expires_at: Math.floor(nowMs / 1000) + 300 })
+
+    const swapId = `s-ok-${readyState}`
+    const eng = createEngine({
+      leaves: s.lib, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc, now: () => nowMs,
+      fetchJson: async (url, init) => {
+        const b = init && init.body ? JSON.parse(init.body) : null
+        if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
+        if (url.endsWith('/v1/btc/firm')) return { swap: swapId, invoice: LNTB, give: b.give, want: '20000', expires_at: Math.floor(nowMs / 1000) + 300, lock: ['htlc-2'], hold: true }
+        if (url.endsWith('/v1/btc/lock')) return { swap: swapId, state: readyState, leg: readyState === 'awaiting_hold' ? null : 'htlc-2' }
+        return {}
+      },
+    })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '20125' })
+    const r = await eng.confirm(q.choice, q.ticket)
+    assert.equal(r.state, 'sent', `${readyState}: proceeds to pay`)
+    assert.equal(bark.payArgs.length, 1, `${readyState}: calls btc.pay once`)
+    assert.equal(bark.payArgs[0].wait, false, `${readyState}: uses wait: false`)
+  }
 })
