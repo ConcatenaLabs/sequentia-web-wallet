@@ -16,10 +16,85 @@
 // Screenshots and every check go to <work>/evidence/bridge-*.
 import { mkdirSync, appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Page, chromium } from './cdp-page.mjs'
-import { forbiddenIn } from '../user-trade.js'
+import { USER_WORDS, forbiddenIn } from '../user-trade.js'
+import { SITE_WORDS } from '../site-orders.js'
 
-const argv = process.argv.slice(2)
+const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// Parses a formatted non-negative decimal amount (allowing ASCII/narrow-space/comma grouping and
+// dot decimal) into exact { int, frac } digit strings so comparisons never truncate or lose precision.
+function parseDecimalParts (raw) {
+  const s = String(raw ?? '').trim().replace(/[\s\u00a0\u202f,]/g, '')
+  const m = s.match(/^(\d+)(?:\.(\d+))?$/)
+  if (!m) return null
+  return { int: m[1], frac: m[2] || '' }
+}
+
+function comparePositiveDecimals (aRaw, bRaw) {
+  const a = parseDecimalParts(aRaw)
+  const b = parseDecimalParts(bRaw)
+  if (!a || !b) return null
+  const scale = Math.max(a.frac.length, b.frac.length)
+  const factor = 10n ** BigInt(scale)
+  const aVal = BigInt(a.int) * factor + BigInt(a.frac.padEnd(scale, '0') || '0')
+  const bVal = BigInt(b.int) * factor + BigInt(b.frac.padEnd(scale, '0') || '0')
+  return { aVal, bVal }
+}
+
+// Verifies the wallet trade dialog's `You pay` row names `ticker` with a positive filled amount
+// no greater than the requested `maxAmount` (a book fill can stop slightly short of the exact ask,
+// e.g. "0.99999998 EURX" for a "1 EURX" market sale).
+export function checkFilledPayAmount (text, maxAmount, ticker) {
+  const re = new RegExp(esc(USER_WORDS.amountIn) + '[\\s:]+([\\d.,]+)\\s+' + esc(ticker) + '\\b')
+  const m = String(text || '').match(re)
+  if (!m) return false
+  const cmp = comparePositiveDecimals(m[1], maxAmount)
+  return cmp != null && cmp.aVal > 0n && cmp.aVal <= cmp.bVal
+}
+
+export function tradeDialogExpectations ({ sellAmount, baseTk, includeFees = false } = {}) {
+  const list = [
+    new RegExp(esc(SITE_WORDS.tradeTitle), 'i'),
+    new RegExp(esc(USER_WORDS.amountIn)),
+    new RegExp(esc(USER_WORDS.amountOut)),
+    new RegExp(esc(SITE_WORDS.askedBy)),
+  ]
+  if (includeFees) list.splice(3, 0, new RegExp(esc(USER_WORDS.fees) + '|' + esc(USER_WORDS.noFees)))
+  if (sellAmount != null && baseTk) {
+    list.splice(2, 0, {
+      test: (text) => checkFilledPayAmount(text, sellAmount, baseTk),
+      toString: () => `filled ${USER_WORDS.amountIn} <= ${sellAmount} ${baseTk}`,
+    })
+  }
+  return list
+}
+
+export function restDialogExpectations () {
+  return [
+    new RegExp(esc(SITE_WORDS.restTitle), 'i'),
+    new RegExp(esc(SITE_WORDS.youSell)),
+    new RegExp(esc(SITE_WORDS.price)),
+    new RegExp(esc(SITE_WORDS.takeBack)),
+    new RegExp(esc(SITE_WORDS.askedBy)),
+  ]
+}
+
+export function isDeclinedTradeStatus (st) {
+  return /^err: .*(?:You declined in the wallet\. Nothing was traded\.|declined|rejected)/i.test(String(st || ''))
+}
+
+export function parseReceivedAmount (ticket) {
+  const m = String(ticket || '').match(new RegExp(esc(USER_WORDS.amountOut) + '[^\\d]*([\\d.,]+)'))
+  if (!m) return null
+  const v = Number(m[1].replace(/,/g, ''))
+  return Number.isFinite(v) && v > 0 ? v : null
+}
+
+const isMain = !!process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+
+const argv = isMain ? process.argv.slice(2) : []
 const flag = (n, d) => { const i = argv.indexOf(n); if (i < 0) return d; const v = argv[i + 1]; argv.splice(i, 2); return v }
 const base = flag('--base', 'http://127.0.0.1:8791')
 const pair = flag('--pair', 'EURX-USDX')
@@ -29,11 +104,12 @@ const followMin = Number(flag('--follow-min', '0'))
 const limitPrice = flag('--limit-price', null)   // with it, the market steps are left out
 const ordersOnly = argv.includes('--orders-only') ? (argv.splice(argv.indexOf('--orders-only'), 1), true) : false   // connect and read Your orders only
 const [workArg, name] = argv
-if (!workArg || !name) { console.error('usage: seqdex-bridge-drive.mjs <work-dir> <wallet name> [flags]'); process.exit(2) }
-const work = resolve(workArg)
-const ev = join(work, 'evidence'); mkdirSync(ev, { recursive: true })
-const log = join(ev, 'bridge.log')
-const note = (s) => { const l = `[${new Date().toISOString()}] bridge ${name}: ${s}`; console.log(l); appendFileSync(log, l + '\n') }
+if (isMain && (!workArg || !name)) { console.error('usage: seqdex-bridge-drive.mjs <work-dir> <wallet name> [flags]'); process.exit(2) }
+const work = isMain ? resolve(workArg) : ''
+const ev = isMain ? join(work, 'evidence') : ''
+if (isMain) mkdirSync(ev, { recursive: true })
+const log = isMain ? join(ev, 'bridge.log') : ''
+const note = (s) => { const l = `[${new Date().toISOString()}] bridge ${name}: ${s}`; console.log(l); if (log) appendFileSync(log, l + '\n') }
 let failures = 0
 const check = (what, ok, detail) => { note(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== undefined ? ': ' + (typeof detail === 'string' ? detail : JSON.stringify(detail)) : ''}`); if (!ok) failures++; return ok }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -151,13 +227,13 @@ async function main () {
   // A market sale, declined in the wallet: nothing moves.
   let t0 = Date.now()
   await placeOrder(site, { type: 'market', side: 'sell', amount: sellAmount })
-  await dialog(wallet, 'trade', [/Trade\?/i, /You pay/, new RegExp(sellAmount + ' ' + baseTk), /You get/, /Fees|No fees/, /Asked by/], false)
+  await dialog(wallet, 'trade', tradeDialogExpectations({ sellAmount, baseTk, includeFees: true }), false)
   st = await siteStatus(site)
-  check('the declined trade: the site says the wallet refused it', /^err: .*rejected/.test(st), st)
+  check('the declined trade: the site says the wallet refused it', isDeclinedTradeStatus(st), st)
   // The same sale, approved.
   t0 = Date.now()
   await placeOrder(site, { type: 'market', side: 'sell', amount: sellAmount })
-  ticket = await dialog(wallet, 'trade', [/Trade\?/i, /You pay/, /You get/, /Asked by/], true)
+  ticket = await dialog(wallet, 'trade', tradeDialogExpectations({ sellAmount, baseTk }), true)
   note('priced and shown in ' + secs(Date.now() - t0))
   st = await siteStatus(site)
   check('the approved trade: the site says it traded', /^ok: Traded with 1 order/.test(st), st)
@@ -169,11 +245,10 @@ async function main () {
   // A limit sale far above the book: it rests.
   const ask = await site.eval("(()=>{ const t=(id)=>(document.getElementById(id)||{innerText:''}).innerText.replace(/\\s+/g,' '); return ('asks ' + t('asks')).slice(-200) + ' | bids ' + t('bids').slice(0,200) })()")
   note('book: ' + ask)
-  const m = String(ticket).match(/You get[^\d]*([\d.,]+)/)
-  const got = m ? Number(m[1].replace(/,/g, '')) : 1
+  const got = parseReceivedAmount(ticket) ?? 1
   const price = limitPrice || String(Math.max(1, Math.round((got / Number(sellAmount)) * limitX)))
   await placeOrder(site, { type: 'limit', side: 'sell', amount: sellAmount, price })
-  await dialog(wallet, 'place-order', [/Place an order\?/i, /You sell/, /Price/, /What is left can be taken back from/, /Asked by/], true)
+  await dialog(wallet, 'place-order', restDialogExpectations(), true)
   st = await siteStatus(site)
   check('the limit order: the site says it is on the book', /^ok: Your order is on the book/.test(st), st)
   await sleep(4000)
@@ -202,8 +277,10 @@ async function main () {
   process.exit(failures ? 1 : 0)
 }
 let walletPage = null
-main().catch((e) => {
-  note('FAIL ' + (e && e.stack || e))
-  if (walletPage) note('wallet console: ' + walletPage.console.filter((l) => /site orders|order_|refused|error/i.test(l)).slice(-30).join(' | '))
-  Promise.resolve(walletPage && walletPage.stop()).finally(() => process.exit(1))
-})
+if (isMain) {
+  main().catch((e) => {
+    note('FAIL ' + (e && e.stack || e))
+    if (walletPage) note('wallet console: ' + walletPage.console.filter((l) => /site orders|order_|refused|error/i.test(l)).slice(-30).join(' | '))
+    Promise.resolve(walletPage && walletPage.stop()).finally(() => process.exit(1))
+  })
+}

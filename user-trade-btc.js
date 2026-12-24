@@ -246,6 +246,9 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
       }
       // Buying an asset with BTC: the maker's invoice, and what the wallet's leaf would hold.
       let give = size.receive
+      // Cache operator info and coin places across retries of one firm() call so sizing down does
+      // not repeat operator RPCs or flip htlc-2 eligibility mid-loop.
+      let lockCache = null
       for (let i = 0; i < 4; i++) {
         let o, d, rq, sq
         step('firm')
@@ -288,10 +291,26 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
         }
         const fee = rt ? big(rt.fee) : big(b.payFee ? await b.payFee(o.invoice).catch(() => null) : 0n)
         const routeDelay = rt ? Number(rt.delay) : Number(d.min_final_cltv || 18)
+        let willLock = false
+        let claimed = 0n
+        let receiveFee = 0n
+        let claimMargins = 0n
         try {
           rq = await run('lightning_receive_quote', { asset: receiveAsset, amount: String(give), max_fee_ppm: maxFeePpm })
+          if (Array.isArray(o && o.lock) && o.lock.includes('htlc-2') && !lockCache) {
+            const inf = await run('info').catch(() => null)
+            const pl = inf && operatorLocks(inf.server_info) ? await run('coin_places').catch(() => null) : null
+            lockCache = { info: inf, places: pl }
+          }
+          const ls = lockCache ? await lockSpec(o, receiveAsset, String(give), routeDelay, lockCache.info, lockCache.places) : null
+          willLock = !!(ls && ls.min != null)
+          const gross = rq.amount != null ? big(rq.amount) : give
+          claimMargins = big(rq.claim_margins)
+          receiveFee = willLock ? 0n : big(rq.fee)
+          claimed = willLock ? gross - claimMargins : big(rq.claimed)
+          if (claimed <= 0n) { release(entry.maker, o.swap); return null }
           // The leaf is settled in the operator's next round, at the fee a fresh coin pays.
-          sq = await run('settle_quote', { asset: receiveAsset, value: rq.claimed, expiry: Math.floor(now() / 1000) + 400 * 86400 })
+          sq = await run('settle_quote', { asset: receiveAsset, value: String(claimed), expiry: Math.floor(now() / 1000) + 400 * 86400 })
         } catch (e) { log('[user trade] receive quote:', e.message); release(entry.maker, o.swap); return null }
         const spends = big(d.sats) + fee
         const limit = pay < have ? pay : have
@@ -302,10 +321,13 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
           if (give < entry.minReceive) return null
           continue
         }
-        const fees = [{ asset: receiveAsset, atoms: big(rq.fee) + big(rq.claim_margins) + big(sq.fee) }]
+        if (big(sq.after) <= 0n) { release(entry.maker, o.swap); return null }
+        const assetFee = receiveFee + claimMargins + big(sq.fee)
+        const fees = assetFee > 0n ? [{ asset: receiveAsset, atoms: assetFee }] : []
         if (fee > 0n) fees.unshift({ asset: 'BTC', atoms: fee })
         return { source: entry.source, id: entry.id, entry, receive: big(sq.after), give: spends, dir: 'buy', fees,
-          btc: onWallet({ offer: o, decoded: d, receiveQuote: rq, settle: sq, routeFee: fee, routeDelay }) }
+          btc: onWallet({ offer: o, decoded: d, receiveQuote: rq, settle: sq, routeFee: fee, routeDelay,
+            leg: willLock ? 'htlc-2' : 'htlc-1', claimed: String(claimed) }) }
       }
       return null
     }
@@ -349,10 +371,18 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     }
     rec.hash = choice.btc.decoded.payment_hash; rec.invoiceBtc = o.invoice; rec.sats = String(choice.btc.decoded.sats)
     rec.minFinalCltv = choice.btc.decoded.min_final_cltv; rec.routeFee = String(choice.btc.routeFee); rec.routeDelay = choice.btc.routeDelay
-    rec.receiveAsset = choice.btc.receiveQuote.asset; rec.claimed = choice.btc.receiveQuote.claimed
+    rec.receiveAsset = choice.btc.receiveQuote.asset; rec.claimed = choice.btc.claimed ?? choice.btc.receiveQuote.claimed
     rec.settleTargets = [{ asset: choice.btc.settle.asset, value: choice.btc.settle.value, fee: choice.btc.settle.fee }]
     if (o.hold === true) rec.hold = true
     write(rec)
+    // Prepare the local direct lock request first when offered, so a ticket priced for `htlc-2`
+    // (omitting a positive operator receive fee) lapses before allocating a receive on the operator
+    // if the lock can no longer be requested at confirm.
+    const info = await run('info').catch(() => null)
+    const lockReq = await askLock(rec, o, info, choice.btc.receiveQuote.amount, write)
+    if (choice.btc.leg === 'htlc-2' && !lockReq && big(choice.btc.receiveQuote.fee) > 0n) {
+      const x = new Error('the price is no longer held'); x.code = 'lapsed'; throw x
+    }
     // A receive that no longer matches what was shown: nothing of the wallet's has moved, so it is a
     // price no longer held, as a payment's is above.
     let r
@@ -365,10 +395,6 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
     }
     rec.invoiceX = r.invoice
     write(rec)
-    // The asset as a lock straight from the maker too, when it offers one: the receive stays, for a
-    // maker that locks through the operator instead.
-    const info = await run('info').catch(() => null)
-    const lockReq = await askLock(rec, o, info, choice.btc.receiveQuote.amount, write)
     if (rec.hold) {
       // Hold-first buy: hand the desk the receive / lock request first, then send the BTC hold
       // payment without blocking (`wait: false`) and nudge the desk so it locks and settles.
@@ -416,19 +442,36 @@ export function btcTrades ({ run, deps, put, log, now, settleStep, maxFeePpm }) 
   // What the wallet asks the maker to lock: the receive's invoice, and the lock request when it made one.
   const lockBody = (rec) => ({ swap: rec.swap, invoice: rec.invoiceX, ...(rec.leg === 'htlc-2' && rec.lockRequest ? { lock: rec.lockRequest } : {}) })
 
+  // Whether this purchase can ask the maker for a direct `htlc-2` lock, shared by quote pricing
+  // (`firm`) and lock creation (`askLock`): the maker offers `htlc-2`, the operator co-signs locks,
+  // the lock fits the instant room, and its minimum timeout fits the operator's furthest.
+  async function lockSpec (o, receiveAsset, amount, delay, info, places) {
+    if (!(Array.isArray(o && o.lock) && o.lock.includes('htlc-2'))) return null
+    try {
+      const inf = info !== undefined ? info : await run('info').catch(() => null)
+      if (!inf || !operatorLocks(inf.server_info)) return null
+      const pl = places !== undefined ? places : await run('coin_places')
+      if (pl == null) return null
+      const worth = deps.refAtoms ? deps.refAtoms(receiveAsset, amount) : null
+      if (!lockFits(pl, worth)) return { refused: 'room' }
+      const min = lockMinTimeout(inf, needSeconds(delay), Math.floor(now() / 1000))
+      if (min == null) return null
+      return { min }
+    } catch (e) { log('[user trade] no lock asked:', e.message); return null }
+  }
+
   // The wallet's lock request for a purchase (`lock_request`), when the maker's offer `o` locks that
   // way, the operator co-signs locks, the lock fits the instant room and its timeout the operator's
   // furthest: kept on the record (`leg` 'htlc-2'). -> the request, or null (the purchase then waits
   // for its leaf through the operator, as before).
   async function askLock (rec, o, info, amount, write) {
-    if (!(Array.isArray(o.lock) && o.lock.includes('htlc-2'))) return null
+    const ls = await lockSpec(o, rec.receiveAsset, amount, rec.routeDelay || rec.minFinalCltv, info)
+    if (!ls || ls.min == null) {
+      if (ls && ls.refused === 'room') log('[user trade] a lock of', String(amount), 'would not fit the instant room: through the operator')
+      return null
+    }
     try {
-      if (!info || !operatorLocks(info.server_info)) return null
-      const worth = deps.refAtoms ? deps.refAtoms(rec.receiveAsset, amount) : null
-      if (!lockFits(await run('coin_places'), worth)) { log('[user trade] a lock of', String(amount), 'would not fit the instant room: through the operator'); return null }
-      const min = lockMinTimeout(info, needSeconds(rec.routeDelay || rec.minFinalCltv), Math.floor(now() / 1000))
-      if (min == null) return null
-      const req = await run('lock_request', { asset: rec.receiveAsset, amount: String(amount), hash: rec.hash, min_timeout: min })
+      const req = await run('lock_request', { asset: rec.receiveAsset, amount: String(amount), hash: rec.hash, min_timeout: ls.min })
       rec.leg = 'htlc-2'; rec.lockRequest = req; write(rec)
       return req
     } catch (e) { log('[user trade] no lock asked:', e.message); return null }

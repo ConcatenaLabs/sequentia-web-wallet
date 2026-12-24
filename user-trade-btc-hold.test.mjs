@@ -89,7 +89,7 @@ function walletStandIn () {
         case 'lock_preimage': {
           const l = s.locks.find((x) => x.hash === a.hash)
           l.preimage = a.preimage; s.lockPosted = a.preimage; l.state = 'claimed'; l.claimed_into = ['lk1']
-          s.coins.push({ leaf_id: 'lk1', asset: X, value: '39384', state: 'live' })
+          s.coins.push({ leaf_id: 'lk1', asset: X, value: String(BigInt(l.value) - 416n), state: 'live' })
           return { payment_hash: a.hash, state: 'claimed' }
         }
         case 'locks': return s.locks
@@ -665,4 +665,48 @@ test('user-trade-btc hold-first buy: malformed or mismatched /v1/btc/lock acknow
     assert.equal(bark.payArgs.length, 1, `${readyState}: calls btc.pay once`)
     assert.equal(bark.payArgs[0].wait, false, `${readyState}: uses wait: false`)
   }
+})
+
+test('user-trade-btc hold-first buy: htlc-2 ticket matches exact claimed-and-settled atoms; htlc-1 keeps operator receive fee', async (t) => {
+  const nowMs = 1_700_000_000_000
+  const runCase = async (lockList) => {
+    const bark = { next: 'held', payArgs: [] }
+    const ark = mountBtcArk({ makeWorker: () => barkWorker(bark), mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    t.after(() => ark.close())
+    await ark.open()
+    const s = walletStandIn()
+    const btc = ark.lightning()
+    const origDecode = btc.decode.bind(btc)
+    btc.decode = async (inv) => ({ ...(await origDecode(inv)), expires_at: Math.floor(nowMs / 1000) + 300 })
+    const fetchJson = async (url, init) => {
+      const b = init && init.body ? JSON.parse(init.body) : null
+      if (url.endsWith('/v1/quotes')) return { quotes: [{ give_asset: X, want_asset: 'BTC', rate_num: '1', rate_den: '2', min_give: '1000', max_give: '1000000' }] }
+      if (url.endsWith('/v1/btc/firm')) return { swap: 's-exact', invoice: LNTB, give: b.give, want: '20000', expires_at: Math.floor(nowMs / 1000) + 300, lock: lockList, hold: true }
+      if (url.endsWith('/v1/btc/lock')) return { swap: 's-exact', state: 'awaiting_hold', leg: null }
+      return {}
+    }
+    const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc, now: () => nowMs })
+    const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '20125' })
+    assert.ok(q.ok, q.why)
+    return { s, bark, eng, q }
+  }
+
+  // htlc-2: 20,125 sats -> size.receive = 40,250 gross X -> 40,250 - 416 - 3 = 39,831 net X (no 200-atom receive fee).
+  const h2 = await runCase(['htlc-2'])
+  assert.equal(h2.q.ticket.amountIn, '20125')
+  assert.equal(h2.q.ticket.amountOut, String(40250n - 416n - 3n))
+  assert.deepEqual(h2.q.ticket.fees, [{ asset: 'BTC', atoms: '125' }, { asset: X, atoms: '419' }])
+  await h2.eng.confirm(h2.q.choice, h2.q.ticket)
+  h2.s.locks[0].state = 'held'
+  h2.bark.holds = false; h2.bark.paid = true
+  await h2.eng.advance(h2.eng.records()[0])
+  const claimed = h2.s.coins.find((c) => c.leaf_id === 'lk1')
+  assert.equal(claimed.value, String(40250n - 416n))
+  assert.equal(String(BigInt(claimed.value) - 3n), h2.q.ticket.amountOut, 'hold htlc-2 ticket matches actual received atoms exactly')
+
+  // htlc-1 (no htlc-2 offered): deducts the 200-atom operator receive fee -> 39,631 net X.
+  const h1 = await runCase([])
+  assert.equal(h1.q.ticket.amountIn, '20125')
+  assert.equal(h1.q.ticket.amountOut, String(40250n - 200n - 416n - 3n))
+  assert.deepEqual(h1.q.ticket.fees, [{ asset: 'BTC', atoms: '125' }, { asset: X, atoms: '619' }])
 })

@@ -4,6 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createEngine, tradeStateWord, USER_WORDS } from './user-trade.js'
+import { makeSiteOrders } from './site-orders.js'
 import { needSeconds, lockMinTimeout, lockFits, operatorLocks, MAKER_LOCK_MS, LOCK_WAIT_MS, LOCK_SPARE_SECONDS } from './user-trade-btc.js'
 
 const X = 'aa'.repeat(32)
@@ -57,7 +58,7 @@ function standIn () {
           const l = s.locks.find((x) => x.hash === a.hash)
           l.preimage = a.preimage; s.lockPosted = a.preimage
           if (s.claimFails) throw new Error('the operator does not answer')
-          l.state = 'claimed'; l.claimed_into = ['lk1']; s.coins.push({ leaf_id: 'lk1', asset: X, value: s.claimed, state: 'live' })
+          l.state = 'claimed'; l.claimed_into = ['lk1']; s.coins.push({ leaf_id: 'lk1', asset: X, value: s.lockClaimed ?? s.claimed, state: 'live' })
           return { payment_hash: a.hash, state: 'claimed' }
         }
         case 'locks': return s.locks
@@ -367,4 +368,106 @@ test('buying with BTC through the operator: a failed payment asks nothing of the
   const r = await eng.advance(eng.records()[0])
   assert.notEqual(r.leg, 'htlc-2'); assert.equal(r.state, 'returned'); assert.equal(s.payTried, 1)
   assert.ok(!s.calls.includes('lock_paid') && !s.calls.includes('lock_unpaid'))
+})
+
+test('buying with BTC on htlc-2: ticket omits operator receive fee and matches actual claimed-and-settled atoms; htlc-1 keeps receive fee', async () => {
+  // Direct maker lock (htlc-2): gross 100,000 - claim_margins 416 = 99,584 claimed; minus settle fee 3 = 99,581 net.
+  const s = standIn()
+  s.makerSats = 50000n
+  s.lockClaimed = String(100000n - 416n)
+  let t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc: s.btc, now: () => t })
+  const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '50000' })
+  assert.ok(q.ok, q.why)
+  assert.equal(q.ticket.amountIn, '50000')
+  assert.equal(q.ticket.amountOut, String(100000n - 416n - 3n), 'htlc-2 ticket excludes the 200-atom operator receive fee')
+  assert.deepEqual(q.ticket.fees, [{ asset: X, atoms: '419' }], 'fees are claim_margins (416) + settle_fee (3)')
+
+  // Confirm, lock, pay, claim, and settle: actual received atoms match ticket.amountOut to the exact atom.
+  await eng.confirm(q.choice, q.ticket)
+  s.locks[0].state = 'held'; s.lockFinal = true
+  await eng.advance(eng.records()[0])
+  await eng.advance(eng.records()[0])
+  const claimedCoin = s.coins.find((c) => c.leaf_id === 'lk1')
+  assert.equal(claimedCoin.value, '99584')
+  const actualNetAfterSettle = BigInt(claimedCoin.value) - 3n
+  assert.equal(String(actualNetAfterSettle), q.ticket.amountOut, 'ticket amountOut matches actual htlc-2 received atoms exactly')
+  s.parts.forEach((p) => { p.state = 'released'; p.new_leaves = [{ state: 'live' }] })
+  const settled = await eng.advance(eng.records()[0])
+  assert.equal(settled.state, 'settled')
+
+  // Fallback to htlc-1 (maker omits htlc-2, operator lacks htlc-2, instant room too small, or timeout past max):
+  // ticket MUST keep the 200-atom operator receive fee deduction.
+  for (const [label, mutate] of [
+    ['maker omits htlc-2', (x) => { x.makerLocks = [] }],
+    ['operator omits htlc-2', (x) => { x.info.server_info.templates.list = ['htlc-1'] }],
+    ['instant room too small', (x) => { x.places = { instant_limit: { room: '10' } } }],
+    ['lock timeout exceeds operator max', (x) => { x.info.server_info.locks.max_seconds = 100 }],
+  ]) {
+    const sf = standIn(); mutate(sf)
+    sf.makerSats = 50000n
+    const ef = createEngine({ leaves: sf.lib, fetchJson: sf.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: sf.store, btc: sf.btc, now: () => t, refAtoms: () => 100000n })
+    const qf = await ef.quote({ payAsset: 'BTC', receiveAsset: X, amount: '50000' })
+    assert.ok(qf.ok, `${label}: ${qf.why}`)
+    assert.equal(qf.ticket.amountOut, String(100000n - 200n - 416n - 3n), `${label}: keeps htlc-1 receive fee deduction`)
+    assert.deepEqual(qf.ticket.fees, [{ asset: X, atoms: '619' }], `${label}: includes 200 receive fee + 416 margins + 3 settle`)
+  }
+})
+
+test('buying with BTC by receive amount on htlc-2 vs htlc-1: site-orders buy and estimate+quote match exact htlc-2 atoms', async () => {
+  const t = 1_000_000
+  const setup = (makerLocks) => {
+    const s = standIn()
+    s.makerLocks = makerLocks
+    s.btc.decode = async () => ({ sats: s.lastWant, payment_hash: H, expires_at: 4e9, min_final_cltv: 18 })
+    const origFetch = s.fetchJson
+    s.fetchJson = async (url, init) => {
+      const r = await origFetch(url, init)
+      if (url.endsWith('/v1/btc/firm')) s.lastWant = BigInt(r.want)
+      return r
+    }
+    const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc: s.btc, now: () => t })
+    const orders = makeSiteOrders({ engine: eng, leaves: s.lib, store: s.store, assetMeta: () => ({ ticker: 'USDX', precision: 8 }), fmtAtoms: (a) => String(a), now: () => t })
+    return { s, eng, orders }
+  }
+
+  // Buy-by-receive-amount via estimate + quote (composer receive-side flow).
+  const a = setup(['htlc-2'])
+  const est = await a.eng.estimate({ payAsset: 'BTC', receiveAsset: X, receive: '100000' })
+  assert.ok(est.ok)
+  assert.equal(est.pay, '50000')
+  const qa = await a.eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: est.pay })
+  assert.ok(qa.ok)
+  assert.equal(qa.ticket.amountOut, String(100000n - 416n - 3n))
+
+  // Buy-by-receive-amount via site-orders limit-buy probe scaling (htlc-2 vs htlc-1).
+  const b2 = setup(['htlc-2'])
+  const b1 = setup([])
+  const d2 = await b2.orders.quote({ type: 'limit', base: X, quote: 'BTC', side: 'buy', amount: '50000', price: '100000000' }, 'https://sequentiatestnet.com/dex/')
+  const d1 = await b1.orders.quote({ type: 'limit', base: X, quote: 'BTC', side: 'buy', amount: '50000', price: '100000000' }, 'https://sequentiatestnet.com/dex/')
+  const pay2 = BigInt(d2.display.rows.find(([k]) => k === USER_WORDS.amountIn)[1].split(' ')[0])
+  const pay1 = BigInt(d1.display.rows.find(([k]) => k === USER_WORDS.amountIn)[1].split(' ')[0])
+  const out2 = BigInt(d2.display.rows.find(([k]) => k === USER_WORDS.amountOut)[1].split(' ')[0])
+  const out1 = BigInt(d1.display.rows.find(([k]) => k === USER_WORDS.amountOut)[1].split(' ')[0])
+  assert.ok(pay2 < pay1, `htlc-2 buy-by-receive needs fewer sats (${pay2}) than htlc-1 (${pay1}) for the same target receive`)
+  assert.equal(out2, pay2 * 2n - 416n - 3n, 'htlc-2 receive matches gross - claim_margins - settle_fee')
+  assert.equal(out1, pay1 * 2n - 200n - 416n - 3n, 'htlc-1 receive matches gross - receive_fee - claim_margins - settle_fee')
+})
+
+test('buying with BTC priced as htlc-2 lapses cleanly at confirm if instant room shrinks before lock_request', async () => {
+  const s = standIn()
+  s.makerSats = 50000n
+  let t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted: admitted('BTC', X), store: s.store, btc: s.btc, now: () => t, refAtoms: () => 100000n })
+  const q = await eng.quote({ payAsset: 'BTC', receiveAsset: X, amount: '50000' })
+  assert.ok(q.ok)
+  assert.equal(q.ticket.amountOut, String(100000n - 416n - 3n))
+  // Instant room shrinks before confirm so htlc-2 can no longer be requested.
+  s.places = { instant_limit: { room: '10' } }
+  await assert.rejects(() => eng.confirm(q.choice, q.ticket), (e) => e && e.code === 'lapsed')
+  assert.equal(eng.records().length, 0, 'lapsed confirm leaves no trade record')
+  assert.equal(s.btcPaid.length, 0, 'no BTC paid')
+  assert.ok(!s.calls.includes('lightning_receive'), 'never allocates an operator receive before htlc-2 lapse check')
+  assert.ok(!s.posts.some(([p]) => p === 'lock'), 'never asks maker to lock under unshown htlc-1 fee')
+  assert.ok(s.posts.some(([p]) => p === 'release'), 'releases the maker offer')
 })
