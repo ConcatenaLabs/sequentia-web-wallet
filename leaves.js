@@ -691,6 +691,12 @@ export class LeafClient {
   cancel (ticket, err) { return this.queue.cancel(ticket, err) }
   hasWaiting (minPrio = PRIORITY_FOREGROUND) { return this.queue.hasWaiting(minPrio) }
   hasActive (minPrio = PRIORITY_FOREGROUND) { return this.queue.hasActive(minPrio) }
+  failAll (err) {
+    this.failed = err
+    for (const p of this.pending.values()) p.no(err)
+    this.pending.clear()
+    this.queue.failAll(err)
+  }
 
   exists (mnemonic) { return this.call('exists', { mnemonic }, { prio: PRIORITY_FOREGROUND }) }
   create (mnemonic, config) { return this.call('create', { mnemonic, config }, { prio: PRIORITY_FOREGROUND }) }
@@ -1113,16 +1119,17 @@ export function mountLeaves (ctx, root, settingsRoot) {
       bgWakeups.add(done)
       if (entry) entry.wake = done
       const rem = reviewing() ? Math.max(10, (S.holdUntil || 0) - now()) : 0
-      if (rem > 0 && !S.asked && !S.busy && !S.queued) {
-        timer = setTimeout(done, Math.min(rem, 5_000))
-        if (timer && typeof timer.unref === 'function') timer.unref()
-      }
+      // Bounded fallback timer guarantees a paused background loop always re-checks
+      // priority/state and can never hang permanently.
+      const fallbackMs = (rem > 0 && !S.asked && !S.fgDepth) ? Math.min(rem, 5_000) : 5_000
+      timer = setTimeout(done, fallbackMs)
+      if (timer && typeof timer.unref === 'function') timer.unref()
     })
   }
   function inferPrio (command) {
-    if (command === 'restore_history') return PRIORITY_IDLE
+    if (command === 'restore_history' || command === 'deposits') return PRIORITY_IDLE
     if (S.fgDepth > 0 || S.asked > 0 || S.starting) return PRIORITY_FOREGROUND
-    if (command === 'deposits' || command === 'watch_bond') return PRIORITY_IDLE
+    if (command === 'watch_bond') return PRIORITY_IDLE
     return PRIORITY_BACKGROUND
   }
   let _nextRunOpts = null
@@ -1130,6 +1137,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
     _nextRunOpts = extra ? { ...extra, prio } : { prio }
     return run(command, args)
   }
+  const runBg = (command, args) => runAt(PRIORITY_BACKGROUND, command, args)
+  const noteMutation = () => { S.mutationEpoch = (S.mutationEpoch || 0) + 1 }
 
   // One foreground action at a time: a click while another runs waits for it rather than being lost.
   // What the action changed is read again before it answers; with `answerFirst` (a payment a person
@@ -1144,6 +1153,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     try {
       const v = await f()
       S.last = { what, value: v }
+      if (!COMPOSER_READS.has(String(what))) noteMutation()
       return v
     } catch (e) {
       S.error = { what, e }
@@ -1158,7 +1168,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
         if (r && r.at >= t0 && r.waited > 10000) log(`[leaves] ${what} waited ${r.waited} ms behind another library command (its own ${r.command} took ${r.own} ms)`)
         else log(`[leaves] ${what} held the wallet ${now() - t0} ms`)
       }
-      if (answerFirst) reloadAfter()
+      if (answerFirst) reloadAfter(0, { prio: PRIORITY_NORMAL })
       else { try { await reload(); S.reloadError = null } catch (e) { S.reloadError = e } }
       S.fgDepth = Math.max(0, (S.fgDepth || 1) - 1)
       S.busy = false
@@ -1170,15 +1180,33 @@ export function mountLeaves (ctx, root, settingsRoot) {
 
   // The wallet read again after an action, once nothing else runs: a command asked meanwhile (the
   // next step of what a person asked) goes first, and the read waits for the next free moment.
-  function reloadAfter (ms = 0) {
+  // A foreground post-payment read (`prio >= PRIORITY_NORMAL`) is never held back by background
+  // upkeep (`S.bgBusy`), so balances update promptly even while a background sync is paused.
+  function reloadAfter (ms = 0, { prio = PRIORITY_BACKGROUND } = {}) {
     if (S.stopped) return
     S.reloadDue = true
+    S.reloadPrio = Math.max(S.reloadPrio || PRIORITY_BACKGROUND, prio)
     clearTimeout(S.reloadTimer)
     S.reloadTimer = setTimeout(async () => {
-      if (!S.reloadDue || !S.open) return
-      if (S.busy || S.bgBusy || S.queued || S.asked || reviewing()) { reloadAfter(200); return }
-      S.bgBusy = true
-      try { await reload({ yieldTo: foregroundWaiting, prio: PRIORITY_BACKGROUND }); S.reloadError = null } catch (e) { S.reloadError = e } finally { S.bgBusy = false; render() }
+      if (!S.reloadDue || !S.open || S.stopped) return
+      const wantPrio = S.reloadPrio || PRIORITY_BACKGROUND
+      const prompt = wantPrio >= PRIORITY_NORMAL
+      if (prompt) {
+        if (S.busy || S.queued || S.asked) { reloadAfter(50, { prio: wantPrio }); return }
+      } else if (S.busy || S.bgBusy || S.queued || S.asked || reviewing()) {
+        reloadAfter(200, { prio: wantPrio })
+        return
+      }
+      S.reloadPrio = PRIORITY_BACKGROUND
+      const ownBg = !prompt
+      if (ownBg) S.bgBusy = true
+      try {
+        await reload({ yieldTo: foregroundWaiting, prio: wantPrio })
+        S.reloadError = null
+      } catch (e) { S.reloadError = e } finally {
+        if (ownBg) S.bgBusy = false
+        render()
+      }
     }, ms)
     if (S.reloadTimer && typeof S.reloadTimer.unref === 'function') S.reloadTimer.unref()
   }
@@ -1216,7 +1244,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
       if (cur.catchUp >= wantCatchUp && cur.deposits >= wantDeposits) return await cur.promise
       if (cur.catchUp >= wantCatchUp && !cur.deposits && wantDeposits) {
         const res = await cur.promise
-        if (!S.stopped) await runDeposits({}, { prio: prio >= PRIORITY_FOREGROUND ? prio : PRIORITY_IDLE })
+        const depPrio = prio > PRIORITY_BACKGROUND ? prio : PRIORITY_IDLE
+        if (!S.stopped) await runDeposits({}, { prio: depPrio })
         return res
       }
       try { await cur.promise } catch {}
@@ -1260,7 +1289,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
     }
     const entry = { prio, ticket: null, wake: null, promise: null }
     const p = entry.promise = (async () => {
-      return await runSliced({
+      const collected = []
+      let sawList = false
+      const last = await runSliced({
         baseArgs,
         budgetMs: DEPOSITS_SLICE_MS,
         maxSlices: DEPOSITS_MAX_SLICES,
@@ -1269,9 +1300,22 @@ export function mountLeaves (ctx, root, settingsRoot) {
         waitResume: () => waitBackgroundIdle(entry),
         isStopped: () => !!S.stopped,
         onTicket: (t) => { entry.ticket = t },
+        onSlice: (answer) => {
+          if (answer && Array.isArray(answer.deposits)) {
+            sawList = true
+            collected.push(...answer.deposits)
+          } else if (Array.isArray(answer)) {
+            sawList = true
+            collected.push(...answer)
+          }
+        },
         sliceLimitError: 'wallet deposits exceeded the maximum number of slices',
         step: (sliceArgs, { prio: slicePrio, ticket }) => runAt(slicePrio, 'deposits', sliceArgs, { rawSlice: true, ticket }),
       })
+      if (sawList && last && typeof last === 'object' && !Array.isArray(last) && Array.isArray(last.deposits)) {
+        return { ...last, deposits: collected }
+      }
+      return last
     })()
     S.activeDeposits = entry
     try { return await p } finally {
@@ -1338,38 +1382,48 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // What the wallet holds, read again: commands that only read, one after another, each answering
   // from the look at the chain the first made (shared_view), so the whole read costs the node one
   // request rather than one a command. With `yieldTo`, a read stops between two commands when it
-  // says so (someone asked the wallet for something), and is read again after (reloadAfter).
+  // says so (someone asked the wallet for something) or if a foreground mutation invalidated the
+  // in-flight view, discarding any partial pre-mutation snapshot rather than committing stale
+  // balance beside older coins, and scheduling a fresh read once idle (`reloadAfter`).
   async function reload ({ yieldTo = null, prio = null } = {}) {
     if (!S.open || S.stopped) return
     const t = now()
+    const epoch = S.mutationEpoch || 0
     S.reloadDue = false
     const readPrio = prio != null ? prio : (S.fgDepth > 0 || S.asked > 0 || S.starting ? PRIORITY_FOREGROUND : PRIORITY_BACKGROUND)
     const read = (cmd) => runAt(readPrio, cmd, { shared_view: true })
-    const gaveWay = () => { if (yieldTo && yieldTo()) { reloadAfter(200); return true } return false }
+    const retryPrio = readPrio >= PRIORITY_NORMAL ? PRIORITY_NORMAL : PRIORITY_BACKGROUND
+    const stale = () => readPrio < PRIORITY_FOREGROUND && (S.mutationEpoch || 0) !== epoch
+    const gaveWay = () => {
+      if (S.stopped) return true
+      if (stale() || (yieldTo && yieldTo())) { reloadAfter(200, { prio: retryPrio }); return true }
+      return false
+    }
     const b = await read('balance')
-    if (S.stopped) return
+    if (gaveWay()) return
     // Where each coin stands (the library's `coin_places`), read with the balance in default mode,
     // so the figure leaves out what is arriving from the same reading. A library without it leaves
     // the figure as the balance says.
     let pl = null
+    let claimFrom = S.claimFrom
     if (!dev()) {
       try { pl = await read('coin_places') } catch {}
+      if (gaveWay()) return
       // When each coin coming home from a dead trade can be claimed (the library's swaps'
       // `return`, a trade of this page's or not: a restore, a fill), for its line's hours.
-      if (!gaveWay()) { try { S.claimFrom = returnClaims(await read('swaps')) } catch {} }
+      try { claimFrom = returnClaims(await read('swaps')) } catch {}
+      if (gaveWay()) return
     }
+    const c = await read('coins'); if (gaveWay()) return
+    const p = await read('participations'); if (gaveWay()) return
+    const s = await read('schedule'); if (gaveWay()) return
+    const r = await read('refusals'); if (gaveWay()) return
     S.balance = b
     S.places = pl
+    if (!dev()) S.claimFrom = claimFrom
     historySoon()
     try { ctx.store.setItem(tagged(BALANCE_KEY, tag()), JSON.stringify(b)) } catch {}
     try { ctx.store.setItem(tagged(PLACES_KEY, tag()), JSON.stringify(pl)) } catch {}
-    if (ctx.onChange) try { ctx.onChange() } catch {}
-    if (gaveWay() || S.stopped) return
-    const c = await read('coins'); if (gaveWay() || S.stopped) return
-    const p = await read('participations'); if (gaveWay() || S.stopped) return
-    const s = await read('schedule'); if (gaveWay() || S.stopped) return
-    const r = await read('refusals')
-    if (S.stopped) return
     const seen = new Set((c || []).filter(liveReceived).map(c => c.leaf_id))
     const arrived = S.seenLiveReceived != null && [...seen].some(id => !S.seenLiveReceived.has(id))
     S.seenLiveReceived = seen
@@ -1378,14 +1432,18 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (arrived) upkeepSoon(0)
     if (S.catchUp) { const h = catchUpHeld(S.catchUp, S.coins, now()); setCatchUp(h.wait); caughtIn(h.arrived) }
     readSchedule(s, t)
-    if (gaveWay() || S.stopped) return
+    if (ctx.onChange) try { ctx.onChange() } catch {}
+    if (gaveWay()) return
     // The channels, as the wallet holds them (asking nothing). When those a payer can pay
     // change, the page's receive code is made again, to name them.
     const was = JSON.stringify(payableChannels(S.channels))
-    try { S.channels = (await read('channels')) || [] } catch { S.channels = [] }
+    let ch = null
+    try { ch = (await read('channels')) || [] } catch { ch = [] }
+    if (gaveWay()) return
+    S.channels = ch
     if (JSON.stringify(payableChannels(S.channels)) !== was) emit('channelsChanged', { channels: payableChannels(S.channels) })
     // The plans are shown in developer mode only; reading them asks nothing of the operator.
-    if (dev() && !gaveWay() && !S.stopped) { try { const pl = await read('plans'); S.plans = (pl && pl.plans) || [] } catch { S.plans = null } }
+    if (dev() && !gaveWay()) { try { const plans = await read('plans'); if (!gaveWay()) S.plans = (plans && plans.plans) || [] } catch { S.plans = null } }
     if (ctx.onChange) try { ctx.onChange() } catch {}
   }
 
@@ -1726,21 +1784,23 @@ export function mountLeaves (ctx, root, settingsRoot) {
       }
       const free = now() + 10_000
       while (S.busy && now() < free) await sleep(50)
-      if (S.busy) { reloadAfter(); return true }
+      if (S.busy) { reloadAfter(0, { prio: PRIORITY_NORMAL }); return true }
       S.busy = true
       try {
         S.balance = await run('balance')
         try { ctx.store.setItem(tagged(BALANCE_KEY, tag()), JSON.stringify(S.balance)) } catch {}
         if (ctx.onChange) try { ctx.onChange() } catch {}
       } catch {} finally { S.busy = false }
-      reloadAfter()
+      reloadAfter(0, { prio: PRIORITY_NORMAL })
       return true
     })
   }
 
   async function openSync () {
     S.openSyncDue = false
-    S.bgBusy = true; render()
+    const ownBg = !S.bgBusy
+    if (ownBg) S.bgBusy = true
+    render()
     const tSync = now()
     try {
       const v = await runAt(PRIORITY_BACKGROUND, 'sync')
@@ -1749,7 +1809,8 @@ export function mountLeaves (ctx, root, settingsRoot) {
     } catch (e) { S.lastSync = { at: now(), error: e, auto: true, why: 'open' } }
     if (!S.stopped) { try { await reload({ yieldTo: foregroundWaiting, prio: PRIORITY_BACKGROUND }); S.reloadError = null } catch (e) { S.reloadError = e } }
     // What the wallet holds is on the page now; its own upkeep comes after.
-    S.bgBusy = false; render()
+    if (ownBg) S.bgBusy = false
+    render()
     if (!S.stopped && S.balance && S.balance.history && S.balance.history.loading) historySoon(HISTORY_GAP_MS)
   }
 
@@ -1881,14 +1942,14 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // person asked (a trade's quote asks the library several times, with the network between).
     if (!dev() && pinned()) { const quiet = Math.min(now() - (S.lastAsked || 0), now() - (S.openedAt || 0)); if (quiet < MAILBOX_QUIET_MS) { S.upkeepLater = true; upkeepSoon(MAILBOX_QUIET_MS - quiet + 500); return } }
     S.upkeepLater = false
+    S.bgBusy = true; render()
+    try {
     if (S.depositsOwed && !S.depositsRunning) {
       S.depositsRunning = true
       try { await run('deposits'); S.depositsOwed = false } catch (e) { log('[leaves] deposits after restore: ' + e.message); upkeepSoon(30_000) } finally { S.depositsRunning = false }
     }
     if (S.openSyncDue) await openSync()
     if (S.asked) { S.upkeepLater = true; return }
-    S.bgBusy = true; render()
-    try {
       if (careDue(S.careAt, now(), careEvery)) await careIfDue()
       else if (S.bondLater) await bondIfIdle()
       await boardArrivals()
@@ -1945,7 +2006,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     let received = true
     if (!S.settleNow) {
       let v
-      try { v = await run('refresh_needed', refreshNeededArgs(S.lastAsked, S.openedAt, now())) } catch (e) {
+      try { v = await runBg('refresh_needed', refreshNeededArgs(S.lastAsked, S.openedAt, now())) } catch (e) {
         // A library without the rule: refreshed as before, on the pace alone.
         if (!/no command|unknown command/i.test(String((e && e.message) || ''))) { log('[leaves] refresh_needed: ' + (e && e.message)); return }
         v = { needed: true, reasons: [{ rule: 'pace' }] }
@@ -1966,10 +2027,10 @@ export function mountLeaves (ctx, root, settingsRoot) {
     S.settleNow = false
     if (received) try {
       S.refreshedAt = now()
-      const v = await run('refresh_received', only ? { leaves: only } : {})
+      const v = await runBg('refresh_received', only ? { leaves: only } : {})
       S.lastRefresh = { at: now(), value: v }
       const n = ((v && v.refreshed) || []).length
-      if (n) { log(`[leaves] ${n} coin(s) received out of round given up in the next round`); await reload() }
+      if (n) { log(`[leaves] ${n} coin(s) received out of round given up in the next round`); await reload({ yieldTo: foregroundWaiting, prio: PRIORITY_BACKGROUND }) }
       for (const l of (v && v.left) || []) log(`[leaves] a received coin left as it is: ${l.why}`)
     } catch (e) { S.lastRefresh = { at: now(), error: e }; log('[leaves] refreshing what was received: ' + (e && e.message)) }
     // Coins too deep for a part of them to be traded (the rule `shape`): through the next round,
@@ -1977,9 +2038,9 @@ export function mountLeaves (ctx, root, settingsRoot) {
     // trades from them go at once. Never while the person asks anything.
     if (shape && !S.asked) {
       try {
-        const v = await run('settle_first', shape)
+        const v = await runBg('settle_first', shape)
         const n = ((v && v.settling) || []).length
-        if (n) { log(`[leaves] ${n} coin(s) too deep to trade part of given up in the next round`); await reload() }
+        if (n) { log(`[leaves] ${n} coin(s) too deep to trade part of given up in the next round`); await reload({ yieldTo: foregroundWaiting, prio: PRIORITY_BACKGROUND }) }
       } catch (e) { log('[leaves] settling coins too deep to trade part of: ' + (e && e.message)) }
     }
   }
@@ -2008,12 +2069,14 @@ export function mountLeaves (ctx, root, settingsRoot) {
   async function boardArrivals () {
     if (S.stopped || !S.open || dev() || !pinned() || S.asked) return
     try { if (ctx.onchainQuiet && ctx.onchainQuiet()) { upkeepSoon(30_000); return } } catch {}
-    await coverReceiveKeys()
+    await coverReceiveKeys({ prio: PRIORITY_BACKGROUND })
     const refused = S.boardRefused || (S.boardRefused = new Map())
-    try { S.balance = await run('balance') } catch (e) { log('[leaves] balance before boarding: ' + (e && e.message)); return }
-    log('[leaves] on the chain: ' + JSON.stringify((S.balance && S.balance.sequentia_onchain) || {}))
+    let bal
+    try { bal = await runBg('balance') } catch (e) { log('[leaves] balance before boarding: ' + (e && e.message)); return }
+    if (!S.asked && !S.fgDepth) S.balance = bal
+    log('[leaves] on the chain: ' + JSON.stringify((bal && bal.sequentia_onchain) || {}))
     let boarded = false
-    for (const c0 of boardCandidates(S.balance, S.info)) {
+    for (const c0 of boardCandidates(bal, S.info)) {
       if (S.asked) { S.upkeepLater = true; break }
       // The page's limit on what the wallet holds in the tree (ark-limits.js): the rest of the
       // coins stay on the chain.
@@ -2023,7 +2086,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       // The same coins the library refused to board are not asked again until they change.
       if (refused.get(c.asset) === String(c.onchain)) continue
       try {
-        const v = await boardAll(run, c)
+        const v = await boardAll(runBg, c)
         if (v) {
           boarded = true; S.lastBoard = { at: now(), asset: c.asset, value: v }
           noteMove(c.asset, v)
@@ -2037,7 +2100,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       } catch (e) { refused.set(c.asset, String(c.onchain)); S.lastBoard = { at: now(), asset: c.asset, error: e }; log(`[leaves] board of ${c.asset.slice(0, 8)} refused: ${e && e.message}`) }
     }
     if (boarded) {
-      try { await reload() } catch {}
+      try { await reload({ yieldTo: foregroundWaiting, prio: PRIORITY_BACKGROUND }) } catch {}
       // The page's own reading of the chain still counts the coins the board spent: it reads again.
       if (ctx.onBoarded) try { ctx.onBoarded() } catch {}
     }
@@ -2070,7 +2133,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     state: S, run: (cmd, args) => runAt((S.asked > 0 || S.fgDepth > 0) ? PRIORITY_FOREGROUND : PRIORITY_NORMAL, cmd, args),
     store: ctx.store, tag, now, sleep, log, dev,
     onchainQuiet: ctx.onchainQuiet, boardRoom: ctx.boardRoom,
-    coverReceiveKeys, keepBoard, asking, roundWait, waitSettled, waitReleased,
+    coverReceiveKeys: () => coverReceiveKeys({ prio: PRIORITY_NORMAL }), keepBoard, asking, roundWait, waitSettled, waitReleased,
     reload, emit, onBoarded: ctx.onBoarded, onChange: render, upkeepSoon,
   })
   const { movesKept, noteMove, movesSince, movedFees, bringIn, releaseFor } = bringHost
@@ -2084,7 +2147,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // (`address`, each the next key) until its window covers every key this page has handed out,
   // once per key, remembered per wallet. -> how many keys it was handed now.
   const WINDOW_KEY = 'swk.leaves.window'
-  async function coverReceiveKeys () {
+  async function coverReceiveKeys ({ prio = PRIORITY_BACKGROUND } = {}) {
     const target = claimScan()
     if (!target) return 0
     let had = 0
@@ -2095,7 +2158,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     let n = 0
     for (let i = had; i < want; i++) {
       if (S.asked) break
-      try { await run('address') } catch (e) { log('[leaves] handing the leaf wallet its keys: ' + (e && e.message)); break }
+      try { await runAt(prio, 'address') } catch (e) { log('[leaves] handing the leaf wallet its keys: ' + (e && e.message)); break }
       n++
       try { ctx.store.setItem(tagged(WINDOW_KEY, tag()), String(i + 1)) } catch {}
     }
@@ -2124,12 +2187,12 @@ export function mountLeaves (ctx, root, settingsRoot) {
   }
   // Default mode keeps no channel: each live channel coin is given up in the next round for a plain
   // coin of the wallet's side, once (a participation already waiting for it is left alone).
-  async function closeChannels () {
+  async function closeChannels (prio = PRIORITY_BACKGROUND) {
     const ids = channelsToClose(S.channels).filter((id) => !(S.coins || []).some((c) => c.leaf_id === id && c.state !== 'live'))
     if (!ids.length) return
     try {
-      const q = await run('quote', { leaves: ids })
-      await run('participate', { leaves: ids, shown: q.coins })
+      const q = await runAt(prio, 'quote', { leaves: ids })
+      await runAt(prio, 'participate', { leaves: ids, shown: q.coins })
       log(`[leaves] closing ${ids.length} channel(s) into coins at the next round`)
     }
     catch (e) { log('[leaves] closing channels: ' + ((e && e.message) || e)) }
@@ -2146,7 +2209,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     try { await run('instant_limit', instantLimitArgs(dev())) } catch (e) { log('[leaves] instant limit: ' + ((e && e.message) || e)) }
     await applyExit(null)
   }
-  async function applyExit (applied) {
+  async function applyExit (applied, prio = null) {
     const si = S.info && S.info.server_info
     // Kept for the wallet and its operator together, and written only from default mode's own
     // operator's answer (the page's pinned one, when it pins one): a developer-mode join to another
@@ -2158,50 +2221,55 @@ export function mountLeaves (ctx, root, settingsRoot) {
     let seen = false; try { seen = !!key && ctx.store.getItem(key) === '1' } catch {}
     const args = exitSwitch(dev(), S.info, applied, seen)
     if (!args) return
-    try { await run('require_checkpoint_exit', args); S.exitApplied = JSON.stringify(args) } catch (e) { log('[leaves] checkpoint exit: ' + ((e && e.message) || e)) }
+    try { await (prio != null ? runAt(prio, 'require_checkpoint_exit', args) : run('require_checkpoint_exit', args)); S.exitApplied = JSON.stringify(args) } catch (e) { log('[leaves] checkpoint exit: ' + ((e && e.message) || e)) }
   }
-  async function infoAgain () {
+  async function infoAgain (prio = PRIORITY_BACKGROUND) {
     try {
-      const v = await run('info')
+      const v = await runAt(prio, 'info')
       if (v && typeof v === 'object') S.info = v
       noteUnreachable(unreachableOf(v, 'info'))
     } catch (e) { log('[leaves] info: ' + ((e && e.message) || e)); return }
-    await applyExit(S.exitApplied ?? null)
+    await applyExit(S.exitApplied ?? null, prio)
   }
   const receiveArgs = () => (dev() ? {} : { channels: false })
-  async function careIfDue () {
-    if (!S.open || !careDue(S.careAt, now(), careEvery)) return
-    if (S.asked) { S.upkeepLater = true; return }
+  async function careIfDue ({ prio = PRIORITY_BACKGROUND } = {}) {
+    if (!S.open || S.careRunning || !careDue(S.careAt, now(), careEvery)) return
+    if (prio <= PRIORITY_BACKGROUND && S.asked) { S.upkeepLater = true; return }
+    S.careRunning = true
     S.careAt = now()
-    await infoAgain()
-    const t0 = now()
     try {
-      const v = await run('care', careArgs(claimScan(), channelsHeld(), noOpen(), dev()))
-      if (!dev()) await closeChannels()
-      log(`[leaves] care: ${now() - t0} ms`)
-      S.lastCare = { at: now(), value: v }
-      const sum = careSummary(v)
-      const ch = (v && v.channels) || {}
-      const chMoved = ((ch.folded || []).length + (ch.opened || []).filter((o) => o && o.participation).length) > 0
-      if (sum.taken || sum.planned || sum.cancelled || sum.refreshing || chMoved) await reload()
-      for (const c of (v && v.claims) || []) if (c && c.taken_up && !c.error) emit('leafArrived', { leaf_id: c.leaf_id, value: String(c.value ?? ''), kind: 'claim' })
-    } catch (e) { S.lastCare = { at: now(), error: e } }
-    await claimsIfDue(true)
-    await bondIfIdle()
+      await infoAgain(prio)
+      const t0 = now()
+      try {
+        const v = await runAt(prio, 'care', careArgs(claimScan(), channelsHeld(), noOpen(), dev()))
+        if (!dev()) await closeChannels(prio)
+        log(`[leaves] care: ${now() - t0} ms`)
+        S.lastCare = { at: now(), value: v }
+        const sum = careSummary(v)
+        const ch = (v && v.channels) || {}
+        const chMoved = ((ch.folded || []).length + (ch.opened || []).filter((o) => o && o.participation).length) > 0
+        if (sum.taken || sum.planned || sum.cancelled || sum.refreshing || chMoved) {
+          await reload(prio <= PRIORITY_BACKGROUND ? { yieldTo: foregroundWaiting, prio } : { prio })
+        }
+        for (const c of (v && v.claims) || []) if (c && c.taken_up && !c.error) emit('leafArrived', { leaf_id: c.leaf_id, value: String(c.value ?? ''), kind: 'claim' })
+      } catch (e) { S.lastCare = { at: now(), error: e } }
+      await claimsIfDue(true, { prio })
+      await bondIfIdle({ prio: prio >= PRIORITY_FOREGROUND ? PRIORITY_FOREGROUND : PRIORITY_IDLE })
+    } finally { S.careRunning = false }
   }
 
   // What vests later (default-arca.js vestingLots): the library's `claims`, read at most every
   // CLAIMS_EVERY_MS and after each care, in either mode, and kept for the wallet, so the figure
   // shows it from the last reading while the wallet opens, syncs or is offline. A claim whose
   // date has passed and that care has not taken up yet has care run at its next chance.
-  async function claimsIfDue (force = false) {
+  async function claimsIfDue (force = false, { prio = PRIORITY_BACKGROUND } = {}) {
     if (!S.open) return
     if (!force && S.claimsAt != null && now() - S.claimsAt < claimsEvery) return
-    if (S.asked) { S.upkeepLater = true; return }
+    if (prio <= PRIORITY_BACKGROUND && S.asked) { S.upkeepLater = true; return }
     S.claimsAt = now()
     try {
       const scan = claimScan()
-      const v = await run('claims', scan ? { scan } : {})
+      const v = await runAt(prio, 'claims', scan ? { scan } : {})
       const lots = vestingLots(v)
       const was = JSON.stringify(vestingKept())
       S.vesting = { tag: tag(), lots }
@@ -2222,27 +2290,33 @@ export function mountLeaves (ctx, root, settingsRoot) {
   }
 
   // The bond's watch, unless a person is waiting: then once they are not.
-  async function bondIfIdle () {
-    if (S.asked) { S.bondLater = true; S.upkeepLater = true; return }
+  async function bondIfIdle ({ prio = PRIORITY_IDLE } = {}) {
+    if (prio <= PRIORITY_BACKGROUND && S.asked) { S.bondLater = true; S.upkeepLater = true; return }
     S.bondLater = false
-    await watchBond()
+    await watchBond({ prio })
   }
 
   // The operator's bond, at care's pace, in either mode: read (a bond seen bonded is
   // required from then on, so a wallet that saw one refuses to receive once it is gone or
   // in notice), and watched: the wallet's evidence against the chain and the mempool, and
   // a slash sent should the operator key have signed twice under one salt.
-  async function watchBond () {
+  async function watchBond ({ prio = PRIORITY_IDLE } = {}) {
+    if (S.bondRunning) return
+    S.bondRunning = true
     const t0 = now()
-    try { S.bond = await run('bond') } catch (e) { S.bond = { error: e } }
-    if (!dev() && pinned()) {
-      const quiet = Math.min(now() - (S.lastAsked || 0), now() - (S.openedAt || 0))
-      if (S.watchedAt != null && now() - S.watchedAt < BOND_WATCH_EVERY_MS) return
-      if (quiet < BOND_QUIET_MS) { S.bondLater = true; upkeepSoon(BOND_QUIET_MS - quiet + 1000); return }
-    }
-    S.watchedAt = now()
-    try { S.lastWatch = { at: now(), value: await run('watch_bond', {}) } } catch (e) { S.lastWatch = { at: now(), error: e } }
-    log(`[leaves] bond read and watched: ${now() - t0} ms`)
+    const readPrio = prio >= PRIORITY_FOREGROUND ? PRIORITY_FOREGROUND : PRIORITY_BACKGROUND
+    try {
+      try { S.bond = await runAt(readPrio, 'bond') } catch (e) { S.bond = { error: e } }
+      if (!dev() && pinned()) {
+        const quiet = Math.min(now() - (S.lastAsked || 0), now() - (S.openedAt || 0))
+        if (S.watchedAt != null && now() - S.watchedAt < BOND_WATCH_EVERY_MS) return
+        if (quiet < BOND_QUIET_MS) { S.bondLater = true; upkeepSoon(BOND_QUIET_MS - quiet + 1000); return }
+      }
+      if (prio <= PRIORITY_BACKGROUND && S.asked) { S.bondLater = true; S.upkeepLater = true; return }
+      S.watchedAt = now()
+      try { S.lastWatch = { at: now(), value: await runAt(prio, 'watch_bond', {}) } } catch (e) { S.lastWatch = { at: now(), error: e } }
+      log(`[leaves] bond read and watched: ${now() - t0} ms`)
+    } finally { S.bondRunning = false }
   }
 
   // ---- the schedule: sync by itself while the page is open ----
@@ -2385,7 +2459,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
             const v = await runAt(PRIORITY_FOREGROUND, 'sync')
             S.heldFor = null
             S.lastSync = { at: now(), value: v, auto: false }
-            await careIfDue()
+            await careIfDue({ prio: PRIORITY_FOREGROUND })
             return v
           } catch (e) { S.lastSync = { at: now(), error: e, auto: false }; throw e }
         })
@@ -2396,7 +2470,10 @@ export function mountLeaves (ctx, root, settingsRoot) {
           S.lastSync = { at: now(), value: v, auto: false }
           S.last = { what: 'sync', value: v }
           if (!S.stopped) { try { await reload({ yieldTo: foregroundWaiting, prio: PRIORITY_BACKGROUND }); S.reloadError = null } catch (e) { S.reloadError = e } }
-          if (!S.stopped && !S.asked) await careIfDue()
+          if (!S.stopped && !S.asked && !S.bgBusy && !S.careRunning) {
+            S.bgBusy = true
+            try { await careIfDue() } finally { S.bgBusy = false }
+          }
         } catch (e) { S.lastSync = { at: now(), error: e, auto: false }; S.error = { what: 'sync', e } }
         render()
       }
@@ -2947,7 +3024,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     const r = el('div', 'row'); r.style.marginTop = '10px'
     const lookC = button('Look up claims', async () => { try { const scan = claimScan(); S.claims = await act('claims', () => run('claims', scan ? { scan } : {})) } catch {} }, 'ghost'); lookC.id = 'btnLeafClaims'
     const lookD = button('Distributions paid from here', async () => { try { S.distributions = await act('distributions', () => run('distributions')) } catch {} }, 'ghost')
-    const now1 = button('Run now', async () => { S.careAt = null; try { await act('care', () => careIfDue()) } catch {} }, 'ghost'); now1.id = 'btnLeafCare'
+    const now1 = button('Run now', async () => { S.careAt = null; try { await act('care', () => careIfDue({ prio: PRIORITY_FOREGROUND })) } catch {} }, 'ghost'); now1.id = 'btnLeafCare'
     for (const b of [now1, lookC, lookD]) { b.disabled = S.busy; r.appendChild(b) }
     c.appendChild(r)
     if (Array.isArray(S.claims)) {
@@ -3053,7 +3130,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       }
     }
     const r = el('div', 'row'); r.style.marginTop = '10px'
-    const go = button('Watch now', async () => { try { await act('watch_bond', () => watchBond()) } catch {} }, 'ghost'); go.id = 'btnLeafWatchBond'; go.disabled = S.busy
+    const go = button('Watch now', async () => { try { await act('watch_bond', () => watchBond({ prio: PRIORITY_FOREGROUND })) } catch {} }, 'ghost'); go.id = 'btnLeafWatchBond'; go.disabled = S.busy
     r.appendChild(go); c.appendChild(r)
     root.appendChild(c)
   }
@@ -3334,7 +3411,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   // page may reach, follows it.
   async function changeMode (m) {
     setWalletMode(ctx.store, tag(), m)
-    if (S.open) { await applyLimit(); S.places = null; reloadAfter(0) }
+    if (S.open) { await applyLimit(); S.places = null; reloadAfter(0, { prio: PRIORITY_NORMAL }) }
     if (ctx.onModeChange) try { ctx.onModeChange(m) } catch {}
     if (m === 'developer') { try { await start() } catch (e) { log('[leaves] open: ' + ((e && e.stack) || e)); S.error = { what: 'open', e } } }
     else watchMailbox()
@@ -3449,7 +3526,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       const fail = (e) => { throw dev() ? devRefusal(e) : plainRefusal(e, ctx.assetMeta) }
       if (!S.holds && read) return runAt(PRIORITY_BACKGROUND, cmd, args || {}).catch(fail)
       if (!S.holds && cmd === 'sync') return runAt(PRIORITY_BACKGROUND, 'sync', args || {}).catch(fail)
-      return asking(() => (read ? runAt(PRIORITY_FOREGROUND, cmd, args || {}) : paying(cmd, args || {}))).catch(fail)
+      return asking(() => (read ? runAt(PRIORITY_FOREGROUND, cmd, args || {}) : paying(cmd, args || {}).then((v) => { noteMutation(); return v }))).catch(fail)
     },
     // What of an asset its issuer has frozen for this wallet, in atoms (both modes).
     frozenAtoms: (hex) => frozenAtoms(S.coins, S.balance).get(hex) || 0n,
@@ -3650,7 +3727,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     holdReads: (ms) => { S.holdUntil = ms > 0 ? now() + ms : 0; if (!(ms > 0)) wakeBackground() },
     // The assets the operator serves in the tree.
     servedAssets: () => (((S.info && S.info.server_info && S.info.server_info.assets) || []).map((a) => a && a.asset).filter(Boolean)),
-    stop: () => { S.stopped = true; S.seenLiveReceived = null; S.idleRefreshDeadline = null; clearTimeout(S.idleRefreshTimer); clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer); clearTimeout(S.reloadTimer); wakeBusy(); wakeBackground() },
+    stop: () => { S.stopped = true; S.seenLiveReceived = null; S.idleRefreshDeadline = null; clearTimeout(S.idleRefreshTimer); clearTimeout(S.historyTimer); clearTimeout(S.chanTimer); clearTimeout(S.timer); clearTimeout(S.upkeepTimer); clearTimeout(S.joinTimer); clearTimeout(S.mailTimer); clearTimeout(S.refreshTimer); clearTimeout(S.needTimer); clearTimeout(S.reloadTimer); if (S.client) S.client.failAll(Object.assign(new Error('the wallet is stopped'), { kind: 'stopped' })); wakeBusy(); wakeBackground() },
   }
   render()
   return api

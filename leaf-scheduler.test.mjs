@@ -369,8 +369,7 @@ test('foreground trade ticket, quote, send, and receive preempt a multi-slice ba
     await until(() => w.order.includes('sync'))
 
     // While slice 1 is running, run a multi-step trade ticket inside api.hold() with
-    // a 30 ms network gap between steps, plus a sendQuote and payCode!
-    const t0 = Date.now()
+    // a 30 ms network gap between steps!
     const holdRes = await api.hold(async () => {
       const coins = await api.pay('coins', {})
       await sleep(30) // simulates network fetch to maker/operator between worker commands
@@ -378,18 +377,18 @@ test('foreground trade ticket, quote, send, and receive preempt a multi-slice ba
       const tk = await api.pay('take', { order: 'o1', shown: tq })
       return { coins, tq, tk }
     })
-    const holdMs = Date.now() - t0
     assert.equal(holdRes.tk.filled, true)
 
-    // Measure where the foreground commands ran relative to the 8 sync slices!
+    // Deterministic ordering assertions: foreground preempted mid-sync and zero sync slices
+    // sneaked in during the hold's async gap.
     const firstTakeIdx = w.order.indexOf('take_quote')
     const lastTakeIdx = w.order.indexOf('take')
     const syncsBeforeHold = w.order.slice(0, firstTakeIdx).filter((c) => c === 'sync').length
     const syncsDuringHold = w.order.slice(firstTakeIdx, lastTakeIdx + 1).filter((c) => c === 'sync').length
 
-    assert.ok(syncsBeforeHold <= 2, `foreground preempted after at most 1-2 slices (saw ${syncsBeforeHold})`)
+    assert.ok(syncsBeforeHold >= 1 && syncsBeforeHold <= 2, `foreground preempted after 1-2 slices (saw ${syncsBeforeHold} of 8)`)
     assert.equal(syncsDuringHold, 0, 'zero background sync slices sneaked in during the hold network gap')
-    assert.ok(holdMs < 200, `trade hold finished quickly (${holdMs} ms) instead of waiting behind all 8 slices`)
+    assert.equal(w.completedSyncs, 0, 'foreground trade finished before the 8-slice background sync completed')
 
     // Now let the background sync finish all 8 slices.
     await bgSync
@@ -495,15 +494,17 @@ test('freshly restored wallet completes owed deposits, multi-slice sync, and ful
     // Let upkeep pass the quiet window so deposits + openSync start in background.
     clock += 60_000
     // Trigger upkeep and interleave foreground quotes and sends while deposits, sync, and history run!
-    const waits = []
     await api.hold(async () => {}) // wakes deferred upkeep
     clock += 60_000
+    let preemptedDuringBackground = 0
     for (let i = 0; i < 6; i++) {
       await sleep(20)
-      const t = Date.now()
+      const beforeDone = w.completedDeposits === 0 || w.completedSyncs === 0 || w.historyLeft > 0
       const q = await api.sendQuote('req', 1000n, ASSET)
       assert.equal(q.fee, '10')
-      waits.push(Date.now() - t)
+      if (beforeDone && (w.completedDeposits === 0 || w.completedSyncs === 0 || w.historyLeft > 0)) {
+        preemptedDuringBackground++
+      }
       clock += 25_000
     }
     const paid = await api.payCode('req', 1000n, ASSET)
@@ -518,11 +519,14 @@ test('freshly restored wallet completes owed deposits, multi-slice sync, and ful
     assert.ok(w.depositBudgets.every((b) => b === DEPOSITS_SLICE_MS), 'deposits ran in bounded slices')
     assert.ok(w.syncBudgets.every((b) => b === SYNC_SLICE_MS), 'sync ran in bounded slices')
     assert.ok(w.historyBudgets.every((b) => b === HISTORY_SLICE_MS), 'history ran in bounded slices')
-    assert.ok(Math.max(...waits) < 250, `every foreground quote ran within single-slice latency: ${waits.join(', ')} ms`)
+    assert.ok(preemptedDuringBackground >= 1, 'foreground quotes ran ahead of unfinished background passes')
+    const firstQuoteIdx = w.order.indexOf('send_quote')
+    const lastHistoryIdx = w.order.lastIndexOf('restore_history')
+    assert.ok(firstQuoteIdx >= 0 && firstQuoteIdx < lastHistoryIdx, 'foreground quotes interleaved before history completed')
   } finally { api.stop() }
 })
 
-test('mid-sync error clears activeSync cleanly and api.stop() sends zero further slices', async () => {
+test('mid-sync error clears activeSync cleanly and api.stop() cancels queued calls with zero further slices', async () => {
   // Error recovery: slice 2 of first sync fails; subsequent sync succeeds cleanly.
   const w1 = slicedRestoredWorker({ syncSlices: 4, historyLeft: 0, sliceMs: 15, syncFailAtSlice: 2 })
   const store1 = memStore()
@@ -540,8 +544,8 @@ test('mid-sync error clears activeSync cleanly and api.stop() sends zero further
     assert.equal(api1.state.activeSync, null, 'activeSync cleared after error')
   } finally { api1.stop() }
 
-  // Cancellation safety: api.stop() during slice 1 of a 10-slice sync and 10-slice deposits
-  // dispatches zero additional slices.
+  // Cancellation safety: api.stop() during slice 1 of a 10-slice sync immediately rejects
+  // queued commands (failAll) and dispatches zero further slices.
   const w2 = slicedRestoredWorker({ syncSlices: 10, depositSlices: 10, historyLeft: 10, sliceMs: 30 })
   const store2 = memStore()
   store2.setItem(JOINED_KEY + '.t', '1')
@@ -555,11 +559,405 @@ test('mid-sync error clears activeSync cleanly and api.stop() sends zero further
   await api2.start()
   const syncP = api2.pay('sync', {}).catch((e) => e)
   await until(() => w2.syncBudgets.length === 1)
+  const queuedP = api2.own('coins', {}).catch((e) => e)
+  const postedBeforeStop = w2.order.length
   api2.stop()
-  const err = await syncP
-  assert.equal(err && err.kind, 'stopped')
+  const [syncErr, queuedErr] = await Promise.all([syncP, queuedP])
+  assert.equal(syncErr && syncErr.kind, 'stopped')
+  assert.equal(queuedErr && queuedErr.kind, 'stopped')
   const countAtStop = w2.syncBudgets.length
   await sleep(120)
   assert.equal(w2.syncBudgets.length, countAtStop, 'zero further sync slices after stop()')
+  assert.equal(w2.order.length, postedBeforeStop, 'queued command was cancelled and never posted to worker')
   assert.equal(w2.completedSyncs, 0)
+})
+
+test('P1-1 regression: NORMAL-priority roundWait sync joining an in-flight deposits:false sync inside api.hold() completes without deadlock', async () => {
+  const order = []
+  let takes = 0
+  let syncSlices = 0
+  let depositSlices = 0
+  let roundDone = false
+  let releaseSyncSlice1
+  const syncSlice1Entered = new Promise((r) => { releaseSyncSlice1 = r })
+  let holdSyncSlice1
+  const syncSlice1Gate = new Promise((r) => { holdSyncSlice1 = r })
+  let chain = Promise.resolve()
+
+  const w = {
+    postMessage (m) {
+      chain = chain.then(async () => {
+        if (m.op === 'exists') return w.onmessage({ data: { id: m.id, ok: true, value: true } })
+        if (m.op === 'open') return w.onmessage({ data: { id: m.id, ok: true, value: {} } })
+        const c = m.args.command
+        order.push(c)
+        if (c === 'sync') {
+          syncSlices++
+          if (syncSlices === 1) {
+            releaseSyncSlice1()
+            await syncSlice1Gate
+            return w.onmessage({ data: { id: m.id, ok: true, value: { result: { more: true, slice: 1 }, start: {} } } })
+          }
+          roundDone = true
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { mailbox: { accepted: [] }, schedule: { now: 1000 } }, start: {} } } })
+        }
+        if (c === 'deposits') {
+          depositSlices++
+          if (depositSlices < 2) {
+            return w.onmessage({ data: { id: m.id, ok: true, value: { result: { deposits: [{ leaf_id: 'd1' }], more: true }, start: {} } } })
+          }
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { deposits: [{ leaf_id: 'd2' }] }, start: {} } } })
+        }
+        if (c === 'take') {
+          takes++
+          if (takes === 1) {
+            return w.onmessage({ data: { id: m.id, ok: false, error: { kind: 'planned', asset: ASSET, release: ['big'], message: 'planned' } } })
+          }
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { filled: true }, start: {} } } })
+        }
+        const result = c === 'info' ? { operator: OP, server_info: { assets: [] } }
+          : c === 'schedule' ? { now: 1000, due: false, next_sync_at: null }
+          : c === 'balance' ? { arca: {}, sequentia_onchain: {} }
+          : c === 'coins' ? [{ leaf_id: 'big', state: roundDone ? 'spent' : 'given' }]
+          : c === 'plan_release' ? { plans: [], participations: [] }
+          : c === 'care' ? { claims: [], planned: [], cancelled: [] }
+          : []
+        w.onmessage({ data: { id: m.id, ok: true, value: { result, start: {} } } })
+      })
+    },
+  }
+
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    sleep: async () => {},
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    // Start a background sync with deposits: false and pause it on slice 1.
+    const bgCatchUp = api.pay('sync', { deposits: false })
+    await syncSlice1Entered
+
+    // Inside api.hold(), S.asked is 1; api.pay('take') increments S.asked to 2, gets `planned`,
+    // runs `plan_release`, enters roundWait() (S.asked stays 1!), and waitReleased runs a NORMAL
+    // sync that joins the in-flight deposits:false sync and then runs deposits at NORMAL priority.
+    const tradeP = api.hold(() => api.pay('take', { order: 'o1' }))
+    await until(() => api.state.releasing != null || order.includes('plan_release') || api.state.asked >= 2)
+    holdSyncSlice1()
+
+    const res = await tradeP
+    await bgCatchUp
+    assert.deepEqual(res, { filled: true })
+    assert.equal(depositSlices, 2, 'multi-slice deposits ran to completion at NORMAL priority without deadlocking')
+    assert.equal(takes, 2)
+  } finally { api.stop() }
+})
+
+test('runDeposits aggregates deposits across slices into the complete list', async () => {
+  const w = slicedRestoredWorker({ depositSlices: 3, historyLeft: 0, sliceMs: 10 })
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+  try {
+    await api.start()
+    const res = await api.own('deposits', {})
+    assert.deepEqual(res.deposits.map((d) => d.leaf_id), ['d1', 'd2', 'done'])
+  } finally { api.stop() }
+})
+
+test('P2-1 & P2-2: overlapping upkeep() and background syncNow() serialize deposits, care, boardArrivals, and watch_bond', async () => {
+  let clock = 1_000_000
+  let releaseDeposit
+  const depositGate = new Promise((r) => { releaseDeposit = r })
+  let depositEntered
+  const depositStarted = new Promise((r) => { depositEntered = r })
+  let watchBondInFlight = 0
+  let maxWatchBondConcurrent = 0
+  let watchBondCount = 0
+  let careCount = 0
+  let chain = Promise.resolve()
+
+  const w = {
+    postMessage (m) {
+      chain = chain.then(async () => {
+        if (m.op === 'exists') return w.onmessage({ data: { id: m.id, ok: true, value: false } })
+        if (m.op === 'create') return w.onmessage({ data: { id: m.id, ok: true, value: { result: { operator: OP, server_info: { assets: [] } }, start: {} } } })
+        const c = m.args.command
+        if (c === 'restore') {
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { restored: [], deposits: { owed: true } }, start: {} } } })
+        }
+        if (c === 'deposits') {
+          depositEntered()
+          await depositGate
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { deposits: [] }, start: {} } } })
+        }
+        if (c === 'care') careCount++
+        if (c === 'watch_bond') {
+          watchBondCount++
+          watchBondInFlight++
+          maxWatchBondConcurrent = Math.max(maxWatchBondConcurrent, watchBondInFlight)
+          await sleep(25)
+          watchBondInFlight--
+        }
+        const result = c === 'info' ? { operator: OP, server_info: { assets: [] } }
+          : c === 'schedule' ? { now: 1000, due: false, next_sync_at: null }
+          : c === 'balance' ? { arca: {}, sequentia_onchain: {} }
+          : c === 'care' ? { claims: [], planned: [], cancelled: [] }
+          : c === 'sync' ? { mailbox: { accepted: [] } }
+          : c === 'refresh_needed' ? { needed: false, reasons: [] }
+          : []
+        w.onmessage({ data: { id: m.id, ok: true, value: { result, start: {} } } })
+      })
+    },
+  }
+
+  const store = memStore()
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    now: () => clock,
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    clock += 200_000
+    // Wake upkeep via hold release, then also poke boardSoon() and two overlapping syncNow() calls
+    // while deposits is still in flight.
+    await api.hold(async () => {})
+    clock += 200_000
+    await depositStarted
+    assert.equal(api.state.bgBusy, true, 'upkeep holds bgBusy during owed deposits')
+    api.boardSoon()
+    const s1 = api.syncNow()
+    const s2 = api.syncNow()
+    await sleep(20)
+    releaseDeposit()
+    await Promise.all([s1, s2])
+    await until(() => !api.state.bgBusy && !api.state.depositsOwed)
+    assert.equal(careCount, 1, 'care ran once, not duplicated across overlapping upkeep/syncNow')
+    assert.equal(watchBondCount, 1, 'watch_bond ran once')
+    assert.equal(maxWatchBondConcurrent, 1, 'watch_bond never ran concurrently')
+  } finally { api.stop() }
+})
+
+test('P2-3 & P2-4: post-payment reloadAfter updates balance while autoSync holds bgBusy, and yielded background reload never commits stale pre-payment balance', async () => {
+  let balanceNow = '10000'
+  let coinsNow = [{ leaf_id: 'c1', asset: ASSET, value: '10000', state: 'live' }]
+  let pauseSyncSlice1
+  const syncSlice1Entered = new Promise((r) => { pauseSyncSlice1 = r })
+  let releaseSyncSlice1
+  const syncSlice1Gate = new Promise((r) => { releaseSyncSlice1 = r })
+  let syncSliceCount = 0
+  let chain = Promise.resolve()
+
+  const w = {
+    postMessage (m) {
+      chain = chain.then(async () => {
+        if (m.op === 'exists') return w.onmessage({ data: { id: m.id, ok: true, value: true } })
+        if (m.op === 'open') return w.onmessage({ data: { id: m.id, ok: true, value: {} } })
+        const c = m.args.command
+        if (c === 'sync') {
+          syncSliceCount++
+          if (syncSliceCount === 1) {
+            pauseSyncSlice1()
+            await syncSlice1Gate
+            return w.onmessage({ data: { id: m.id, ok: true, value: { result: { more: true, slice: 1 }, start: {} } } })
+          }
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { mailbox: { accepted: [] }, schedule: { now: 1000 } }, start: {} } } })
+        }
+        if (c === 'send') {
+          balanceNow = '4000'
+          coinsNow = [{ leaf_id: 'c2', asset: ASSET, value: '4000', state: 'live' }]
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { transfer: 'tx-paid', route: 'leaf' }, start: {} } } })
+        }
+        const result = c === 'info' ? { operator: OP, server_info: { assets: [{ asset: ASSET, min_leaf: '100' }] } }
+          : c === 'schedule' ? { now: 1000, due: false, next_sync_at: null }
+          : c === 'balance' ? { arca: { [ASSET]: { live: balanceNow } }, sequentia_onchain: {} }
+          : c === 'coin_places' ? { coins: [] }
+          : c === 'coins' ? coinsNow
+          : c === 'care' ? { claims: [], planned: [], cancelled: [] }
+          : []
+        w.onmessage({ data: { id: m.id, ok: true, value: { result, start: {} } } })
+      })
+    },
+  }
+
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    assert.equal(api.leafAtoms(ASSET), 10000n)
+
+    // Simulate autoSync holding bgBusy while paused mid-sync.
+    api.state.bgBusy = true
+    const pausedSync = api.pay('sync', {})
+    await syncSlice1Entered
+
+    // User makes a foreground payment (`payCode` uses answerFirst + reloadAfter(0, NORMAL)).
+    const payP = api.payCode('req', 6000n, ASSET)
+    releaseSyncSlice1()
+    await payP
+
+    // Even while bgBusy is still true, the post-payment reloadAfter runs at NORMAL priority
+    // and updates both balance and coins consistently!
+    await until(() => api.leafAtoms(ASSET) === 4000n && api.coins()[0]?.leaf_id === 'c2')
+    assert.equal(api.leafAtoms(ASSET), 4000n)
+    assert.equal(api.coins()[0].leaf_id, 'c2')
+
+    api.state.bgBusy = false
+    await pausedSync
+  } finally { api.stop() }
+})
+
+test('P2-4: a background reload that yields after reading balance does not commit stale balance beside older coins', async () => {
+  let balanceNow = '9000'
+  let coinsNow = [{ leaf_id: 'old-coin', asset: ASSET, value: '9000', state: 'live' }]
+  let holdNextBalance = false
+  let balanceEntered, releaseBalance
+  let chain = Promise.resolve()
+
+  const w = {
+    postMessage (m) {
+      chain = chain.then(async () => {
+        if (m.op === 'exists') return w.onmessage({ data: { id: m.id, ok: true, value: true } })
+        if (m.op === 'open') return w.onmessage({ data: { id: m.id, ok: true, value: {} } })
+        const c = m.args.command
+        if (c === 'balance' && holdNextBalance) {
+          holdNextBalance = false
+          const snap = balanceNow
+          balanceEntered()
+          await new Promise((r) => { releaseBalance = r })
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { arca: { [ASSET]: { live: snap } }, sequentia_onchain: {} }, start: {} } } })
+        }
+        if (c === 'send') {
+          balanceNow = '2000'
+          coinsNow = [{ leaf_id: 'new-coin', asset: ASSET, value: '2000', state: 'live' }]
+          return w.onmessage({ data: { id: m.id, ok: true, value: { result: { transfer: 'tx2', route: 'leaf' }, start: {} } } })
+        }
+        const result = c === 'info' ? { operator: OP, server_info: { assets: [{ asset: ASSET, min_leaf: '100' }] } }
+          : c === 'schedule' ? { now: 1000, due: false, next_sync_at: null }
+          : c === 'balance' ? { arca: { [ASSET]: { live: balanceNow } }, sequentia_onchain: {} }
+          : c === 'coin_places' ? { coins: [] }
+          : c === 'coins' ? coinsNow
+          : c === 'care' ? { claims: [], planned: [], cancelled: [] }
+          : c === 'sync' ? { mailbox: { accepted: [] } }
+          : []
+        w.onmessage({ data: { id: m.id, ok: true, value: { result, start: {} } } })
+      })
+    },
+  }
+
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    assert.equal(api.leafAtoms(ASSET), 9000n)
+    // Next background sync triggers background reload(); pause it right inside its `balance` read
+    // after changing the backend's stale value to 7777 so we can detect any torn commit.
+    balanceNow = '7777'
+    holdNextBalance = true
+    const entered = new Promise((r) => { balanceEntered = r })
+    const syncP = api.syncNow()
+    await entered
+    // Foreground payment arrives while background reload's `balance` is in flight!
+    const payP = api.payCode('req', 7000n, ASSET)
+    releaseBalance()
+    await payP
+    await syncP
+    // Wait for post-payment reload to settle: state must never show stale 7777 paired with old-coin,
+    // and must settle cleanly on (2000, new-coin).
+    await until(() => api.leafAtoms(ASSET) === 2000n && api.coins()[0]?.leaf_id === 'new-coin')
+    assert.equal(api.leafAtoms(ASSET), 2000n)
+    assert.equal(api.coins()[0].leaf_id, 'new-coin')
+  } finally { api.stop() }
+})
+
+test('P2-3: background care chain stays at background priority and yields to foreground commands arriving mid-chain', async () => {
+  const order = []
+  let holdInfoOnce = true
+  let infoEntered, releaseInfo
+  let chain = Promise.resolve()
+
+  const w = {
+    postMessage (m) {
+      chain = chain.then(async () => {
+        if (m.op === 'exists') return w.onmessage({ data: { id: m.id, ok: true, value: true } })
+        if (m.op === 'open') return w.onmessage({ data: { id: m.id, ok: true, value: {} } })
+        const c = m.args.command
+        order.push(c)
+        if (c === 'info' && holdInfoOnce && order.includes('sync')) {
+          holdInfoOnce = false
+          infoEntered()
+          await new Promise((r) => { releaseInfo = r })
+        }
+        const result = c === 'info' ? { operator: OP, server_info: { assets: [] } }
+          : c === 'schedule' ? { now: 1000, due: false, next_sync_at: null }
+          : c === 'balance' ? { arca: {}, sequentia_onchain: {} }
+          : c === 'care' ? { claims: [], planned: [], cancelled: [] }
+          : c === 'sync' ? { mailbox: { accepted: [] } }
+          : c === 'send_quote' ? { fee: '7' }
+          : []
+        w.onmessage({ data: { id: m.id, ok: true, value: { result, start: {} } } })
+      })
+    },
+  }
+
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  store.setItem('swk.leaves.restored.t', '1')
+  const api = mountLeaves({
+    makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}),
+    pinned: () => ({ server: 'https://op', node_url: 'https://node', operator: OP }),
+    serverInfo: async () => ({ operator: OP }),
+    tickMs: 3_600_000,
+  }, null, null)
+
+  try {
+    await api.start()
+    order.length = 0
+    const entered = new Promise((r) => { infoEntered = r })
+    // Background syncNow triggers careIfDue(), which starts with `info` (infoAgain) before `care`.
+    const bgP = api.syncNow()
+    await entered
+    // Foreground quote arrives while careIfDue's `info` is in flight: `care` must NOT be bumped
+    // ahead of foreground commands (`send_quote` runs before `care`).
+    const qP = api.sendQuote('req', 100n, ASSET)
+    releaseInfo()
+    const q = await qP
+    await bgP
+    assert.equal(q.fee, '7')
+    const quoteIdx = order.indexOf('send_quote')
+    const careIdx = order.indexOf('care')
+    assert.ok(quoteIdx >= 0 && careIdx >= 0 && quoteIdx < careIdx, `send_quote (${quoteIdx}) ran ahead of background care (${careIdx}): ${order.join(', ')}`)
+  } finally { api.stop() }
 })
