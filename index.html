@@ -5319,8 +5319,194 @@ function siteDeps(){
     prepareCoins: async (coins, name)=>{
       await ensureOnChain(coins.map(c=> ({ hex: c.asset, atoms: c.atoms })), (t)=>{ try{ toast(t); }catch{} }, 'used on ' + name, explicitAtoms);
     },
+    staking: siteStakingDeps(),
     // A request waits on this page: bring it forward where the browser lets a page do that.
     attention: ()=>{ try{ window.focus(); }catch{} try{ const t = document.title; if(!/^\(1\) /.test(t)){ document.title = '(1) ' + t; setTimeout(()=>{ document.title = t; }, 15000); } }catch{} },
+  };
+}
+const _siteRecordReviews = new Map();
+const SITE_STAKE_REVIEW_MS = 10 * 60_000;
+function siteStakingDeps(){
+  const SIGNING_MARGIN = 3;
+  const checkSupport = ()=>{
+    if(!stakeRecords.delegationSupported(lwk)){
+      const e = new Error(STAKE_WORDS.notInThisBuild);
+      e.code = 'STAKING_UNAVAILABLE';
+      throw e;
+    }
+  };
+  const checkSignableSeed = ()=>{
+    if(!bip39Phrase()){
+      const e = new Error(isElectrumWallet() ? NO_BIP39 : 'this wallet has no seed loaded, so it cannot sign the delegation record');
+      e.code = 'UNSUPPORTED_WALLET';
+      throw e;
+    }
+  };
+  const checkSpendGuard = async (record, target)=>{
+    checkSupport();
+    if(!record) throw new Error('this wallet is not delegating');
+    if(!record.confirmed) throw new Error('the last delegation change has not confirmed yet; wait for it');
+    if(target && target === record.signer) throw new Error('you are already delegating to that pool');
+    const tip = await tipHeight();
+    if(!tip) throw new Error('could not read the chain height, which decides how this must be signed; try again');
+    const v2 = (DEV_CHAIN && DEV_CHAIN.recordsV2Height != null) ? Number(DEV_CHAIN.recordsV2Height) : POS_RECORDS_V2_HEIGHT;
+    const signing = lwk.stakeRecordSigning(network, tip, v2);
+    for(let k = 1; k <= SIGNING_MARGIN; k++){
+      if(lwk.stakeRecordSigning(network, tip + k, v2) !== signing){
+        const change = tip + k + 1;
+        throw new Error(`block ${change} changes how the network signs stake records, and a spend signed now could miss the blocks before it; try again once block ${change - 1} is mined`);
+      }
+    }
+  };
+  const asDeleg = (record)=> record && ({ ...record, atoms: BigInt(record.atoms) });
+  return {
+    stakerPublicKey: ()=>{
+      if(!signer) throw new Error('this wallet has no staking key');
+      return signer.stakerPublicKey();
+    },
+    delegationState: async ()=>{
+      const pub = signer ? signer.stakerPublicKey() : null;
+      if(!stakeRecords.delegationSupported(lwk)){
+        return { stakerPubkey: pub, stakingState: { state: 'unknown', row: 1 }, stakedAtoms: '0', liquidTseqAtoms: String(BigInt((balObj()[POLICY_HEX]) || 0)) };
+      }
+      if(!_stakesReadAt){ try{ await refreshStakes(); }catch{} }
+      const ctx = stakeCtx();
+      let st;
+      try{ st = await stakeRecords.stakingState(ctx); }catch{ st = { state: 'unknown', row: 1 }; }
+      if(st && st.row !== 1){ STAKING = { ...st, key: pub, at: Date.now() }; DELEG = st.record || null; }
+      const counting = heldStakes().reduce((n, s)=>{
+        const x = STAKE_STATES.get(s.txid);
+        return n + BigInt((x && x.stake && x.stake.value) || s.atoms || 0);
+      }, 0n);
+      let liquid = '0';
+      try{ liquid = String(BigInt(balObj()[POLICY_HEX] || 0)); }catch{}
+      return { stakerPubkey: pub, stakingState: st, stakedAtoms: counting.toString(), liquidTseqAtoms: liquid };
+    },
+    prepareJoinReview: async (target)=>{
+      checkSupport();
+      checkSignableSeed();
+      if(!FEE_RATES_READ) await fetchFeeRates();
+      const ctx = stakeCtx();
+      const now = await stakeRecords.stakingState(ctx);
+      if(now.row === 1){ const e = new Error(STAKE_WORDS.couldNotRead); e.code = 'STAKING_UNAVAILABLE'; throw e; }
+      let family = null;
+      if(now.row >= 6 && now.row <= 9) family = now.family;
+      else if(now.row !== 10){ const e = new Error(stakeRecords.STEP_WAITS); e.code = 'PENDING_DELEGATION'; throw e; }
+      if(_syncInFlight) await _syncInFlight.catch(()=>{});
+      const scanFrom = Date.now();
+      await sync();
+      if(!(_lastSyncOk >= scanFrom)) throw new Error(STAKE_WORDS.coinsNotRead);
+      let keyCoin = null;
+      if(!family){ try{ keyCoin = await stakeRecords.keyCoinFor(ctx); }catch{ throw new Error(STAKE_WORDS.coinsNotRead); } }
+      let plan;
+      try{ plan = await stakeRecords.planJoin(ctx, target, { keyCoin, family, families: family ? now.families : undefined }); }
+      catch(e){
+        if(!e || e.code !== 'join-short' || e.need == null) throw e;
+        const where = stakeRecords.joinCoinsShort(joinCoins(), POLICY_HEX, e.need);
+        if(where === 'arriving') throw new Error(STAKE_WORDS.joinCoinsArriving);
+        if(where === 'confidential') throw new Error(STAKE_WORDS.joinCoinsConfidential);
+        const held = joinCoins().filter(c => c.asset === POLICY_HEX).reduce((t, c) => t + c.atoms, 0n);
+        throw new Error(STAKE_WORDS.joinShort(fmtAtoms(e.need > held ? e.need - held : 0n, 8)));
+      }
+      const paymentFee = plan.payment && plan.payment.fee != null ? BigInt(plan.payment.fee) : 0n;
+      const coin = plan.keyCoin ? `${plan.keyCoin.txid}:${plan.keyCoin.vout}` : (plan.payment.inputs || []).map(i => `${i.txid}:${i.vout}`).join(',');
+      const shown = { kind: 'join', signer: plan.signer, kept: String(plan.recordAtoms), fee: String(plan.createFee + paymentFee), coin };
+      const id = crypto.randomUUID();
+      _siteRecordReviews.set(id, { kind: 'join', plan, shown, pub: ctx.stakerPublicKey(), at: Date.now() });
+      return { id, ...shown, recordAtoms: String(plan.recordAtoms), createFee: String(plan.createFee),
+        paymentFee: plan.payment ? String(paymentFee) : null, fromKey: !!plan.keyCoin, again: !!family };
+    },
+    prepareSpendReview: async (rotateTo)=>{
+      checkSupport();
+      checkSignableSeed();
+      if(!FEE_RATES_READ) await fetchFeeRates();
+      const ctx = stakeCtx();
+      const now = await stakeRecords.stakingState(ctx);
+      if(now.row === 1){ const e = new Error(STAKE_WORDS.couldNotRead); e.code = 'STAKING_UNAVAILABLE'; throw e; }
+      if(now.row !== 3 && now.row !== 4){ const e = new Error(stakeRecords.STEP_WAITS); e.code = 'PENDING_DELEGATION'; throw e; }
+      const record = now.record;
+      const target = rotateTo || null;
+      await checkSpendGuard(record, target);
+      const plan = target ? stakeRecords.planMove(ctx, asDeleg(record), target) : stakeRecords.planLeave(ctx, asDeleg(record));
+      const shown = { kind: plan.kind, signer: target || record.signer, record: `${record.txid}:${record.vout}`, fee: String(plan.fee) };
+      const id = crypto.randomUUID();
+      _siteRecordReviews.set(id, { kind: plan.kind, plan, shown, pub: ctx.stakerPublicKey(), at: Date.now() });
+      let waiting = [], waitingUnchecked = false;
+      if(!target){
+        try{ waiting = (await stakeRecords.waitingRecords(ctx, { except: record.txid })).map(w => w.signer); }
+        catch{ waitingUnchecked = true; }
+      }
+      return { id, ...shown, from: record.signer, waiting, waitingUnchecked, again: now.row === 3,
+        [target ? 'keeps' : 'back']: String(target ? plan.kept : plan.back) };
+    },
+    poolInfo: async (target)=>{
+      const board = await fetchPools().catch(()=> POOLS);
+      const short = poolName(target);
+      const pool = board && Array.isArray(board.pools)
+        ? board.pools.find(p => p && String(p.signer || '').toLowerCase() === String(target || '').toLowerCase())
+        : null;
+      const label = pool && typeof pool.name === 'string' && pool.name.trim() ? pool.name.trim() + ' (' + short + ')' : short;
+      const warnings = [];
+      if(!pool){
+        warnings.push(STAKE_WORDS.notOnBoard);
+      } else {
+        if(pool.declared === false){
+          warnings.push('This signer has not declared itself a pool: it has committed to no payout policy and never asked for delegations. It keeps everything its blocks earn, and nothing on the chain obliges it to pay you.');
+        } else if(!pool.policy_in_force){
+          warnings.push('This pool has committed to no payout policy, so by default it keeps everything its blocks earn. Nothing on the chain obliges it to pay you.');
+        } else if(pool.policy_in_force.mode === 'direct'){
+          warnings.push('This pool pays a committed address. The chain stops it redirecting the reward silently, but does not check that address shares anything with you.');
+        } else if(pool.policy_in_force.mode === 'split'){
+          warnings.push(STAKE_WORDS.potWarning);
+        }
+        for(const q of (pool.policy_pending || [])){
+          const secs = q.blocks_away * ((board && board.block_seconds) || 60);
+          const when = new Date(Date.now() + secs * 1000);
+          warnings.push(STAKE_WORDS.policyChange(poolPayout({ policy_in_force: q }), formatDate(when), Number(q.blocks_away).toLocaleString('en-US')));
+        }
+        if(pool.reliability !== undefined && pool.reliability < 0.5){
+          warnings.push(STAKE_WORDS.lowReliability);
+        }
+      }
+      return { label, warnings };
+    },
+    dropRecordReview: (id)=>{ _siteRecordReviews.delete(id); },
+    confirmRecordReview: async (id, shown)=>{
+      const r = _siteRecordReviews.get(id);
+      if(!r || Date.now() - r.at > SITE_STAKE_REVIEW_MS){ _siteRecordReviews.delete(id); throw new Error('this review has expired; try again'); }
+      const pub = (wollet && signer) ? signer.stakerPublicKey() : null;
+      const keys = r.kind === 'join' ? ['kind', 'signer', 'kept', 'fee', 'coin'] : ['kind', 'signer', 'record', 'fee'];
+      if(!pub || r.pub !== pub || !shown || keys.some(k => String(shown[k] ?? '') !== String(r.shown[k] ?? ''))){
+        throw new Error('this review no longer matches the open wallet; try again');
+      }
+      _siteRecordReviews.delete(id);
+      await fetchFeeRates();
+      const ctx = stakeCtx();
+      try{
+        if(r.kind === 'join'){
+          const p = await stakeRecords.executeJoin(ctx, r.plan);
+          const sent = await stakeRecords.sendJoin(ctx, p);
+          rememberSigner(r.plan.signer);
+          refreshDelegation().catch(()=>{}); sync().catch(()=>{});
+          return { kind: 'join', txid: sent.createTxid };
+        }
+        const record = await discoverDelegation();
+        await checkSpendGuard(record, r.kind === 'move' ? r.plan.target : null);
+        const addr = wollet.address(undefined).address().toUnconfidential().toString();
+        const built = r.kind === 'move'
+          ? await stakeRecords.executeMove(ctx, r.plan, asDeleg(record))
+          : await stakeRecords.executeLeave(ctx, r.plan, asDeleg(record), addr);
+        const txid = r.kind === 'move'
+          ? await stakeRecords.sendMove(ctx, built, r.plan)
+          : await stakeRecords.sendLeave(ctx, built, r.plan);
+        if(r.kind === 'move' && r.plan.target) rememberSigner(r.plan.target);
+        refreshDelegation().catch(()=>{});
+        return { kind: r.kind, txid };
+      }catch(e){
+        if(e && e.code === 'no-answer') throw new Error(STAKE_WORDS.noAnswer);
+        throw e;
+      }
+    },
   };
 }
 
