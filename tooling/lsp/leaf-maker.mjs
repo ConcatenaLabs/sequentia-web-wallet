@@ -150,7 +150,7 @@ import { readFileSync, writeFileSync, renameSync, existsSync, chmodSync } from '
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { leafLibraryThread } from '../leaf-node.mjs'
-import { createSwapSweep, cancelOffer } from '../swap-sweep.mjs'
+import { createSwapSweep, cancelOffer, offerLeaves } from '../swap-sweep.mjs'
 import { spendableFrom } from '../../user-trade.js'
 import { requestSource } from './network-source.mjs'
 import { btcDesk } from './leaf-maker-btc.mjs'
@@ -889,10 +889,130 @@ export function madeBy (offer, wantAsset, want) {
   return made.length ? made : [{ asset: wantAsset, value: String(want) }]
 }
 // The coins a library answer names as spent or held by it (swap_offer's `details.inputs`,
-// lightning_pay's `inputs`): leaf ids.
+// lightning_pay's `inputs`, or the inputs encoded in `offer` when `details.inputs` is absent): leaf ids.
 export function leavesOf (answer) {
   const xs = (answer && answer.details && answer.details.inputs) || (answer && answer.inputs) || []
-  return (Array.isArray(xs) ? xs : []).map((x) => (typeof x === 'string' ? x : x && x.leaf_id)).filter((x) => typeof x === 'string')
+  const ids = (Array.isArray(xs) ? xs : []).map((x) => (typeof x === 'string' ? x : x && x.leaf_id)).filter((x) => typeof x === 'string')
+  if (ids.length) return [...new Set(ids)]
+  return answer && answer.offer ? [...new Set(offerLeaves(answer.offer))] : []
+}
+
+// Active firm-offer coin reservations, keyed by leaf id with TTL matching each firm offer's expiry.
+// Keeps concurrent quotes, concurrent firm offers, and the maker's own upkeep (settle, merge, cut)
+// from selecting or spending a coin promised to an active firm offer even while holdings are being
+// re-read or between upkeep quote and participate calls.
+export function createFirmCoinReservations (clock = Date.now) {
+  const byLeaf = new Map()   // leaf_id -> { swap, expiresAt }
+  const bySwap = new Map()   // swap -> { leaves: Set<string>, expiresAt }
+
+  function releaseSwap (swap) {
+    const id = String(swap || '')
+    const entry = bySwap.get(id)
+    if (!entry) return
+    bySwap.delete(id)
+    for (const leaf of entry.leaves) {
+      const cur = byLeaf.get(leaf)
+      if (cur && cur.swap === id) byLeaf.delete(leaf)
+    }
+  }
+
+  function prune (now = clock()) {
+    for (const [swap, entry] of bySwap) {
+      if (entry.expiresAt <= now) releaseSwap(swap)
+    }
+  }
+
+  function reserve (swap, leaves, expiresAt, now = clock()) {
+    prune(now)
+    const id = String(swap || '')
+    if (!id) return
+    releaseSwap(id)
+    const exp = Number(expiresAt)
+    if (!Number.isFinite(exp) || exp <= now) return
+    const set = new Set((leaves || []).filter((x) => typeof x === 'string' && x.length > 0))
+    if (!set.size) return
+    bySwap.set(id, { leaves: set, expiresAt: exp })
+    for (const leaf of set) byLeaf.set(leaf, { swap: id, expiresAt: exp })
+  }
+
+  function isReserved (leafId, now = clock()) {
+    const cur = byLeaf.get(leafId)
+    if (!cur) return false
+    if (cur.expiresAt <= now) {
+      releaseSwap(cur.swap)
+      return false
+    }
+    return true
+  }
+
+  function reservedLeaves (now = clock()) {
+    prune(now)
+    return new Set(byLeaf.keys())
+  }
+
+  function filterUnreserved (leafIds, now = clock()) {
+    prune(now)
+    return (leafIds || []).filter((id) => typeof id === 'string' && !byLeaf.has(id))
+  }
+
+  function applyToCoins (coins, now = clock()) {
+    prune(now)
+    if (!byLeaf.size || !Array.isArray(coins)) return coins
+    return coins.map((c) => (c && c.state === 'live' && byLeaf.has(c.leaf_id) ? { ...c, state: 'offered' } : c))
+  }
+
+  function size (now = clock()) {
+    prune(now)
+    return byLeaf.size
+  }
+
+  return { reserve, release: releaseSwap, prune, isReserved, reservedLeaves, filterUnreserved, applyToCoins, size }
+}
+
+// Guard an upkeep participation (settle, merge, or cut) against active firm-offer coin
+// reservations: filters reserved leaves before quoting, re-checks after quoting, and performs a
+// final reservation check inside an atomic library turn right before calling `participate`.
+// -> { skipped: true, reason, quote? } | { skipped: false, leaves, quote, result }.
+export async function participateUnreserved ({ cmd, atomic, reservations, leaves, extraArgs = {}, minLeaves = 1, checkQuote = null }) {
+  const chosen = reservations ? reservations.filterUnreserved(leaves) : [...(leaves || [])]
+  if (chosen.length < minLeaves) return { skipped: true, reason: 'reserved' }
+  const args = { leaves: chosen, ...extraArgs }
+  const q = await cmd('quote', args)
+  if (checkQuote && !checkQuote(q)) return { skipped: true, reason: 'quote', quote: q }
+  if (reservations && chosen.some((id) => reservations.isReserved(id))) return { skipped: true, reason: 'reserved', quote: q }
+  const run = async (command) => {
+    if (reservations && chosen.some((id) => reservations.isReserved(id))) return { skipped: true, reason: 'reserved', quote: q }
+    const result = await command('participate', { ...args, shown: q.coins })
+    return { skipped: false, leaves: chosen, quote: q, result }
+  }
+  return atomic ? atomic(run) : run(cmd)
+}
+
+// Serialize concurrent async operations targeting the same swap id while allowing operations for
+// different swaps to run concurrently; removes settled entries to keep memory bounded.
+export function createPerSwapQueue () {
+  const tails = new Map()
+  async function acquire (swap) {
+    const key = String(swap || '')
+    const prev = tails.get(key) || Promise.resolve()
+    let release
+    const next = new Promise((ok) => { release = ok })
+    const tail = prev.then(() => next, () => next)
+    tails.set(key, tail)
+    await prev.catch(() => {})
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      release()
+      if (tails.get(key) === tail) tails.delete(key)
+    }
+  }
+  async function run (swap, fn) {
+    const unlock = await acquire(swap)
+    try { return await fn() } finally { unlock() }
+  }
+  return { acquire, run, size: () => tails.size }
 }
 
 // What the maker's budget holds, for its explain answer: the coins that count against its room
@@ -1391,11 +1511,23 @@ export function slicesFor (p0, spendable, held, margin, rates = new Map(), cfg =
   return slices.length ? { slices, min, pair: p } : null
 }
 
+const NOT_HELD_TERMINAL = /\bcoin\s+([0-9a-f]{6,64})\S*\s+is\s+(live|spent|given|forfeited|offered|exited|lost)\s+now,\s*not held for the swap\b/i
+const DOUBLE_SPEND_REFUSAL = /\b409\s+double_spend\b|\bis already spent\b/i
+const COIN_ID_IN_MSG = /\b(?:coin|leaf)\s+([0-9a-f]{6,64})\b/i
+
 // A completion the operator refused (`swap_complete`): the library's `swap_refused`, or, from a
-// library that leaves such an offer open, the server's own refusal. Nothing was co-signed. Any
-// other answer (the operator not reached, the request standing to be posted again) is not one.
+// library that leaves such an offer open, the server's own refusal, or a local refusal showing the
+// offer's coin is no longer held for the swap (live, spent, given, forfeited, offered, exited, or
+// lost — never `sending`, which may still have been co-signed). Nothing was co-signed. Any other
+// answer (the operator not reached, the request standing to be posted again) is not one.
 export function completionRefused (e) {
-  return !!e && (e.kind === 'swap_refused' || e.kind === 'server_refused')
+  if (!e) return false
+  if (e.kind === 'swap_refused' || e.kind === 'server_refused') return true
+  if (e.kind && e.kind !== 'refused') return false
+  const msg = String(e.message || '')
+  if (NOT_HELD_TERMINAL.test(msg)) return true
+  if (DOUBLE_SPEND_REFUSAL.test(msg)) return true
+  return false
 }
 
 // What the offer made in place of a gone one asks, from the live price `live` (what a firm offer
@@ -1421,8 +1553,11 @@ export const GONE_KEEP_MS = 15 * 60 * 1000
 // which it learns by cancelling its acceptance), and the offer made in its place at the same
 // price (`offer`, the shape of a firm offer's answer), or none.
 export function goneAnswer (swap, e, again) {
-  return { error: String((e && e.message) || 'the operator refused the completion'), swap: String(swap), gone: true,
-    code: (e && e.code) || null, whose: (e && e.whose) || null, coin: (e && e.coin) || null, ...(again ? { offer: again } : {}) }
+  const msg = String((e && e.message) || 'the operator refused the completion')
+  const code = (e && e.code) || (NOT_HELD_TERMINAL.test(msg) ? 'not_held' : DOUBLE_SPEND_REFUSAL.test(msg) ? 'coin_spent' : null)
+  const coin = (e && e.coin) || ((COIN_ID_IN_MSG.exec(msg) || [])[1]) || null
+  return { error: msg, swap: String(swap), gone: true,
+    code, whose: (e && e.whose) || null, coin, ...(again ? { offer: again } : {}) }
 }
 
 // Admit one firm offer (`admit` runs `work` by itself). A rejection from the terms or from
@@ -1694,6 +1829,8 @@ async function main () {
   if (desk) log('the BTC desk is open')
 
   const firm = new Map()   // swap -> { give_asset, give, expires, source }
+  const firmCoins = createFirmCoinReservations()
+  const acceptQueue = createPerSwapQueue()
   // Firm offers are admitted one at a time, so two at once cannot both pass the cap.
   let firmAdmit = Promise.resolve()
   const admitFirm = async (fn) => {
@@ -1753,10 +1890,10 @@ async function main () {
     }
     return holdings
   }
-  // A reading with what the maker did since: { sp, coins }.
+  // A reading with what the maker did since, plus active firm-offer coin reservations: { sp, coins }.
   const known = (h) => {
     if (!h) return h
-    const coins = knownCoins(h.coins, changes, h.from ?? h.at)
+    const coins = firmCoins.applyToCoins(knownCoins(h.coins, changes, h.from ?? h.at))
     return { ...h, coins, sp: spendableFrom(coins, h.plans) }
   }
   const spendable = async (first = false) => (await readHoldings(first)).sp
@@ -1765,7 +1902,7 @@ async function main () {
   // Orders resting in the tree, a ladder a pair, listed on the relay (leaf-maker-rest.mjs).
   // It rests from the pass's reading (passHoldings), not one of its own.
   let passHoldings = null
-  const rester = await restDesk({ cfg, cmd, log, liveRates, spendable: async () => new Map((passHoldings || await readHoldings()).sp) })
+  const rester = await restDesk({ cfg, cmd, log, liveRates, spendable: async () => new Map(known(passHoldings || await readHoldings()).sp) })
   if (rester) log('the resting desk is open, its listings signed by', rester.makerPub)
 
   async function swapState (id, first = false) { return swapStates(await cmd('swaps', swapsArgs([id]), first), [id]).get(id) }
@@ -1773,7 +1910,7 @@ async function main () {
   const atomic = (fn) => w.atomic((command) => fn((name, args) => command(name, commandArgs(args, false))))
   // The offers the library holds open that `firm` does not (swap-sweep.mjs).
   const sweep = createSwapSweep({ command: cmd, atomic, log, ttlMs: (cfg.offer_ttl_seconds ?? 300) * 1000, took: () => lastRan.get('swaps') ?? null,
-    keep: (id) => firm.has(id) || completing.has(id), onCancel: (id) => forgetChange(id) })
+    keep: (id) => firm.has(id) || completing.has(id), onCancel: (id) => { forgetChange(id); firmCoins.release(id) } })
 
   // The upkeep leaves the library free at least as long as its last pass held it (the library's
   // time on its commands, upkeepDue), so a taker's firm offer or acceptance is as likely to find it
@@ -1819,7 +1956,8 @@ async function main () {
     // Sized on the holdings the upkeep read last (each library command can take tens of seconds
     // on a wallet of a hundred coins): the library refuses an offer it cannot pay, and the
     // reading is renewed after the offer.
-    const sl = slicesFor(pair0, await firmHoldings(), new Map(), cfg.fee_margin || 0, liveRates(), cfg)
+    const deskHeld = desk ? desk.reserved() : new Map()
+    const sl = slicesFor(pair0, await firmHoldings(), deskHeld, cfg.fee_margin || 0, liveRates(), cfg)
     const w = sl && give >= sl.min ? walkWant(sl.slices, give) : null
     if (!w) return { refused: [409, { error: 'the maker does not hold that much now', quote: sl ? ladderQuotes(pair0.give, pair0.want, sl.slices, sl.min).pop() : null }] }
     const pair = sl.pair
@@ -1894,6 +2032,7 @@ async function main () {
         }
       } catch (e) { log('board:', e.message) }
       const t = Date.now()
+      firmCoins.prune(t)
       if (firm.size) {
         const ids = [...firm.keys()]
         let states = null
@@ -1901,7 +2040,7 @@ async function main () {
         for (const id of states ? ids : []) {
           const f = firm.get(id)
           if (!f) continue
-          if (states.get(id) !== 'open') { firm.delete(id); continue }
+          if (states.get(id) !== 'open') { firm.delete(id); firmCoins.release(id); continue }
           if (t <= f.expires) continue
           // Left in the list, and asked again at the next pass, while it is being completed or a coin
           // of it is `sending`. One that left the list meanwhile was completed or released.
@@ -1909,7 +2048,8 @@ async function main () {
             const r = await cancelOffer({ atomic, swap: id, leaves: f.leaves, keep: (x) => completing.has(x) || !firm.has(x) })
             if (r && r.held) { if (r.held === 'unread') log('cancel', id, r.error && r.error.message); continue }
             forgetChange(id)
-          } catch (e) { log('cancel', id, e.message) }
+            firmCoins.release(id)
+          } catch (e) { log('cancel', id, e.message); firmCoins.release(id) }
           firm.delete(id); changed = true
         }
       }
@@ -1919,7 +2059,7 @@ async function main () {
       // reading, unless the pass rested, boarded or cancelled since, or a taker's offer or
       // acceptance read the coins again since (each renews the holdings): the latest reading.
       if (changed) { try { await readHoldings() } catch (e) { log('holdings:', e.message) } }
-      const coins = (holdings && holdings.coins) || []
+      const coins = holdings ? known(holdings).coins : []
       // The lineage of each coin of kind transfer or fill it holds, read once from the library
       // (coin_places) and kept, since a coin's lineage does not change: a live one of its own counts
       // nothing against the room (heldOut), and only received ones are settled (receivedOnly).
@@ -1985,16 +2125,16 @@ async function main () {
       if (waitText !== waitLog) { if (waitText) log('settles in parts the operator can take on now; waiting for its headroom:', waitText); waitLog = waitText }
       for (const g of fit.groups) {
         try {
-          const args = { leaves: g.leaves, ...(g.piece ? { piece: g.piece } : {}) }
-          const q = await cmd('quote', args)
-          const r = await cmd('participate', { ...args, shown: q.coins })
-          log('settling', g.leaves.length, 'received coins of', tickerOf(g.asset) + (g.piece ? ' in pieces of ' + g.piece : '') +
+          const out = await participateUnreserved({ cmd, atomic, reservations: firmCoins, leaves: g.leaves, extraArgs: g.piece ? { piece: g.piece } : {}, minLeaves: 1 })
+          if (out.skipped) { log('settle: skipped', tickerOf(g.asset), 'because a coin is reserved by a firm offer'); continue }
+          const r = out.result
+          log('settling', out.leaves.length, 'received coins of', tickerOf(g.asset) + (g.piece ? ' in pieces of ' + g.piece : '') +
             (outOfRoundFull ? ' (offers refused for what it holds out of round)' : half ? ' (past half its budget out of round)' : '') + ':',
             JSON.stringify((r.participations || []).map((p) => p.state || p.error)))
           const at = Date.now()
-          for (const d of g.leaves) { seen.delete(d); gaveUp.set(d, at); gave.add(d) }
+          for (const d of out.leaves) { seen.delete(d); gaveUp.set(d, at); gave.add(d) }
           saveGaveUp()
-          noteChange('given', g.leaves)
+          noteChange('given', out.leaves)
         } catch (e) { log('settle:', e.message) }
       }
       if (due.length) outOfRoundFull = false
@@ -2006,11 +2146,12 @@ async function main () {
         const merge = coinsToMerge(coins, a, cap(a), due, perAsset(cfg.coin_size, a, null), mergeMost(cfg, a, sizes.get(a) ?? null), sizes.get(a) ?? null)
         if (merge.length < 2) continue
         try {
-          const q = await cmd('quote', { leaves: merge })
-          const r = await cmd('participate', { leaves: merge, shown: q.coins })
-          for (const d of merge) gave.add(d)
-          noteChange('given', merge)
-          log('merging', merge.length, 'coins of', a.slice(0, 8), `(${n} held, at most ${cap(a)}):`, JSON.stringify((r.participations || []).map((p) => p.state || p.error)))
+          const out = await participateUnreserved({ cmd, atomic, reservations: firmCoins, leaves: merge, minLeaves: 2 })
+          if (out.skipped) { log('merge: skipped', a.slice(0, 8), 'because a coin is reserved by a firm offer'); continue }
+          const r = out.result
+          for (const d of out.leaves) gave.add(d)
+          noteChange('given', out.leaves)
+          log('merging', out.leaves.length, 'coins of', a.slice(0, 8), `(${n} held, at most ${cap(a)}):`, JSON.stringify((r.participations || []).map((p) => p.state || p.error)))
         } catch (e) { log('merge:', e.message) }
       }
       // Working coins: an asset it gives with fewer than WORKING_COUNT coins of a working size has
@@ -2025,12 +2166,19 @@ async function main () {
         const after = bookAfter(asNow(), a, [s.leaf], book)
         if (after.need > 0n && after.best < after.target) continue
         try {
-          const args = { leaves: [s.leaf], piece: s.piece, pieces: s.pieces }
-          const q = await cmd('quote', args)
-          // A library that does not cut a refresh into pieces answers no `pieces`: it would give the
-          // coin back whole, and the next pass would cut it again, so nothing is given up.
-          if (!q || !q.pieces) { if (!noPieces) log('working coins: this leaf library does not cut a refresh into pieces; coins are left as they are'); noPieces = true; continue }
-          const r = await cmd('participate', { ...args, shown: q.coins })
+          const out = await participateUnreserved({
+            cmd, atomic, reservations: firmCoins, leaves: [s.leaf],
+            extraArgs: { piece: s.piece, pieces: s.pieces }, minLeaves: 1,
+            // A library that does not cut a refresh into pieces answers no `pieces`: it would give the
+            // coin back whole, and the next pass would cut it again, so nothing is given up.
+            checkQuote: (q) => !!(q && q.pieces),
+          })
+          if (out.skipped) {
+            if (out.reason === 'quote') { if (!noPieces) log('working coins: this leaf library does not cut a refresh into pieces; coins are left as they are'); noPieces = true }
+            else log('working coins: skipped', tickerOf(a), 'because the coin is reserved by a firm offer')
+            continue
+          }
+          const r = out.result
           gaveUp.set(s.leaf, Date.now()); saveGaveUp(); gave.add(s.leaf); noteChange('given', [s.leaf])
           log('cutting a coin of', tickerOf(a), 'into', s.pieces, 'working coins of', s.piece, 'and a reserve:', JSON.stringify((r.participations || []).map((p) => p.state || p.error)))
         } catch (e) { log('working coins:', e.message) }
@@ -2051,6 +2199,7 @@ async function main () {
     const url = new URL(req.url, 'http://x')
     const p = url.pathname.replace(/\/+$/, '')
     let accepting = null   // the swap this request completes, kept from the sweep until it is answered
+    let acceptUnlock = null
     if (req.method === 'OPTIONS') return send(res, 200, {})
     let asked = null
     try {
@@ -2073,7 +2222,8 @@ async function main () {
         // In-tree quotes are cut to the room left in its instant budget; a pair cut to nothing is
         // named in `after_next_round`.
         // And none that wants an asset the operator refreshes no more of now.
-        const cut = capQuotes(quotesFrom(cfg.pairs, sp, new Map(), cfg.fee_margin || 0, liveRates(), cfg), wantRoomOf(view))
+        const deskHeld = desk ? desk.reserved() : new Map()
+        const cut = capQuotes(quotesFrom(cfg.pairs, sp, deskHeld, cfg.fee_margin || 0, liveRates(), cfg), wantRoomOf(view))
         const kept = withoutCapped([...cut.quotes, ...(desk ? desk.quotes(sp, cfg.fee_margin || 0) : [])], cut.later, capped)
         return send(res, 200, { operator: info.operator, genesis_hash: info.genesis_hash, as_of: Math.floor(holdings.at / 1000),
           quotes: kept.quotes, ...(kept.later.length ? { after_next_round: kept.later } : {}) })
@@ -2101,7 +2251,7 @@ async function main () {
           held_back_at_cap: named(stuckPrev), operator_headroom: lastInfo ? named(headroomOf(lastInfo)) : null,
           takes_in_none_of: [...capped].map(tickerOf), working_coin_sizes: named(sizes),
           not_offered: Object.fromEntries([...unoffered].map(([a, why]) => [tickerOf(a), why])),
-          kept_out_of_settle: keptLog || null, waiting_for_headroom: waitLog || null, open_offers: firm.size,
+          kept_out_of_settle: keptLog || null, waiting_for_headroom: waitLog || null, open_offers: firm.size, reserved_firm_coins: firmCoins.size(),
           btc_swaps: desk ? Object.entries([...desk.swaps.values()].reduce((m, x) => { m[x.state] = (m[x.state] || 0) + 1; return m }, {})).reduce((o, [k, v]) => ({ ...o, [k]: v }), {}) : null,
         })
       }
@@ -2130,7 +2280,10 @@ async function main () {
         const { pair, give, want } = t
         const o = await cmd('swap_offer', { give_asset: pair.give, give: String(give), want_asset: pair.want, want: String(want) }, true)
         const expires = Date.now() + (cfg.offer_ttl_seconds ?? 300) * 1000
-        firm.set(o.swap, { give_asset: pair.give, give, want_asset: pair.want, want, expires, source: src, leaves: leavesOf(o), made: madeBy(o, pair.want, want) })
+        const offerLeavesList = leavesOf(o)
+        if (!offerLeavesList.length) log('warn: firm offer', String(o.swap).slice(0, 12), 'named no input leaves; coin reservation skipped')
+        firm.set(o.swap, { give_asset: pair.give, give, want_asset: pair.want, want, expires, source: src, leaves: offerLeavesList, made: madeBy(o, pair.want, want) })
+        firmCoins.reserve(o.swap, offerLeavesList, expires)
         // Its coins held for the offer from now on, and read again at once, ahead of the queue (a
         // quote's 90 s hold lets only such commands run), which corrects the book (#659).
         noteChange('offered', leavesOf(o), [], o.swap)
@@ -2143,12 +2296,13 @@ async function main () {
         const id = String(b.swap)
         completing.set(id, (completing.get(id) || 0) + 1)
         accepting = id
+        acceptUnlock = await acceptQueue.acquire(id)
         const st = await swapState(b.swap, true)
-        if (st === 'done') return send(res, 200, { swap: b.swap, state: 'done' })
+        if (st === 'done') { firm.delete(b.swap); firmCoins.release(b.swap); return send(res, 200, { swap: b.swap, state: 'done' }) }
         // An offer whose completion the operator refused is gone: asked again, the same answer, at
         // once, with the offer made in its place (`gone`).
         if (gone.has(b.swap)) return send(res, 409, gone.get(b.swap).body)
-        if (st !== 'open') return send(res, 409, notOpenAnswer(st))
+        if (st !== 'open') { firm.delete(b.swap); firmCoins.release(b.swap); return send(res, 409, notOpenAnswer(st)) }
         let r
         try { r = await cmd('swap_complete', { accept: String(b.accept || '') }, true) } catch (e) {
           if (!completionRefused(e)) throw e
@@ -2159,6 +2313,7 @@ async function main () {
           if (e.kind !== 'swap_refused') await cmd('swap_cancel', { swap: String(b.swap) }, true).catch((x) => log('cancel', String(b.swap).slice(0, 12), x.message))
           const f = firm.get(b.swap)
           firm.delete(b.swap)
+          firmCoins.release(b.swap)
           forgetChange(b.swap)
           let again = null
           if (f) {
@@ -2166,6 +2321,9 @@ async function main () {
               // A maker whose sync is stale makes no new price, as the firm routes make none.
               const stopped = stoppedNow()
               if (stopped) throw new Error('stopped: ' + stopped)
+              // If the maker's own coin was refused (e.g. spent elsewhere or not held), re-read
+              // holdings first so the replacement offer sizes on another eligible coin.
+              if (e.whose !== 'taker') await readHoldings(true).catch(() => {})
               // Priced as a firm offer is now, with its checks; made only when the live price asks
               // no more than the gone offer did, so a refused acceptance never holds a price.
               const t = await firmTerms({ give_asset: f.give_asset, want_asset: f.want_asset, give: String(f.give) })
@@ -2177,8 +2335,11 @@ async function main () {
                 if (cap) { log('no new offer for', String(b.swap).slice(0, 12) + ':', cap); return null }
                 const o = await cmd('swap_offer', { give_asset: f.give_asset, give: String(f.give), want_asset: f.want_asset, want: String(want) }, true)
                 const expires = Date.now() + (cfg.offer_ttl_seconds ?? 300) * 1000
-                firm.set(o.swap, { ...f, source: src, want, expires, leaves: leavesOf(o), made: madeBy(o, f.want_asset, want) })
-                noteChange('offered', leavesOf(o), [], o.swap)
+                const againLeaves = leavesOf(o)
+                if (!againLeaves.length) log('warn: firm offer', String(o.swap).slice(0, 12), 'named no input leaves; coin reservation skipped')
+                firm.set(o.swap, { ...f, source: src, want, expires, leaves: againLeaves, made: madeBy(o, f.want_asset, want) })
+                firmCoins.reserve(o.swap, againLeaves, expires)
+                noteChange('offered', againLeaves, [], o.swap)
                 return { swap: o.swap, offer: o.offer, give: String(f.give), want: String(want), expires_at: Math.floor(expires / 1000) }
               })
             } catch (x) { log('no new offer for', String(b.swap).slice(0, 12) + ':', x.message) }
@@ -2187,6 +2348,7 @@ async function main () {
           const body = goneAnswer(b.swap, e, again)
           gone.set(b.swap, { body, at: Date.now() })
           for (const [k, v] of gone) if (Date.now() - v.at > GONE_KEEP_MS) gone.delete(k)
+          if (gone.size > 4096) { for (const k of [...gone.keys()].slice(0, gone.size - 4096)) gone.delete(k) }
           log('refused completion', String(b.swap).slice(0, 12), (e.whose ? `(the ${e.whose}'s coin)` : '') + ':', e.message,
             again ? '; offered again as ' + again.swap.slice(0, 12) : '; no new offer')
           return send(res, 409, body)
@@ -2194,6 +2356,7 @@ async function main () {
         const f = firm.get(b.swap)
         if (f) reportTrade({ rail: 'leaf-maker', id: b.swap, give_asset: f.give_asset, give: f.give, want_asset: f.want_asset, want: f.want })
         firm.delete(b.swap)
+        firmCoins.release(b.swap)
         // The offer's coins spent, its change and what it was paid out of round and not read yet;
         // read again at once, ahead of the queue, which corrects the book (#659).
         if (f) noteChange('done', f.leaves, f.made, b.swap)
@@ -2209,10 +2372,14 @@ async function main () {
         // cancelled, the coins are read again ahead of the queue, so the coin the offer held is
         // quoted again at once rather than at the upkeep's next pass.
         firm.delete(b.swap)
-        cmd('swap_cancel', { swap: String(b.swap || '') }, true)
-          .then((x) => { forgetChange(String(b.swap || '')); return x })
+        const swapId = String(b.swap || '')
+        cmd('swap_cancel', { swap: swapId }, true)
+          .then((x) => { forgetChange(swapId); firmCoins.release(swapId); return x })
           .then(() => readHoldings(true).catch(() => {}))
-          .catch((e) => { if (!/not open|no such|unknown/i.test(e.message)) log('release', e.message) })
+          .catch((e) => {
+            if (/not open|no such|unknown/i.test(e.message)) { forgetChange(swapId); firmCoins.release(swapId) }
+            else log('release', e.message)
+          })
         return send(res, 200, { swap: b.swap, state: 'releasing' })
       }
       return send(res, 404, { error: 'no such path' })
@@ -2225,6 +2392,7 @@ async function main () {
       }
       return send(res, 409, { error: e.message, kind: e.kind || null, ...(full ? { after_next_round: true } : {}) })
     } finally {
+      if (acceptUnlock) acceptUnlock()
       if (accepting != null) { const n = completing.get(accepting) - 1; if (n) completing.set(accepting, n); else completing.delete(accepting) }
     }
   })

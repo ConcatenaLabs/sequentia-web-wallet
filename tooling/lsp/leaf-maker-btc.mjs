@@ -1220,5 +1220,5 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     return null
   }
 
-  return { quotes, route, tick, stepNow, swaps }
+  return { quotes, route, tick, stepNow, swaps, reserved }
 }
