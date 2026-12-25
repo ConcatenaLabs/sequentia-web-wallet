@@ -1511,23 +1511,112 @@ export function slicesFor (p0, spendable, held, margin, rates = new Map(), cfg =
   return slices.length ? { slices, min, pair: p } : null
 }
 
-const NOT_HELD_TERMINAL = /\bcoin\s+([0-9a-f]{6,64})\S*\s+is\s+(live|spent|given|forfeited|offered|exited|lost)\s+now,\s*not held for the swap\b/i
-const DOUBLE_SPEND_REFUSAL = /\b409\s+double_spend\b|\bis already spent\b/i
+const NOT_HELD_TERMINAL = /^(?:refused:\s*)?coin\s+([0-9a-f]{6,64})(?:…|\.\.\.)?\s+is\s+(live|spent|given|forfeited|offered|exited|lost)\s+now,\s*not held for the swap$/i
+const SENDING_NOT_HELD = /\bcoin\s+\S+\s+is\s+sending\s+now,\s*not\s+held\s+for\s+the\s+swap\b/i
+const DOUBLE_SPEND_REFUSAL = /^(?:refused:\s*)?(?:409\s+double_spend|the\s+(?:server|operator)\s+refused\s+(?:cosign_transfer|the\s+swap's\s+completion)\s*\(\s*409\s+double_spend\s*\)(?::\s*leaf\s+[0-9a-f]{6,64}(?:…|\.\.\.)?\s+is\s+already\s+spent(?::\s*the\s+server\s+co-signs\s+one\s+spend\s+of\s+a\s+leaf)?(?:;\s*the\s+offer\s+is\s+withdrawn)?)?|leaf\s+[0-9a-f]{6,64}(?:…|\.\.\.)?\s+is\s+already\s+spent(?::\s*the\s+server\s+co-signs\s+one\s+spend\s+of\s+a\s+leaf)?)$/i
+const MARGIN_REFUSAL = /^(?:refused:\s*)?(?:422\s+margin|(?:the\s+(?:server|operator)\s+refused\s+(?:cosign_transfer|the\s+swap's\s+completion)\s*\(\s*422\s+margin\s*\):\s*)?a\s+margin\s+is\s+outside\s+the\s+bounds:\s*(?:the\s+reassignment\s+leaves\s+no\s+margin\s+that\s+pays\s+its\s+fee:\s*at\s+least\s+\d+\s+of\s+asset\s+[0-9a-f]{64}(?:,\s*or\s+\d+\s+of\s+asset\s+[0-9a-f]{64})*|the\s+reassignment\s+leaves\s+\d+\s+of\s+asset\s+[0-9a-f]{64}\s+for\s+its\s+fee;\s*the\s+operator\s+takes\s+at\s+most\s+\d+|input\s+\d+'s\s+checkpoint\s+leaves\s+\d+\s+of\s+asset\s+[0-9a-f]{64}\s+for\s+its\s+fee;\s*the\s+operator\s+takes\s+\d+\s+to\s+\d+)(?:;\s*the\s+offer\s+is\s+withdrawn)?|the\s+acceptance\s+takes\s+\d+\s+of\s+asset\s+[0-9a-f]{64}\s+out\s+of\s+what\s+the\s+offer\s+gives\s+into\s+the\s+margin(?:;\s*its\s+coins\s+beyond\s+the\s+first\s+take\s+at\s+most\s+\d+\s+at\s+the\s+operator's\s+floor\s+now|,\s*and\s+pays\s+from\s+one\s+coin,\s*which\s+the\s+offer's\s+margin\s+covers))$/i
 const COIN_ID_IN_MSG = /\b(?:coin|leaf)\s+([0-9a-f]{6,64})\b/i
+const normStr = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+const CANCEL_BOOL_FLAGS = ['cancelled', 'done', 'unknown', 'acceptance_stands']
+const cancelFlagsValid = (r) => CANCEL_BOOL_FLAGS.every((k) => r[k] === undefined || typeof r[k] === 'boolean')
+
+// Extract the swap id from a serialized acceptance (`<prefix>:<hex JSON>`), or null when unreadable.
+export function acceptSwapId (text) {
+  try {
+    const raw = typeof text === 'string' ? text : ''
+    const i = raw.indexOf(':')
+    if (i < 0) return null
+    const hex = raw.slice(i + 1)
+    if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return null
+    const o = JSON.parse(new TextDecoder().decode(Uint8Array.from(hex.match(/../g), (b) => parseInt(b, 16))))
+    return o && typeof o.swap === 'string' && o.swap ? o.swap : null
+  } catch { return null }
+}
+
+// Validate POST /v1/accept payload fail-closed without coercing non-string fields: both `swap`
+// and `accept` must be non-empty strings, and `accept` must decode to a serialized acceptance
+// naming the exact same swap id.
+export function validateAcceptRequest (b) {
+  if (!b || typeof b !== 'object') return { error: 'the body is not JSON' }
+  if (typeof b.swap !== 'string' || !b.swap) return { error: 'swap must be a non-empty string' }
+  if (typeof b.accept !== 'string' || !b.accept) return { error: 'accept must be a non-empty string' }
+  const accSwap = acceptSwapId(b.accept)
+  if (!accSwap) return { error: 'the acceptance is unreadable or names no swap' }
+  if (accSwap !== b.swap) return { error: `the acceptance is for swap ${accSwap}, not ${b.swap}` }
+  return { swap: b.swap, accept: b.accept }
+}
 
 // A completion the operator refused (`swap_complete`): the library's `swap_refused`, or, from a
 // library that leaves such an offer open, the server's own refusal, or a local refusal showing the
 // offer's coin is no longer held for the swap (live, spent, given, forfeited, offered, exited, or
-// lost — never `sending`, which may still have been co-signed). Nothing was co-signed. Any other
-// answer (the operator not reached, the request standing to be posted again) is not one.
+// lost — never `sending`, which may still have been co-signed) or that the swap's margin is out of
+// bounds (422 margin or an acceptance top-up refused before signing). Nothing was co-signed. Any
+// other answer (the operator not reached, the request standing to be posted again) is not one.
 export function completionRefused (e) {
-  if (!e) return false
-  if (e.kind === 'swap_refused' || e.kind === 'server_refused') return true
-  if (e.kind && e.kind !== 'refused') return false
-  const msg = String(e.message || '')
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return false
+  const msg = typeof e.message === 'string' ? e.message.trim() : ''
+  if (SENDING_NOT_HELD.test(msg)) return false
+  if (e.status != null && (typeof e.status !== 'number' || !Number.isInteger(e.status) || e.status < 400 || e.status >= 500)) return false
+  if (e.code != null && typeof e.code !== 'string') return false
+  if (e.coin != null && typeof e.coin !== 'string') return false
+  if (e.whose != null && typeof e.whose !== 'string') return false
+  if (e.kind != null) {
+    if (typeof e.kind !== 'string') return false
+    const kind = normStr(e.kind)
+    if (!kind) return false
+    if (kind === 'swap_refused' || kind === 'server_refused') return true
+    if (kind !== 'refused') return false
+  }
+  const code = normStr(e.code)
+  if (code === 'margin') return true
   if (NOT_HELD_TERMINAL.test(msg)) return true
   if (DOUBLE_SPEND_REFUSAL.test(msg)) return true
+  if (MARGIN_REFUSAL.test(msg)) return true
   return false
+}
+
+// Reconcile a refused completion before caching or answering `gone: true`: `swap_refused` already
+// withdrew the offer inside the library; any other refused completion cancels the offer first
+// (using an atomic sending-coin check when provided) and inspects the outcome. If cancellation
+// discovers this swap is done, answer 'done' rather than 'gone'; if cancellation is held, fails,
+// mismatches the swap id, or carries malformed/uncertain/contradictory flags, answer 'uncertain'
+// so the maker neither caches `gone: true` nor frees coin reservations prematurely.
+// -> 'gone' | 'done' | 'uncertain'.
+export async function reconcileRefusedCompletion (swap, e, cancel, log = () => {}) {
+  const target = String(swap)
+  if (e && e.swap !== undefined && (typeof e.swap !== 'string' || e.swap !== target)) {
+    log('cancel', target.slice(0, 12), 'refusal swap mismatch:', String(e.swap))
+    return 'uncertain'
+  }
+  if (e && normStr(e.kind) === 'swap_refused' && typeof e.swap === 'string' && e.swap === target) return 'gone'
+  try {
+    const r = await cancel(target)
+    if (!r || typeof r !== 'object') { log('cancel', target.slice(0, 12), 'uncertain: empty result'); return 'uncertain' }
+    if (r.held != null && r.held !== false) { log('cancel', target.slice(0, 12), 'held:', r.held, r.error && r.error.message || ''); return 'uncertain' }
+    if (r.swap !== undefined && (typeof r.swap !== 'string' || r.swap !== target)) { log('cancel', target.slice(0, 12), 'swap mismatch:', String(r.swap)); return 'uncertain' }
+    if (!cancelFlagsValid(r)) { log('cancel', target.slice(0, 12), 'uncertain: malformed flags'); return 'uncertain' }
+    if (r.unknown === true || r.acceptance_stands === true) { log('cancel', target.slice(0, 12), 'uncertain:', r.note || r.error || ''); return 'uncertain' }
+    if (r.done === true && r.cancelled !== true) return 'done'
+    if (r.cancelled === true && r.done !== true) return 'gone'
+    log('cancel', target.slice(0, 12), 'uncertain:', r.note || r.error || JSON.stringify(r))
+    return 'uncertain'
+  } catch (x) {
+    if (x && typeof x === 'object') {
+      if (x.swap !== undefined && (typeof x.swap !== 'string' || x.swap !== target)) {
+        log('cancel', target.slice(0, 12), 'cancel error swap mismatch:', String(x.swap))
+        return 'uncertain'
+      }
+      if (x.kind != null && (typeof x.kind !== 'string' || normStr(x.kind) !== 'refused')) {
+        log('cancel', target.slice(0, 12), 'cancel error non-refusal kind:', String(x.kind))
+        return 'uncertain'
+      }
+    }
+    const msg = typeof (x && x.message) === 'string' ? x.message.trim() : ''
+    const m = /^(?:refused:\s*)?swap\s+(\S+)\s+is\s+done$/i.exec(msg)
+    if (m && m[1] === target) return 'done'
+    log('cancel', target.slice(0, 12), msg)
+    return 'uncertain'
+  }
 }
 
 // What the offer made in place of a gone one asks, from the live price `live` (what a firm offer
@@ -1548,14 +1637,39 @@ export function notOpenAnswer (st) {
 // acceptance handed over again.
 export const GONE_KEEP_MS = 15 * 60 * 1000
 
+// Format a non-gone HTTP 409 refusal body without coercing falsy error kinds (false, 0, ''),
+// dropping malformed status/code/coin/whose metadata, or stringifying non-object/array exceptions
+// as refusals, so downstream classifiers never misclassify uncertain maker errors as terminal.
+export function httpRefusalBody (e, full = false, notGone = false) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) {
+    return { error: String(e), kind: 'error', ...(notGone ? { gone: false } : {}), ...(full ? { after_next_round: true } : {}) }
+  }
+  const msg = typeof e.message === 'string' ? e.message : ''
+  const kind = 'kind' in e && e.kind !== undefined ? e.kind : null
+  return {
+    error: msg,
+    kind,
+    ...('code' in e && e.code !== undefined ? { code: e.code } : {}),
+    ...('coin' in e && e.coin !== undefined ? { coin: e.coin } : {}),
+    ...('whose' in e && e.whose !== undefined ? { whose: e.whose } : {}),
+    ...('status' in e && e.status !== undefined ? { status: e.status } : {}),
+    ...(notGone ? { gone: false } : {}),
+    ...(full ? { after_next_round: true } : {}),
+  }
+}
+
 // The answer to an acceptance whose completion the operator refused: the offer is gone (`gone`),
 // whose coin the operator named (`whose`: 'taker' when the wallet's own coin was spent elsewhere,
 // which it learns by cancelling its acceptance), and the offer made in its place at the same
 // price (`offer`, the shape of a firm offer's answer), or none.
 export function goneAnswer (swap, e, again) {
   const msg = String((e && e.message) || 'the operator refused the completion')
-  const code = (e && e.code) || (NOT_HELD_TERMINAL.test(msg) ? 'not_held' : DOUBLE_SPEND_REFUSAL.test(msg) ? 'coin_spent' : null)
-  const coin = (e && e.coin) || ((COIN_ID_IN_MSG.exec(msg) || [])[1]) || null
+  const trimmed = msg.trim()
+  const rawCode = e ? normStr(e.code) : ''
+  const code = rawCode || (NOT_HELD_TERMINAL.test(trimmed) ? 'not_held' : DOUBLE_SPEND_REFUSAL.test(trimmed) ? 'coin_spent' : MARGIN_REFUSAL.test(trimmed) ? 'margin' : null)
+  const rawCoin = e ? normStr(e.coin) : ''
+  const extracted = (COIN_ID_IN_MSG.exec(trimmed) || [])[1]
+  const coin = rawCoin || (extracted ? extracted.toLowerCase() : null)
   return { error: msg, swap: String(swap), gone: true,
     code, whose: (e && e.whose) || null, coin, ...(again ? { offer: again } : {}) }
 }
@@ -2292,29 +2406,48 @@ async function main () {
           'in', Date.now() - asked, 'ms')
         return send(res, 200, { swap: o.swap, offer: o.offer, give: String(give), want: String(want), expires_at: Math.floor(expires / 1000) })
       }, (e) => { throw e })
+      const finishAcceptDone = (doneId = b.swap) => {
+        const f = firm.get(b.swap)
+        if (f) reportTrade({ rail: 'leaf-maker', id: b.swap, give_asset: f.give_asset, give: f.give, want_asset: f.want_asset, want: f.want })
+        firm.delete(b.swap)
+        firmCoins.release(b.swap)
+        // The offer's coins spent, its change and what it was paid out of round and not read yet;
+        // read again at once, ahead of the queue, which corrects the book (#659).
+        if (f) noteChange('done', f.leaves, f.made, b.swap)
+        readHoldings(true).catch(() => {})
+        log('done', String(doneId || b.swap).slice(0, 12))
+        return send(res, 200, { swap: b.swap, state: 'done' })
+      }
       if (p === '/v1/accept') {
-        const id = String(b.swap)
+        const reqAccept = validateAcceptRequest(b)
+        if (reqAccept.error) return send(res, 400, { error: reqAccept.error })
+        const id = reqAccept.swap
         completing.set(id, (completing.get(id) || 0) + 1)
         accepting = id
         acceptUnlock = await acceptQueue.acquire(id)
-        const st = await swapState(b.swap, true)
-        if (st === 'done') { firm.delete(b.swap); firmCoins.release(b.swap); return send(res, 200, { swap: b.swap, state: 'done' }) }
+        const st = await swapState(id, true)
+        if (st === 'done') return finishAcceptDone(id)
         // An offer whose completion the operator refused is gone: asked again, the same answer, at
         // once, with the offer made in its place (`gone`).
-        if (gone.has(b.swap)) return send(res, 409, gone.get(b.swap).body)
-        if (st !== 'open') { firm.delete(b.swap); firmCoins.release(b.swap); return send(res, 409, notOpenAnswer(st)) }
+        if (gone.has(id)) return send(res, 409, gone.get(id).body)
+        if (st !== 'open') { firm.delete(id); firmCoins.release(id); return send(res, 409, notOpenAnswer(st)) }
         let r
-        try { r = await cmd('swap_complete', { accept: String(b.accept || '') }, true) } catch (e) {
+        try { r = await cmd('swap_complete', { accept: reqAccept.accept }, true) } catch (e) {
           if (!completionRefused(e)) throw e
           // The operator refused it: nothing was co-signed and the offer is withdrawn, its coins the
-          // maker's again (a library that leaves it open has it cancelled here). The taker is told at
-          // once, with a new offer at the same price from what the maker holds now when it can make
-          // one, so the wallet goes ahead in seconds rather than handing the acceptance over again.
-          if (e.kind !== 'swap_refused') await cmd('swap_cancel', { swap: String(b.swap) }, true).catch((x) => log('cancel', String(b.swap).slice(0, 12), x.message))
-          const f = firm.get(b.swap)
-          firm.delete(b.swap)
-          firmCoins.release(b.swap)
-          forgetChange(b.swap)
+          // maker's again (a library that leaves it open has it cancelled atomically here after
+          // verifying no coin is sending). The taker is told at once, with a new offer at the same
+          // price from what the maker holds now when it can make one, so the wallet goes ahead in
+          // seconds rather than handing the acceptance over again.
+          const f0 = firm.get(id)
+          const outcome = await reconcileRefusedCompletion(id, e,
+            (swapId) => cancelOffer({ atomic, swap: swapId, leaves: (f0 && f0.leaves) || [], keep: () => false }), log)
+          if (outcome === 'done') return finishAcceptDone(id)
+          if (outcome !== 'gone') throw Object.assign(new Error('could not confirm swap cancellation after refusal: ' + e.message), { kind: 'uncertain' })
+          const f = firm.get(id)
+          firm.delete(id)
+          firmCoins.release(id)
+          forgetChange(id)
           let again = null
           if (f) {
             try {
@@ -2328,11 +2461,11 @@ async function main () {
               // no more than the gone offer did, so a refused acceptance never holds a price.
               const t = await firmTerms({ give_asset: f.give_asset, want_asset: f.want_asset, give: String(f.give) })
               const want = t.refused ? null : againWant(f.want, t.want)
-              if (want == null) log('no new offer for', String(b.swap).slice(0, 12) + ':', t.refused ? t.refused[1].error : `the price moved (${t.want} for ${f.want} asked before)`)
+              if (want == null) log('no new offer for', id.slice(0, 12) + ':', t.refused ? t.refused[1].error : `the price moved (${t.want} for ${f.want} asked before)`)
               else again = await admitFirm(async () => {
                 const src = f.source || requestSource(req)
                 const cap = firmReservationRefusal(firm.values(), src, cfg)
-                if (cap) { log('no new offer for', String(b.swap).slice(0, 12) + ':', cap); return null }
+                if (cap) { log('no new offer for', id.slice(0, 12) + ':', cap); return null }
                 const o = await cmd('swap_offer', { give_asset: f.give_asset, give: String(f.give), want_asset: f.want_asset, want: String(want) }, true)
                 const expires = Date.now() + (cfg.offer_ttl_seconds ?? 300) * 1000
                 const againLeaves = leavesOf(o)
@@ -2342,27 +2475,21 @@ async function main () {
                 noteChange('offered', againLeaves, [], o.swap)
                 return { swap: o.swap, offer: o.offer, give: String(f.give), want: String(want), expires_at: Math.floor(expires / 1000) }
               })
-            } catch (x) { log('no new offer for', String(b.swap).slice(0, 12) + ':', x.message) }
+            } catch (x) { log('no new offer for', id.slice(0, 12) + ':', x.message) }
           }
           readHoldings(true).catch(() => {})
-          const body = goneAnswer(b.swap, e, again)
-          gone.set(b.swap, { body, at: Date.now() })
+          const body = goneAnswer(id, e, again)
+          gone.set(id, { body, at: Date.now() })
           for (const [k, v] of gone) if (Date.now() - v.at > GONE_KEEP_MS) gone.delete(k)
           if (gone.size > 4096) { for (const k of [...gone.keys()].slice(0, gone.size - 4096)) gone.delete(k) }
-          log('refused completion', String(b.swap).slice(0, 12), (e.whose ? `(the ${e.whose}'s coin)` : '') + ':', e.message,
+          log('refused completion', id.slice(0, 12), (e.whose ? `(the ${e.whose}'s coin)` : '') + ':', e.message,
             again ? '; offered again as ' + again.swap.slice(0, 12) : '; no new offer')
           return send(res, 409, body)
         }
-        const f = firm.get(b.swap)
-        if (f) reportTrade({ rail: 'leaf-maker', id: b.swap, give_asset: f.give_asset, give: f.give, want_asset: f.want_asset, want: f.want })
-        firm.delete(b.swap)
-        firmCoins.release(b.swap)
-        // The offer's coins spent, its change and what it was paid out of round and not read yet;
-        // read again at once, ahead of the queue, which corrects the book (#659).
-        if (f) noteChange('done', f.leaves, f.made, b.swap)
-        readHoldings(true).catch(() => {})
-        log('done', String(r.swap).slice(0, 12))
-        return send(res, 200, { swap: b.swap, state: 'done' })
+        if (!r || typeof r !== 'object' || typeof r.swap !== 'string' || r.swap !== id) {
+          throw Object.assign(new Error(`swap_complete returned swap ${r && r.swap}, not ${id}`), { kind: 'uncertain' })
+        }
+        return finishAcceptDone(r.swap)
       }
       if (p === '/v1/release') {
         // Answered at once: the cancel goes into the library's queue ahead of the upkeep, and a
@@ -2390,7 +2517,7 @@ async function main () {
         log('holds out of round, by its last reading:', outOfRoundSummary(holdings && holdings.coins, tickerOf, lineageOf), '; asked to take', asked && asked.want_asset ? tickerOf(asked.want_asset) : '?')
         outOfRoundFull = true; readRoom(true).catch(() => {}); setImmediate(tick)
       }
-      return send(res, 409, { error: e.message, kind: e.kind || null, ...(full ? { after_next_round: true } : {}) })
+      return send(res, 409, httpRefusalBody(e, full, p === '/v1/accept'))
     } finally {
       if (acceptUnlock) acceptUnlock()
       if (accepting != null) { const n = completing.get(accepting) - 1; if (n) completing.set(accepting, n); else completing.delete(accepting) }
