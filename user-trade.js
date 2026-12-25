@@ -115,34 +115,79 @@ export function operatorInfoCache (read, now = () => Date.now()) {
 }
 
 // A refusal from POST /v1/accept that means the swap offer is terminally gone and retrying the
-// same acceptance can never succeed: either the maker set `gone: true`, returned a terminal
-// refusal code (`coin_spent`, `quote_stale`, `not_held`, `double_spend`) on HTTP 409, or (for
-// older makers) answered HTTP 409 with a non-sending "not held for the swap" or double_spend
-// message. A coin still `sending`, a swap reported `cancelled`/`unknown`, HTTP 5xx, or a network
-// error is never treated as gone (the completion may still have been co-signed). -> normalized gone
-// body, or null.
-const TERMINAL_ACCEPT_CODES = new Set(['coin_spent', 'quote_stale', 'not_held', 'double_spend'])
-const TERMINAL_NOT_HELD_RE = /\bcoin\s+([0-9a-f]{6,64})\S*\s+is\s+(live|spent|given|forfeited|offered|exited|lost)\s+now,\s*not held for the swap\b/i
-const TERMINAL_SPENT_RE = /\b409\s+double_spend\b|\bdouble_spend\b.*\balready spent\b|\bleaf\s+([0-9a-f]{6,64})\S*\s+is already spent\b/i
+// same acceptance can never succeed: either the maker set `gone: true` on HTTP 409, returned a
+// terminal refusal code (`coin_spent`, `quote_stale`, `not_held`, `double_spend`, `margin`) on
+// HTTP 409, or (for older makers) answered HTTP 409 with a non-sending "not held for the swap",
+// double_spend, or margin refusal message. A coin still `sending`, a swap reported
+// `cancelled`/`unknown`, a non-refusal error kind (`unreachable`, `internal`, `timeout`,
+// `uncertain`), HTTP 5xx, or a network error is never treated as gone (the completion may still
+// have been co-signed). -> normalized gone body, or null.
+const TERMINAL_ACCEPT_CODES = new Set(['coin_spent', 'quote_stale', 'not_held', 'double_spend', 'margin'])
+const ALLOWED_REFUSAL_KINDS = new Set(['refused', 'swap_refused', 'server_refused'])
+const TERMINAL_NOT_HELD_RE = /^(?:refused:\s*)?coin\s+([0-9a-f]{6,64})(?:…|\.\.\.)?\s+is\s+(live|spent|given|forfeited|offered|exited|lost)\s+now,\s*not held for the swap$/i
+const TERMINAL_SENDING_RE = /\bcoin\s+\S+\s+is\s+sending\s+now,\s*not\s+held\s+for\s+the\s+swap\b/i
+const TERMINAL_SPENT_RE = /^(?:refused:\s*)?(?:409\s+double_spend|the\s+(?:server|operator)\s+refused\s+(?:cosign_transfer|the\s+swap's\s+completion)\s*\(\s*409\s+double_spend\s*\)(?::\s*leaf\s+[0-9a-f]{6,64}(?:…|\.\.\.)?\s+is\s+already\s+spent(?::\s*the\s+server\s+co-signs\s+one\s+spend\s+of\s+a\s+leaf)?(?:;\s*the\s+offer\s+is\s+withdrawn)?)?|leaf\s+[0-9a-f]{6,64}(?:…|\.\.\.)?\s+is\s+already\s+spent(?::\s*the\s+server\s+co-signs\s+one\s+spend\s+of\s+a\s+leaf)?)$/i
+const TERMINAL_MARGIN_RE = /^(?:refused:\s*)?(?:422\s+margin|(?:the\s+(?:server|operator)\s+refused\s+(?:cosign_transfer|the\s+swap's\s+completion)\s*\(\s*422\s+margin\s*\):\s*)?a\s+margin\s+is\s+outside\s+the\s+bounds:\s*(?:the\s+reassignment\s+leaves\s+no\s+margin\s+that\s+pays\s+its\s+fee:\s*at\s+least\s+\d+\s+of\s+asset\s+[0-9a-f]{64}(?:,\s*or\s+\d+\s+of\s+asset\s+[0-9a-f]{64})*|the\s+reassignment\s+leaves\s+\d+\s+of\s+asset\s+[0-9a-f]{64}\s+for\s+its\s+fee;\s*the\s+operator\s+takes\s+at\s+most\s+\d+|input\s+\d+'s\s+checkpoint\s+leaves\s+\d+\s+of\s+asset\s+[0-9a-f]{64}\s+for\s+its\s+fee;\s*the\s+operator\s+takes\s+\d+\s+to\s+\d+)(?:;\s*the\s+offer\s+is\s+withdrawn)?|the\s+acceptance\s+takes\s+\d+\s+of\s+asset\s+[0-9a-f]{64}\s+out\s+of\s+what\s+the\s+offer\s+gives\s+into\s+the\s+margin(?:;\s*its\s+coins\s+beyond\s+the\s+first\s+take\s+at\s+most\s+\d+\s+at\s+the\s+operator's\s+floor\s+now|,\s*and\s+pays\s+from\s+one\s+coin,\s*which\s+the\s+offer's\s+margin\s+covers))$/i
 const TERMINAL_COIN_RE = /\b(?:coin|leaf)\s+([0-9a-f]{6,64})\b/i
+const normAcceptStr = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+const CANCEL_STATUS_FLAGS = ['cancelled', 'done', 'unknown', 'acceptance_stands']
+function cancelResultState (c, swap) {
+  if (!c || typeof c !== 'object') return { valid: false, done: false, cancelled: false, unknown: false }
+  if (c.held != null && c.held !== false) return { valid: false, done: false, cancelled: false, unknown: false }
+  if (c.swap !== undefined && (typeof c.swap !== 'string' || (typeof swap === 'string' && c.swap !== swap))) return { valid: false, done: false, cancelled: false, unknown: false }
+  if (!CANCEL_STATUS_FLAGS.every((k) => c[k] === undefined || typeof c[k] === 'boolean')) return { valid: false, done: false, cancelled: false, unknown: false }
+  const unknown = c.unknown === true
+  const stands = c.acceptance_stands === true
+  const done = c.done === true && c.cancelled !== true && !unknown && !stands
+  const cancelled = c.cancelled === true && c.done !== true && !unknown && !stands
+  return { valid: true, done, cancelled, unknown }
+}
 export function acceptRefusalGone (e, swap = null) {
-  if (!e) return null
-  const body = e.body && typeof e.body === 'object' ? e.body : null
-  if (body && body.gone) return body
+  if (!e || typeof e !== 'object') return null
   if (e.status !== 409) return null
-  const msg = String((body && body.error) || e.message || '')
-  const rawCode = body && body.code ? String(body.code).toLowerCase() : null
+  const body = e.body && typeof e.body === 'object' ? e.body : null
+  if (body && body.error != null && typeof body.error !== 'string') return null
+  const rawMsg = typeof (body && body.error) === 'string' ? body.error : (typeof e.message === 'string' ? e.message : '')
+  const msg = rawMsg.trim()
+  if (TERMINAL_SENDING_RE.test(msg)) return null
+  if (body) {
+    if (body.state != null) return null
+    if (body.kind != null && !ALLOWED_REFUSAL_KINDS.has(normAcceptStr(body.kind))) return null
+    if (body.swap !== undefined && (typeof body.swap !== 'string' || (swap != null && body.swap !== swap))) return null
+    if (body.gone !== undefined && typeof body.gone !== 'boolean') return null
+    if (body.gone === false) return null
+    if (body.code != null && typeof body.code !== 'string') return null
+    if (body.coin != null && typeof body.coin !== 'string') return null
+    if (body.whose != null && typeof body.whose !== 'string') return null
+    if (body.status != null && (typeof body.status !== 'number' || !Number.isInteger(body.status) || body.status < 400 || body.status >= 500)) return null
+    if (body.gone === true) {
+      const normCode = body.code != null ? (normAcceptStr(body.code) || null) : undefined
+      const normCoin = body.coin != null ? (normAcceptStr(body.coin) || null) : undefined
+      if ((normCode !== undefined && normCode !== body.code) || (normCoin !== undefined && normCoin !== body.coin)) {
+        return { ...body, ...(normCode !== undefined ? { code: normCode } : {}), ...(normCoin !== undefined ? { coin: normCoin } : {}) }
+      }
+      return body
+    }
+  }
+  const rawCode = body ? normAcceptStr(body.code) : ''
+  const rawCoin = body ? normAcceptStr(body.coin) : ''
+  const extracted = (TERMINAL_COIN_RE.exec(msg) || [])[1]
+  const coin = rawCoin || (extracted ? extracted.toLowerCase() : null)
   if (rawCode && TERMINAL_ACCEPT_CODES.has(rawCode)) {
-    return { ...(body || {}), error: msg, swap: (body && body.swap) || swap || null, gone: true, code: rawCode,
-      whose: (body && body.whose) || null, coin: (body && body.coin) || ((TERMINAL_COIN_RE.exec(msg) || [])[1]) || null }
+    return { ...(body || {}), error: rawMsg, swap: (body && body.swap) || swap || null, gone: true, code: rawCode,
+      whose: (body && body.whose) || null, coin }
   }
   if (TERMINAL_NOT_HELD_RE.test(msg)) {
-    return { ...(body || {}), error: msg, swap: (body && body.swap) || swap || null, gone: true, code: 'not_held',
-      whose: (body && body.whose) || null, coin: (body && body.coin) || ((TERMINAL_COIN_RE.exec(msg) || [])[1]) || null }
+    return { ...(body || {}), error: rawMsg, swap: (body && body.swap) || swap || null, gone: true, code: 'not_held',
+      whose: (body && body.whose) || null, coin }
   }
   if (TERMINAL_SPENT_RE.test(msg)) {
-    return { ...(body || {}), error: msg, swap: (body && body.swap) || swap || null, gone: true, code: 'double_spend',
-      whose: (body && body.whose) || null, coin: (body && body.coin) || ((TERMINAL_COIN_RE.exec(msg) || [])[1]) || null }
+    return { ...(body || {}), error: rawMsg, swap: (body && body.swap) || swap || null, gone: true, code: 'double_spend',
+      whose: (body && body.whose) || null, coin }
+  }
+  if (TERMINAL_MARGIN_RE.test(msg)) {
+    return { ...(body || {}), error: rawMsg, swap: (body && body.swap) || swap || null, gone: true, code: 'margin',
+      whose: (body && body.whose) || null, coin }
   }
   return null
 }
@@ -1165,9 +1210,9 @@ export function createEngine (deps) {
       }
       // What the wallet gets: what the offer gives, less what the wallet adds to the swap's margin
       // when it pays from more coins than the maker's margin covers (the library's `tops_up`, #693),
-      // shown on the ticket and in its fees.
+      // shown on the ticket and in its fees. The offer's outer swap id must match the decoded offer.
       const topUp = big(t.tops_up && t.tops_up.asset === receiveAsset ? t.tops_up.margin : 0)
-      if (t.gets.asset !== receiveAsset || t.gives.asset !== payAsset || big(t.gets.value) + topUp !== give || big(t.gets.value) <= 0n) { release(entry.maker, o.swap); return null }
+      if (typeof o.swap !== 'string' || !o.swap || typeof t.swap !== 'string' || t.swap !== o.swap || t.gets.asset !== receiveAsset || t.gives.asset !== payAsset || big(t.gets.value) + topUp !== give || big(t.gets.value) <= 0n) { release(entry.maker, o.swap); return null }
       const gets = big(t.gets.value)
       const spend = big(t.gives.value) + big(t.pays.margins)
       marginsSeen.set(payAsset, big(t.pays.margins))
@@ -1953,6 +1998,9 @@ export function createEngine (deps) {
   // one record its trade on the chain keeps whatever its tries).
   // A price that lapses before anything is signed (code 'lapsed') leaves the store as it was: no
   // record of a new trade, and `prior`, or the record a composed step had, unchanged.
+  const acceptDoneMatches = (a, swap) => !!(a && typeof a === 'object' && a.state === 'done' && (a.swap === undefined || (typeof a.swap === 'string' && a.swap === swap)))
+  const goneSwapsOf = (r) => new Set(((r && r.gave) || []).map((g) => g && g.swap).filter((x) => typeof x === 'string' && x))
+
   async function confirm (choice, ticket, prior = null, extra = {}) {
     if (prior && (prior.uncertain || prior.state === 'confirming')) return prior
     // The wallet may be switched while a step is awaited: every write of this confirm goes to the
@@ -2007,6 +2055,12 @@ export function createEngine (deps) {
     }
     // What the store holds under this id, put back if the price lapses below.
     const was = prior || records().find((r) => r.id === id) || null
+    if (choice.source === 'leaf-maker') {
+      if (goneSwapsOf(was).has(choice.offer && choice.offer.swap)) {
+        drop(choice, btc)
+        throw new Error(`refused: offer reuses already-gone swap ${choice.offer.swap}`)
+      }
+    }
     const rec = put({ id, at: prior ? prior.at : now(), source: choice.source, state: 'confirming', ticket,
       ...(prior ? { accepted: prior.accepted || prior.ticket, settledFirst: prior.state === 'settling' || !!prior.settledFirst, settleSince: prior.settleSince,
         ...(prior.gave ? { gave: prior.gave } : {}), ...(prior.cancelFees ? { cancelFees: prior.cancelFees } : {}),
@@ -2058,19 +2112,27 @@ export function createEngine (deps) {
         // paid now, whatever becomes of the trade, so a price asked again does not charge it twice.
         const shaped = big(a.pays && a.pays.shapes)
         if (shaped > 0n) rec.shapeFees = String(big(rec.shapeFees) + shaped)
+        if (a && a.swap !== undefined && (typeof a.swap !== 'string' || a.swap !== rec.swap)) {
+          throw new Error(`swap_accept returned swap ${String(a.swap)}, expected ${rec.swap}`)
+        }
         rec.accept = a.accept; rec.state = 'sent'; rec.sentAt = now()
         put(rec)
+        let doneAt = null, gone = null
         try {
           const a = await deps.fetchJson(rec.maker + '/v1/accept', { method: 'POST', body: JSON.stringify({ swap: rec.swap, accept: rec.accept }) })
-          if (a && a.state === 'done') { rec.makerDone = true; rec.makerDoneAt = now() }
+          if (acceptDoneMatches(a, rec.swap)) doneAt = now()
         } catch (e) {
           log('[user trade] the maker did not take the acceptance yet:', e.message)
           // The operator refused the maker's completion (or the maker's coin is no longer held for
           // the swap): the offer is gone, and the next advance re-prices at once (advanceGone).
-          const g = acceptRefusalGone(e, rec.swap)
-          if (g) rec.gone = g
+          gone = acceptRefusalGone(e, rec.swap)
         }
-        return put(rec)
+        const latest = records().find((r) => r.id === rec.id)
+        if (latest && (latest.state !== 'sent' || latest.swap !== rec.swap)) return latest
+        const target = latest || rec
+        if (doneAt != null) { target.makerDone = true; target.makerDoneAt = target.makerDoneAt || doneAt }
+        if (gone) target.gone = gone
+        return put(target)
       }
       if (choice.source === 'btc-gateway') return await btcT.confirm(choice, rec, put)
       if (choice.source === 'restricted') return await restrictedConfirm(deps.restricted, choice, rec, put)
@@ -2251,53 +2313,61 @@ export function createEngine (deps) {
   // of, and the trade goes ahead only on another maker's price, or comes back. A maker can so cost
   // a trade one respend at most, never one for each of GONE_MOST answers.
   async function advanceGone (rec) {
-    const gone = rec.gone
-    put(rec)
-    // Held for the swap, or waiting for the answer to an earlier cancel's respend.
-    const held = ((await run('coins')) || []).filter((c) => c.state === 'offered' || c.state === 'sending')
-    let c = null
-    try { c = await run('swap_cancel', { swap: rec.swap }) } catch (e) { log('[user trade] swap_cancel:', e && e.message); return put(rec) }
-    if (c && c.done) { rec.gone = null; rec.awaiting = false; return put(rec) }
-    if (!c || !c.cancelled) {
-      // A cancel at the depth limit submitted a round refresh for the wallet's coins: they were
-      // good, so the offer was gone on the maker's side, and the refresh costs a fee. Leave this
-      // maker out once the cancel finishes, and let go of its replacement offer now.
-      if (c && c.refresh && rec.maker) {
-        rec.avoid = [...new Set([...(rec.avoid || []), rec.maker])]
-        if (gone && gone.offer && gone.offer.swap) { release(rec.maker, gone.offer.swap); rec.gone = { ...gone, offer: null } }
+    const done = await claimOnce(rec.id, async () => {
+      const cur = records().find((r) => r.id === rec.id) || rec
+      if (cur.state !== 'sent' || cur.swap !== rec.swap) return cur
+      const gone = cur.gone || rec.gone
+      if (!gone) return cur
+      cur.gone = gone
+      put(cur)
+      // Held for the swap, or waiting for the answer to an earlier cancel's respend.
+      const held = ((await run('coins')) || []).filter((c) => c.state === 'offered' || c.state === 'sending')
+      let c = null
+      try { c = await run('swap_cancel', { swap: cur.swap }) } catch (e) { log('[user trade] swap_cancel:', e && e.message); return put(cur) }
+      const cs = cancelResultState(c, cur.swap)
+      if (cs.done) { cur.gone = null; cur.awaiting = false; return put(cur) }
+      if (!cs.cancelled) {
+        // A cancel at the depth limit submitted a round refresh for the wallet's coins: they were
+        // good, so the offer was gone on the maker's side, and the refresh costs a fee. Leave this
+        // maker out once the cancel finishes, and let go of its replacement offer now.
+        if (cs.valid && c.refresh && cur.maker) {
+          cur.avoid = [...new Set([...(cur.avoid || []), cur.maker])]
+          if (gone && gone.offer && gone.offer.swap) { release(cur.maker, gone.offer.swap); cur.gone = { ...gone, offer: null } }
+        }
+        // Not known yet whether the coins came back: asked again at the next advance.
+        cur.awaiting = cs.unknown
+        log('[user trade] the acceptance stands for now:', c && (c.note || c.error)); return put(cur)
       }
-      // Not known yet whether the coins came back: asked again at the next advance.
-      rec.awaiting = !!(c && c.unknown)
-      log('[user trade] the acceptance stands for now:', c && (c.note || c.error)); return put(rec)
-    }
-    rec.awaiting = false
-    const respent = !!(c.respent && c.respent.length)
-    const spentElsewhere = !!(c.spent_elsewhere && c.spent_elsewhere.length)
-    const avoidMaker = respent || !!(c && c.refresh) || !spentElsewhere || !!(rec.avoid && rec.maker && rec.avoid.includes(rec.maker))
-    if (respent) {
-      const was = held.filter((x) => c.respent.includes(x.leaf_id)).reduce((n, x) => n + big(x.value), 0n)
-      const now2 = ((await run('coins')) || []).filter((x) => x.state === 'live' && !(rec.before || []).includes(x.leaf_id) && x.asset === rec.ticket.payAsset)
-      const got = now2.reduce((n, x) => n + big(x.value), 0n)
-      if (was > got) rec.cancelFees = String(big(rec.cancelFees) + was - got)
-    }
-    log('[user trade] the maker\'s offer is gone (' + (gone.whose ? `the ${gone.whose}'s coin` : String(gone.code || '')) + '); pricing again:', rec.id)
-    rec.gave = [...(rec.gave || []), { swap: rec.swap, why: String(gone.error || '').slice(0, 300), whose: gone.whose || null }]
-    // Offers gone GONE_MOST times over: the trade comes back with words rather than ask again.
-    if (rec.gave.length >= GONE_MOST) {
-      if (gone.offer && gone.offer.swap && rec.maker) release(rec.maker, gone.offer.swap)
-      rec.gone = null; rec.state = 'returned'; rec.whyKind = null; rec.error = 'the makers\' offers were gone ' + rec.gave.length + ' times'
-      if (paidAlready(rec) > 0n) rec.feesPaid = [{ asset: rec.ticket.payAsset, atoms: String(paidAlready(rec)) }]
-      return put(rec)
-    }
-    if (avoidMaker && rec.maker) {
-      rec.avoid = [...new Set([...(rec.avoid || []), rec.maker])]
-      if (gone.offer && gone.offer.swap) release(rec.maker, gone.offer.swap)
-      log('[user trade] the cancel found the wallet\'s coins good: priced again without', rec.maker)
-    } else if (gone.offer && gone.offer.swap && rec.maker) madeAgain.set(rec.maker, { ...gone.offer, give_asset: rec.ticket.receiveAsset, want_asset: rec.ticket.payAsset })
-    rec.gone = null
-    rec.state = 'repricing'; rec.repriceSince = now(); rec.accepted = rec.accepted || rec.ticket
-    put(rec)
-    return repriceWithin(rec, REPRICE_MOST_MS, rec.repriceSince)
+      cur.awaiting = false
+      const respent = !!(c.respent && c.respent.length)
+      const spentElsewhere = !!(c.spent_elsewhere && c.spent_elsewhere.length)
+      const avoidMaker = respent || !!(c && c.refresh) || !spentElsewhere || !!(cur.avoid && cur.maker && cur.avoid.includes(cur.maker))
+      if (respent) {
+        const was = held.filter((x) => c.respent.includes(x.leaf_id)).reduce((n, x) => n + big(x.value), 0n)
+        const now2 = ((await run('coins')) || []).filter((x) => x.state === 'live' && !(cur.before || []).includes(x.leaf_id) && x.asset === cur.ticket.payAsset)
+        const got = now2.reduce((n, x) => n + big(x.value), 0n)
+        if (was > got) cur.cancelFees = String(big(cur.cancelFees) + was - got)
+      }
+      log('[user trade] the maker\'s offer is gone (' + (gone.whose ? `the ${gone.whose}'s coin` : String(gone.code || '')) + '); pricing again:', cur.id)
+      cur.gave = [...(cur.gave || []), { swap: cur.swap, why: String(gone.error || '').slice(0, 300), whose: gone.whose || null }]
+      // Offers gone GONE_MOST times over: the trade comes back with words rather than ask again.
+      if (cur.gave.length >= GONE_MOST) {
+        if (gone.offer && gone.offer.swap && cur.maker) release(cur.maker, gone.offer.swap)
+        cur.gone = null; cur.state = 'returned'; cur.whyKind = null; cur.error = 'the makers\' offers were gone ' + cur.gave.length + ' times'
+        if (paidAlready(cur) > 0n) cur.feesPaid = [{ asset: cur.ticket.payAsset, atoms: String(paidAlready(cur)) }]
+        return put(cur)
+      }
+      if (avoidMaker && cur.maker) {
+        cur.avoid = [...new Set([...(cur.avoid || []), cur.maker])]
+        if (gone.offer && gone.offer.swap) release(cur.maker, gone.offer.swap)
+        log('[user trade] the cancel found the wallet\'s coins good: priced again without', cur.maker)
+      } else if (gone.offer && typeof gone.offer.swap === 'string' && gone.offer.swap && !goneSwapsOf(cur).has(gone.offer.swap) && cur.maker) madeAgain.set(cur.maker, { ...gone.offer, give_asset: cur.ticket.receiveAsset, want_asset: cur.ticket.payAsset })
+      cur.gone = null
+      cur.state = 'repricing'; cur.repriceSince = now(); cur.accepted = cur.accepted || cur.ticket
+      put(cur)
+      return repriceWithin(cur, REPRICE_MOST_MS, cur.repriceSince)
+    }, deps.locks)
+    return done || records().find((r) => r.id === rec.id) || rec
   }
 
   // Puts a settling trade's coins through the next round (the library gives up nothing twice).
@@ -2471,6 +2541,15 @@ export function createEngine (deps) {
     // The record as stored now: another follow may have moved it on meanwhile.
     const cur = records().find((r) => r.id === rec.id)
     if (!cur || cur.state !== state) { drop(q.choice); return cur || rec }
+    if (q.choice && q.choice.source === 'leaf-maker') {
+      if (goneSwapsOf(cur).has(q.choice.offer && q.choice.offer.swap)) {
+        drop(q.choice)
+        log('[user trade] maker returned an already-gone swap id; refusing to re-sign:', q.choice.offer.swap)
+        if (now() - since <= mostMs) return put(cur)
+        rec = cur; rec.state = 'returned'; rec.whyKind = null; rec.error = 'the maker offered a swap that was already gone'
+        return back()
+      }
+    }
     if (rec.boardFee) cur.boardFee = rec.boardFee
     log(state === 'settling' ? '[user trade] settled first; going ahead at the price accepted:' : '[user trade] priced again; going ahead at the price accepted:', rec.id)
     try { return await confirm(q.choice, q.ticket, cur) } catch (e) {
@@ -2745,8 +2824,15 @@ export function createEngine (deps) {
   }
 
   async function advanceSwap (rec) {
+    const swapId = rec.swap
+    const currentSent = () => {
+      const latest = records().find((r) => r.id === rec.id)
+      if (latest && (latest.state !== 'sent' || latest.swap !== swapId)) return { moved: true, rec: latest }
+      return { moved: false, rec: latest || rec }
+    }
     await syncShared()
-    const s = ((await run('swaps')) || []).find((x) => x.swap === rec.swap)
+    const s = ((await run('swaps')) || []).find((x) => x.swap === swapId)
+    { const st = currentSent(); if (st.moved) return st.rec; rec = st.rec }
     rec.swapState = s && s.state
     const undone = s && undoneOf(rec, s.state, s.return)
     if (undone) return put(undone)
@@ -2762,15 +2848,21 @@ export function createEngine (deps) {
       if (!rec.makerDone) {
         try {
           const a = await deps.fetchJson(rec.maker + '/v1/accept', { method: 'POST', body: JSON.stringify({ swap: rec.swap, accept: rec.accept }) })
-          if (a && a.state === 'done') { rec.makerDone = true; rec.makerDoneAt = rec.makerDoneAt || now() }
-        } catch (e) { const g = acceptRefusalGone(e, rec.swap); if (g) { rec.gone = g; return advanceGone(rec) } }
+          { const st = currentSent(); if (st.moved) return st.rec; rec = st.rec }
+          if (acceptDoneMatches(a, rec.swap)) { rec.makerDone = true; rec.makerDoneAt = rec.makerDoneAt || now(); put(rec) }
+        } catch (e) {
+          { const st = currentSent(); if (st.moved) return st.rec; rec = st.rec }
+          const g = acceptRefusalGone(e, rec.swap)
+          if (g) { rec.gone = g; return advanceGone(rec) }
+        }
       }
       // A done answer is waited on for MAKER_COMPLETE_MS more, then the coins are taken back as
       // before: a maker that says done and never completes holds no price of the person's for
       // good, and a cancel after a real completion reads done (the library's swap_cancel).
       if (rec.makerDone && now() - (rec.makerDoneAt || 0) <= MAKER_COMPLETE_MS) {
         try { await run('mailbox') } catch (e) { log('[user trade] mailbox:', e && e.message) }
-        const s2 = ((await run('swaps')) || []).find((x) => x.swap === rec.swap)
+        const s2 = ((await run('swaps')) || []).find((x) => x.swap === swapId)
+        { const st = currentSent(); if (st.moved) return st.rec; rec = st.rec }
         rec.swapState = s2 && s2.state
         const undone = s2 && undoneOf(rec, s2.state, s2.return)
         if (undone) return put(undone)
@@ -2782,8 +2874,10 @@ export function createEngine (deps) {
         try {
           const held = ((await run('coins')) || []).filter((c) => c.state === 'offered' || c.state === 'sending')
           const c = await run('swap_cancel', { swap: rec.swap })
-          rec.awaiting = !!(c && !c.cancelled && !c.done && c.unknown)
-          if (c && c.cancelled) {
+          { const st = currentSent(); if (st.moved) return st.rec; rec = st.rec }
+          const cs = cancelResultState(c, rec.swap)
+          rec.awaiting = !cs.cancelled && !cs.done && cs.unknown
+          if (cs.cancelled) {
             rec.state = 'returned'; rec.returnedAt = now()
             // A cancel moves the coins signed into the acceptance to a fresh coin of the wallet's
             // own, a transfer that leaves margins: the return names them.
@@ -2794,7 +2888,10 @@ export function createEngine (deps) {
               if (was > got) rec.feesPaid = [{ asset: rec.ticket.payAsset, atoms: String(was - got) }]
             }
           }
-        } catch (e) { log('[user trade] swap_cancel:', e.message) }
+        } catch (e) {
+          log('[user trade] swap_cancel:', e.message)
+          { const st = currentSent(); if (st.moved) return st.rec; rec = st.rec }
+        }
       }
       return put(rec)
     }

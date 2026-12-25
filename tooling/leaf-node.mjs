@@ -303,6 +303,25 @@ export async function leafLibraryThread (storeRoot, opts = {}) {
   }
 }
 
+// Serialize a worker exception without coercing non-string fields or dropping falsy metadata
+// (kind, code, status, swap), so downstream refusal classifiers never treat malformed errors as
+// terminal refusals.
+export function serializeWorkerError (e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) {
+    return { message: String(e), kind: 'error', code: null, status: null }
+  }
+  const hasSwap = 'swap' in e && e.swap !== undefined
+  return {
+    message: typeof e.message === 'string' ? e.message : '',
+    kind: 'kind' in e && e.kind !== undefined ? e.kind : null,
+    code: 'code' in e && e.code !== undefined ? e.code : null,
+    status: 'status' in e && e.status !== undefined ? e.status : null,
+    ...(hasSwap ? { swap: e.swap } : {}),
+    ...('coin' in e && e.coin !== undefined ? { coin: e.coin } : (hasSwap ? { coin: null } : {})),
+    ...('whose' in e && e.whose !== undefined ? { whose: e.whose } : (hasSwap ? { whose: null } : {})),
+  }
+}
+
 // The queue of leafLibraryThread, apart from its thread: `run(job)` runs one job ({ id, op, args })
 // and answers { ok, value } or { ok: false, error }, with `detail` for onSlow; the queue runs one
 // job at a time, in nextJob's order. `atomic(fn, first)` queues a turn: fn(call) runs its jobs by
@@ -400,7 +419,7 @@ export function libraryQueue (run, { onSlow = null, onTime = null, slowMs = 5000
           if (full.result && full.result.cost_by_step) detail.steps = full.result.cost_by_step
         }
         wt.parentPort.postMessage({ id, ok: true, value, detail })
-      } catch (e) { wt.parentPort.postMessage({ id, ok: false, error: { message: e.message, kind: e.kind || null, code: e.code || null, status: e.status || null, ...(e.swap ? { swap: e.swap, coin: e.coin || null, whose: e.whose || null } : {}) }, detail: e.cost ? { cost: e.cost, refused: String(e.message).slice(0, 300) } : null }) }
+      } catch (e) { wt.parentPort.postMessage({ id, ok: false, error: serializeWorkerError(e), detail: e && typeof e === 'object' && e.cost ? { cost: e.cost, refused: String(e.message || '').slice(0, 300) } : null }) }
     })
   }
 }

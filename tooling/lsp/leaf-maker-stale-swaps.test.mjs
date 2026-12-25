@@ -62,6 +62,7 @@ export const ArcaWallet = { create: () => wallet, open: () => wallet }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const offerOf = (leaf) => 'seqoffer:' + Buffer.from(JSON.stringify({ inputs: [{ leaf_id: leaf }] })).toString('hex')
+const acceptOf = (swap) => 'seqaccept:' + Buffer.from(JSON.stringify({ swap })).toString('hex')
 const A = 'aa'.repeat(32), B = 'bb'.repeat(32)
 const held = (id, swap, state = 'offered') => ({ leaf_id: id, asset: A, value: '1000', kind: 'batch', state, held_for: swap })
 const until = async (what, why) => { for (let i = 0; ; i++) { const v = await what(); if (v) return v; assert.ok(i < 400, why()); await sleep(50) } }
@@ -114,7 +115,7 @@ async function acceptDuringCancel (m, swap) {
     await until(() => existsSync(m.gate + '.at'), () => 'the coins are read\n' + m.out())
     rmSync(m.gate + '.at')
     const from = m.commands().length
-    const answer = post(url + '/v1/accept', { swap, accept: 'x' })
+    const answer = post(url + '/v1/accept', { swap, accept: acceptOf(swap) })
     await sleep(300)   // the maker has it, and its first command is queued
     writeFileSync(m.gate + '.go', '')
     assert.equal((await answer).status, 409)

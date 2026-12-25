@@ -409,20 +409,21 @@ test('acceptRefusalGone classifies terminal 409 refusals and never treats sendin
     e.body = body
     return e
   }
-  // Structured gone: true passes through unchanged.
+  // Structured gone: true passes through (canonicalizing mixed-case codes).
   const explicit = { gone: true, swap: 's1', code: 'double_spend', whose: 'taker', error: 'refused' }
   assert.deepEqual(acceptRefusalGone(err(409, explicit), 's1'), explicit)
+  assert.equal(acceptRefusalGone(err(409, { gone: true, swap: 's1m', code: ' MARGIN ', error: 'refused' }), 's1m').code, 'margin')
 
   // Structured fast-requote codes without gone: true.
-  for (const code of ['coin_spent', 'quote_stale', 'not_held', 'double_spend']) {
+  for (const code of ['coin_spent', 'quote_stale', 'not_held', 'double_spend', 'margin']) {
     const g = acceptRefusalGone(err(409, { code, error: 'refused: ' + code }), 's2')
     assert.equal(g && g.gone, true, `code ${code} triggers fast re-quote`)
     assert.equal(g.code, code)
     assert.equal(g.swap, 's2')
   }
 
-  // Legacy unstructured 409 "is live now, not held for the swap" and double_spend.
-  const notHeld = acceptRefusalGone(err(409, { error: 'refused: coin b4b758ea1234 is live now, not held for the swap', kind: 'refused' }), 's3')
+  // Legacy unstructured 409 "is live now, not held for the swap", double_spend, and 422 margin / top-up refusals.
+  const notHeld = acceptRefusalGone(err(409, { error: 'refused: coin B4B758EA1234 is live now, not held for the swap', kind: 'refused' }), 's3')
   assert.equal(notHeld && notHeld.gone, true)
   assert.equal(notHeld.code, 'not_held')
   assert.equal(notHeld.coin, 'b4b758ea1234')
@@ -432,11 +433,187 @@ test('acceptRefusalGone classifies terminal 409 refusals and never treats sendin
   assert.equal(dbl.code, 'double_spend')
   assert.equal(dbl.coin, 'c00d5a07abcd')
 
-  // Safety exclusions: sending, cancelled, 503, network error MUST return null.
+  const opMargin = acceptRefusalGone(err(409, { error: `the server refused cosign_transfer (422 margin): a margin is outside the bounds: the reassignment leaves no margin that pays its fee: at least 580 of asset ${X}, or 3684 of asset ${Y}` }), 's4m')
+  assert.equal(opMargin && opMargin.gone, true)
+  assert.equal(opMargin.code, 'margin')
+  assert.equal(opMargin.coin, null)
+
+  const plainMargin = acceptRefusalGone(err(409, { error: ' 422 margin ', kind: 'refused' }), 's4p')
+  assert.equal(plainMargin && plainMargin.gone, true)
+  assert.equal(plainMargin.code, 'margin')
+
+  const topUpMargin = acceptRefusalGone(err(409, { error: `refused: the acceptance takes 576 of asset ${Y} out of what the offer gives into the margin; its coins beyond the first take at most 288 at the operator's floor now`, kind: 'refused' }), 's4t')
+  assert.equal(topUpMargin && topUpMargin.gone, true)
+  assert.equal(topUpMargin.code, 'margin')
+  assert.equal(topUpMargin.coin, null)
+
+  const topUpOne = acceptRefusalGone(err(409, { error: `refused: the acceptance takes 100 of asset ${Y} out of what the offer gives into the margin, and pays from one coin, which the offer's margin covers`, kind: 'refused' }), 's4o')
+  assert.equal(topUpOne && topUpOne.gone, true)
+  assert.equal(topUpOne.code, 'margin')
+  assert.equal(topUpOne.coin, null)
+
+  // Safety exclusions: sending (including short ids), state-bearing bodies, non-refusal kinds (even with gone: true),
+  // explicit gone: false, mismatched swap ids, malformed code types, historical/near-miss prose, 5xx, and network errors MUST return null.
   assert.equal(acceptRefusalGone(err(409, { error: 'refused: coin b4b758ea1234 is sending now, not held for the swap', kind: 'refused' }), 's5'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'refused: coin b4b758ea1234 is sending now, not held for the swap', code: 'margin', kind: 'refused' }), 's5m'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'coin ab is sending now, not held for the swap', code: 'margin', kind: 'refused' }), 's5s'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'coin ab is sending now, not  held for the swap', code: 'margin', kind: 'refused' }), 's5ws'), null)
   assert.equal(acceptRefusalGone(err(409, { error: 'the swap is cancelled here', state: 'cancelled' }), 's6'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'the swap is cancelled here', state: 'cancelled', code: 'margin' }), 's6m'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'the swap is unknown here', state: 'unknown', code: 'margin' }), 's6u'), null)
+  assert.equal(acceptRefusalGone(err(409, { gone: true, state: 'unknown', error: 'unknown' }), 's6gu'), null)
+  assert.equal(acceptRefusalGone(err(409, { gone: true, state: 'cancelled', error: 'cancelled' }), 's6gc'), null)
+  assert.equal(acceptRefusalGone(err(409, { gone: false, code: 'margin', error: '422 margin' }), 's6gf'), null)
+  assert.equal(acceptRefusalGone(err(409, { swap: 'other', code: 'margin', error: '422 margin' }), 's6sw'), null)
+  assert.equal(acceptRefusalGone(err(409, { swap: ['s6sw'], code: 'margin', error: '422 margin' }), 's6sw'), null)
+  assert.equal(acceptRefusalGone(err(409, { swap: null, code: 'margin', error: '422 margin' }), 's6swn'), null)
+  assert.equal(acceptRefusalGone(err(409, { swap: 'other', gone: true, code: 'margin', error: '422 margin' }), 's6swg'), null)
+  assert.equal(acceptRefusalGone(err(409, { swap: ['s6swg'], gone: true, code: 'margin', error: '422 margin' }), 's6swg'), null)
+  assert.equal(acceptRefusalGone(err(409, { swap: null, gone: true, code: 'margin', error: '422 margin' }), 's6swgn'), null)
+  assert.equal(acceptRefusalGone(err(409, { code: ['margin'], error: 'malformed' }), 's6arr'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: ['422 margin'] }, '422 margin'), 's6earr'), null)
+  for (const kind of ['unreachable', 'internal', 'timeout', 'uncertain']) {
+    assert.equal(acceptRefusalGone(err(409, { kind, code: 'margin', error: `the server refused cosign_transfer (422 margin): a margin is outside the bounds: the reassignment leaves no margin` }), 's6k'), null, `kind ${kind} must not be treated as gone`)
+    assert.equal(acceptRefusalGone(err(409, { kind, gone: true, code: 'margin', error: 'refused' }), 's6kg'), null, `explicit gone with kind ${kind} must not be treated as gone`)
+  }
+  const bareDbl = acceptRefusalGone(err(409, { error: '409 double_spend', kind: 'refused' }), 's4bd')
+  assert.equal(bareDbl && bareDbl.gone, true)
+  assert.equal(bareDbl.code, 'double_spend')
+
+  assert.equal(acceptRefusalGone(err(409, { error: 'refused: still waiting after previous (422 margin)', kind: 'refused' }), 's6h'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'earlier 409 double_spend; current result unknown', kind: 'refused' }), 's6hd'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'leaf abcdefNOTHEX is already spent', kind: 'refused' }), 's6nh'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'coin abcdef??? is live now, not held for the swap', kind: 'refused' }), 's6nq'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'the server refused cosign_transfer (422 margin) on an earlier attempt; current result unknown', kind: 'refused' }), 's6h2'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'a margin is outside the bounds: the reassignment leaves', kind: 'refused' }), 's6tr'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: '422 margin-adjusted units', kind: 'refused' }), 's6p'), null)
+  assert.equal(acceptRefusalGone(err(409, { error: 'a margin is outside the bounds', kind: 'refused' }), 's6b'), null)
+  assert.equal(acceptRefusalGone(err(409, { gone: 'false', error: 'not gone' }), 's6f'), null)
+  assert.equal(acceptRefusalGone(err(409, { gone: 'false', code: 'margin', error: '422 margin' }), 's6fm'), null)
+  assert.equal(acceptRefusalGone(err(409, { gone: true, code: 'margin', coin: ['abc'], error: 'malformed coin' }), 's6mc'), null)
+  assert.equal(acceptRefusalGone(err(503, { gone: true, code: 'margin', error: 'service unavailable' }), 's7g'), null)
   assert.equal(acceptRefusalGone(err(503, { error: 'refused: coin b4b758ea1234 is live now, not held for the swap' }), 's7'), null)
+  assert.equal(acceptRefusalGone(err(503, { error: `the server refused cosign_transfer (422 margin): a margin is outside the bounds: the reassignment leaves no margin` }), 's7m'), null)
   assert.equal(acceptRefusalGone(new Error('fetch failed'), 's8'), null)
+})
+
+test('advanceGone never reprices on ambiguous or malformed swap_cancel results ({cancelled: true, done: "true"}, {cancelled: true, unknown: true}, non-boolean cancelled)', async () => {
+  const s = standIn({ again: 'same', refusals: 1 })
+  const origCmd = s.lib.command.bind(s.lib)
+  let step = 0
+  s.lib.command = (cmd, a) => {
+    if (cmd === 'swap_cancel') {
+      step++
+      if (step === 1) return { swap: a.swap, cancelled: true, unknown: true }
+      if (step === 2) return { swap: a.swap, cancelled: 'false' }
+      if (step === 3) return { swap: a.swap, cancelled: true, done: 'true', spent_elsewhere: ['dead'] }
+      if (step === 4) return { swap: a.swap, cancelled: true, unknown: 'true', spent_elsewhere: ['dead'] }
+      if (step === 5) return { swap: a.swap, cancelled: true, held: 'sending', spent_elsewhere: ['dead'] }
+      if (step === 6) return { swap: [a.swap], cancelled: true, spent_elsewhere: ['dead'] }
+      if (step === 7) return { swap: null, cancelled: true, spent_elsewhere: ['dead'] }
+      const sw = s.swaps.get(a.swap); sw.state = 'done'
+      return { swap: a.swap, cancelled: false, done: true }
+    }
+    return origCmd(cmd, a)
+  }
+  const eng = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  const rec = await eng.confirm(q.choice, q.ticket)
+  let r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'contradictory cancelled+unknown must not reprice')
+  assert.equal(r.awaiting, true)
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'non-boolean cancelled must not reprice')
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'malformed done:"true" alongside cancelled:true must not reprice')
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'malformed unknown:"true" alongside cancelled:true must not reprice')
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'held:"sending" alongside cancelled:true must not reprice')
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'array-valued swap id must not reprice')
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.swap, rec.swap, 'explicit null swap id must not reprice')
+  r = await eng.advance(eng.records()[0])
+  assert.equal(r.gone, null)
+  const done = await eng.advance(eng.records()[0])
+  assert.equal(done.state, 'settled')
+  assert.equal(s.posts.filter(([p]) => p === 'accept').length, 1, 'no replacement acceptance was ever posted')
+})
+
+test('a 422 margin refusal on a later acceptance retry triggers immediate re-quote, and a swap_cancel discovering completion settles without double-trading (#693)', async () => {
+  const s = standIn({ again: 'none', respend: 500n, refusals: 0 })
+  s.markRefused()
+  const baseFetch = s.fetchJson
+  let calls = 0
+  const fetchJson = async (url, init) => {
+    if (url.endsWith('/v1/accept') && url.startsWith('http://m')) {
+      calls++
+      if (calls === 1) throw new Error('fetch failed')
+      const e = new Error(`the server refused cosign_transfer (422 margin): a margin is outside the bounds: the reassignment leaves no margin that pays its fee: at least 580 of asset ${Y}`)
+      e.status = 409
+      e.body = { error: e.message, kind: 'refused' }
+      throw e
+    }
+    return baseFetch(url, init)
+  }
+  const origCmd = s.lib.command.bind(s.lib)
+  s.lib.command = (cmd, a) => {
+    if (cmd === 'swap_cancel') {
+      const sw = s.swaps.get(a.swap)
+      sw.state = 'done'
+      return { swap: a.swap, cancelled: false, done: true }
+    }
+    return origCmd(cmd, a)
+  }
+  let t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(rec.gone, undefined, 'first network failure is not treated as gone')
+  // Second /v1/accept hits 422 margin; advanceGone runs swap_cancel which discovers the swap is done.
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(calls, 2)
+  assert.equal(r.gone, null, 'done swap clears gone instead of repricing')
+  assert.equal(r.swap, rec.swap, 'never creates a second trade when cancel discovers completion')
+  const done = await eng.advance(eng.records()[0])
+  assert.equal(done.state, 'settled', JSON.stringify(done))
+  assert.equal([...s.swaps.values()].filter((x) => x.state === 'done').length, 1)
+})
+
+test('a maker answering 409 "422 margin" without gone: true triggers immediate re-quote instead of waiting out the completion window (#693)', async () => {
+  const s = standIn({ again: 'none', respend: 500n, refusals: 0 })
+  s.markRefused()
+  const baseFetch = s.fetchJson
+  const acceptCounts = new Map()
+  const fetchJson = async (url, init) => {
+    if (url.endsWith('/v1/accept')) {
+      const b = JSON.parse(init.body)
+      acceptCounts.set(b.swap, (acceptCounts.get(b.swap) || 0) + 1)
+      if (url.startsWith('http://m')) {
+        const e = new Error(`the server refused cosign_transfer (422 margin): a margin is outside the bounds: the reassignment leaves no margin that pays its fee: at least 580 of asset ${Y}, or 3684 of asset ${X}`)
+        e.status = 409
+        e.body = { error: e.message, kind: 'refused' }
+        throw e
+      }
+    }
+    return baseFetch(url, init)
+  }
+  const t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m', 'http://n'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  assert.ok(q.ok, q.why)
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(rec.state, 'sent')
+  assert.equal(rec.gone && rec.gone.code, 'margin', 'terminal 422 margin refusal detected on first /v1/accept')
+  const deadSwap = rec.swap
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(t - rec.sentAt, 0, 're-quoted immediately with zero wait')
+  assert.equal(acceptCounts.get(deadSwap), 1, 'dead acceptance was never retried')
+  assert.notEqual(r.maker, 'http://m', 'switched away from the maker whose completion hit 422 margin')
+  const done = await eng.advance(eng.records()[0])
+  assert.equal(done.state, 'settled', JSON.stringify(done))
+  assert.equal([...s.swaps.values()].filter((x) => x.state === 'done').length, 1)
 })
 
 test('a maker answering 409 "is live now, not held for the swap" without gone: true triggers immediate re-quote instead of 20 blind retries (#685)', async () => {
@@ -529,4 +706,246 @@ test('a coin "is sending now, not held for the swap" is NOT treated as gone and 
   r = await eng.advance(eng.records()[0])
   assert.equal(r.state, 'settled', JSON.stringify(r))
   assert.equal([...s.swaps.values()].filter((x) => x.state === 'done').length, 1)
+})
+
+test('a fresh /v1/firm response reusing an already-cancelled swap id is never re-signed or re-submitted', async () => {
+  const s = standIn({ again: 'none', refusals: 1 })
+  const baseFetch = s.fetchJson
+  let confirmedOffer = null
+  let replayConfirmed = false
+  const fetchJson = async (u, i) => {
+    if (u.endsWith('/v1/firm')) {
+      if (replayConfirmed && confirmedOffer) return confirmedOffer
+      const res = await baseFetch(u, i)
+      confirmedOffer = res
+      return res
+    }
+    return baseFetch(u, i)
+  }
+  const origCmd = s.lib.command.bind(s.lib)
+  let acceptSigns = 0
+  s.lib.command = (cmd, a) => {
+    if (cmd === 'swap_accept') acceptSigns++
+    return origCmd(cmd, a)
+  }
+  let t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  assert.ok(q.ok, q.why)
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(acceptSigns, 1)
+  replayConfirmed = true
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(r.state, 'repricing', 'reused cancelled swap id is rejected without signing again')
+  assert.equal(acceptSigns, 1, 'swap_accept is never called a second time on a cancelled swap id')
+  assert.equal(s.posts.filter(([p]) => p === 'accept').length, 1, 'cancelled swap id is never re-posted to /v1/accept')
+  t += 120_000
+  const done = await eng.advance(eng.records()[0])
+  assert.equal(done.state, 'returned')
+  assert.equal(acceptSigns, 1)
+})
+
+test('a replacement offer whose outer swap id mismatches swap_read, lacks swap_read.swap, or reuses the cancelled swap id is rejected before signing', async () => {
+  for (const spoof of ['same', 'mismatch', 'omitted']) {
+    const s = standIn({ again: 'same', refusals: 1 })
+    const origCmd = s.lib.command.bind(s.lib)
+    const acceptedOffers = []
+    let spoofedOfferText = null
+    s.lib.command = (cmd, a) => {
+      if (cmd === 'swap_accept') acceptedOffers.push(a.offer)
+      const res = origCmd(cmd, a)
+      if (cmd === 'swap_read' && spoof === 'omitted' && a.offer === spoofedOfferText) {
+        const { swap: _drop, ...withoutSwap } = res
+        return withoutSwap
+      }
+      return res
+    }
+    const fetchJson = async (u, i) => {
+      try { return await s.fetchJson(u, i) } catch (e) {
+        if (u.endsWith('/v1/accept') && e.body && e.body.offer) {
+          spoofedOfferText = e.body.offer.offer
+          const fakeSwap = spoof === 'same' ? e.body.swap : 'spoofed-id'
+          e.body = { code: 'margin', error: '422 margin', swap: e.body.swap, offer: { ...e.body.offer, swap: fakeSwap } }
+        }
+        throw e
+      }
+    }
+    const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+    const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+    const rec = await eng.confirm(q.choice, q.ticket)
+    const r = await eng.advance(eng.records()[0])
+    assert.ok(!acceptedOffers.includes(spoofedOfferText), `spoofed replacement offer (${spoof}) must never reach swap_accept`)
+    if (spoof === 'same') {
+      // A replacement reusing the dead swap id is ignored; the engine asks /v1/firm for a fresh offer and settles cleanly.
+      assert.notEqual(r.swap, rec.swap, 'never reuses cancelled swap id')
+      const done = await eng.advance(eng.records()[0])
+      assert.equal(done.state, 'settled', JSON.stringify(done))
+    } else {
+      // A replacement whose outer swap id mismatches swap_read or omits swap_read.swap is rejected before swap_accept.
+      assert.equal(s.swaps.has('spoofed-id'), false)
+      assert.equal([...s.swaps.values()].filter((x) => x.state === 'accepted').length, 0, 'no untracked accepted swap left behind')
+    }
+    // Never posts an acceptance where swap != accept's swap.
+    for (const [p, b] of s.posts) {
+      if (p === 'accept') assert.equal(b.accept, 'swap-accept:' + b.swap, 'posted swap must match signed acceptance')
+    }
+  }
+})
+
+test('malformed legacy code/coin arrays and mismatched swap on done /v1/accept fail closed', async () => {
+  assert.equal(acceptRefusalGone({ status: 409, body: { code: ['margin'], error: '422 margin' } }, 's1'), null)
+  assert.equal(acceptRefusalGone({ status: 409, body: { coin: ['ab'], error: '422 margin' } }, 's1'), null)
+
+  const s = standIn({ again: 'same', refusals: 0 })
+  const baseFetch = s.fetchJson
+  const fetchJson = async (u, i) => {
+    if (u.endsWith('/v1/accept')) return { swap: 'other-swap', state: 'done' }
+    return baseFetch(u, i)
+  }
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  const rec = await eng.confirm(q.choice, q.ticket)
+  assert.equal(rec.makerDone, undefined, 'done response naming another swap must not mark makerDone')
+  const r = await eng.advance(eng.records()[0])
+  assert.equal(r.makerDone, undefined, 'advanceSwap also rejects done response naming another swap')
+})
+
+test('a late acceptance refusal from another tab never overwrites a completed replacement trade', async () => {
+  const s = standIn({ again: 'same', refusals: 1 })
+  let releaseDelayedAccept = null
+  let markAcceptBlocked = null
+  const acceptBlocked = new Promise((resolve) => { markAcceptBlocked = resolve })
+  let delayedOnce = false
+  const fetchA = async (u, i) => {
+    if (u.endsWith('/v1/accept') && !delayedOnce) {
+      delayedOnce = true
+      await new Promise((resolve) => { releaseDelayedAccept = resolve; markAcceptBlocked() })
+      const err = new Error('422 margin')
+      err.status = 409
+      err.body = { gone: true, code: 'margin', swap: JSON.parse(i.body).swap, error: '422 margin' }
+      throw err
+    }
+    return s.fetchJson(u, i)
+  }
+  const engA = createEngine({ leaves: s.lib, fetchJson: fetchA, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+  const engB = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => 1_000_000 })
+
+  const q = await engA.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  const pendingConfirmA = engA.confirm(q.choice, q.ticket)
+  await Promise.race([
+    acceptBlocked,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for delayed /v1/accept')), 2000).unref()),
+  ])
+
+  // Tab B advances the same trade, cancels the refused swap, reprices, and completes the replacement.
+  const b1 = await engB.advance(engB.records()[0])
+  assert.equal(b1.state, 'sent')
+  assert.notEqual(b1.swap, q.choice.offer.swap)
+  const b2 = await engB.advance(engB.records()[0])
+  assert.equal(b2.state, 'settled', 'Tab B settled the replacement trade')
+
+  // Now Tab A's delayed refusal for the original swap resolves.
+  releaseDelayedAccept()
+  const aDone = await pendingConfirmA
+  assert.equal(aDone.state, 'settled', 'late response returns current settled record')
+  assert.equal(aDone.swap, b2.swap, 'late response preserves replacement swap id')
+
+  // Subsequent advance keeps the completed replacement trade settled, never returned.
+  const final = await engB.advance(engB.records()[0])
+  assert.equal(final.state, 'settled')
+  assert.equal(final.swap, b2.swap)
+})
+
+test('a retry returning done persists makerDone/makerDoneAt across mailbox checks and still cancels after MAKER_COMPLETE_MS', async () => {
+  const s = standIn({ again: 'same', refusals: 0 })
+  const baseFetch = s.fetchJson
+  let acceptCalls = 0
+  const fetchJson = async (u, i) => {
+    if (u.endsWith('/v1/accept')) {
+      acceptCalls++
+      if (acceptCalls === 1) throw new Error('temporary network drop')
+      // Return done without actually marking the swap done in the library, simulating a lying/stalled maker.
+      return { swap: JSON.parse(i.body).swap, state: 'done' }
+    }
+    return baseFetch(u, i)
+  }
+  const origCmd = s.lib.command.bind(s.lib)
+  s.lib.command = (cmd, a) => (cmd === 'mailbox' ? {} : origCmd(cmd, a))
+  let t = 1_000_000
+  const eng = createEngine({ leaves: s.lib, fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+  const q = await eng.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  await eng.confirm(q.choice, q.ticket)
+  assert.equal(acceptCalls, 1)
+
+  // First advance retries /v1/accept, receives done, persists makerDone + makerDoneAt before mailbox reload.
+  t += 5_000
+  const r1 = await eng.advance(eng.records()[0])
+  assert.equal(r1.state, 'sent')
+  assert.equal(r1.makerDone, true)
+  assert.equal(r1.makerDoneAt, t)
+  assert.equal(acceptCalls, 2)
+
+  // Second advance within MAKER_COMPLETE_MS does NOT re-POST /v1/accept.
+  t += 10_000
+  const r2 = await eng.advance(eng.records()[0])
+  assert.equal(r2.state, 'sent')
+  assert.equal(r2.makerDone, true)
+  assert.equal(acceptCalls, 2)
+
+  // Past MAKER_COMPLETE_MS, swap_cancel runs and returns funds instead of hanging forever.
+  t += 130_000
+  const r3 = await eng.advance(eng.records()[0])
+  assert.equal(r3.state, 'returned', 'stalled makerDone swap cancels after MAKER_COMPLETE_MS')
+  assert.ok(s.calls.includes('swap_cancel'))
+})
+
+test('a late swap_cancel error in another tab never overwrites a settled replacement trade', async () => {
+  const s = standIn({ again: 'same', refusals: 1 })
+  let t = 1_000_000
+  let releaseCancelErr = null
+  let markCancelBlocked = null
+  const cancelBlocked = new Promise((resolve) => { markCancelBlocked = resolve })
+  let delayCancelOnce = true
+  const origCmd = s.lib.command.bind(s.lib)
+  const libA = {
+    async command (cmd, a) {
+      if (cmd === 'swap_cancel' && delayCancelOnce) {
+        delayCancelOnce = false
+        await new Promise((resolve) => { releaseCancelErr = resolve; markCancelBlocked() })
+        throw new Error('transient cancel error')
+      }
+      return origCmd(cmd, a)
+    },
+  }
+  const fetchA = async (u, i) => {
+    if (u.endsWith('/v1/accept')) throw new Error('network error')
+    return s.fetchJson(u, i)
+  }
+  const engA = createEngine({ leaves: libA, fetchJson: fetchA, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+  const engB = createEngine({ leaves: s.lib, fetchJson: s.fetchJson, makers: () => ['http://m'], admitted, store: s.store, now: () => t })
+
+  const q = await engA.quote({ payAsset: X, receiveAsset: Y, amount: '400000' })
+  await engA.confirm(q.choice, q.ticket)
+  // Advance clock past MAKER_COMPLETE_MS so Tab A's advanceSwap enters swap_cancel.
+  t += 130_000
+  const pendingCancelA = engA.advance(engA.records()[0])
+  await Promise.race([
+    cancelBlocked,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for delayed swap_cancel')), 2000).unref()),
+  ])
+
+  // Meanwhile Tab B gets 409 gone, cancels the original swap, reprices, and settles the replacement.
+  const b1 = await engB.advance(engB.records()[0])
+  assert.equal(b1.state, 'sent')
+  assert.notEqual(b1.swap, q.choice.offer.swap)
+  const b2 = await engB.advance(engB.records()[0])
+  assert.equal(b2.state, 'settled')
+
+  // Tab A's delayed swap_cancel now rejects: must NOT revert stored record back to sent original swap.
+  releaseCancelErr()
+  const aRes = await pendingCancelA
+  assert.equal(aRes.state, 'settled')
+  assert.equal(aRes.swap, b2.swap)
+  assert.equal(engB.records()[0].state, 'settled')
+  assert.equal(engB.records()[0].swap, b2.swap)
 })
