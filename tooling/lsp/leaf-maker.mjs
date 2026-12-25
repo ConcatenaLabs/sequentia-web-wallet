@@ -1993,7 +1993,7 @@ async function main () {
       await readRoom()
       if (desk) { try { await desk.tick() } catch (e) { log('btc:', e.message) } }
       let changed = false
-      if (rester) { try { changed = !!(await rester.tick()) } catch (e) { log('rest:', e.message) } }
+      if (rester) { try { changed = !!(await rester.tick()) } catch (e) { changed = true; log('rest:', e.message) } }
       if (reporter && reporter.pending().length) { try { await reporter.flush() } catch (e) { log('report:', e.message) } }
       // What it holds on the chain of an asset it gives, above what it keeps, comes into the
       // tree: a board, its fee in the asset boarded when the node takes it for fees, else in

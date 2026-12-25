@@ -491,11 +491,19 @@ thousandth of the level), so the library rests it from that coin alone and the o
 change beside the order. Each part fill puts what rests one reassignment deeper, and the operator
 co-signs no part fill that would leave it at its depth limit, so an order can always be cancelled;
 the desk refreshes an order whose coin is within two reassignments of the limit (the operator's
-`hops` for it), or whose four fills are used (`exhausted`), in the operator's next round
+`hops` for it), whose coin is within six days of its batch expiry (ahead of the library's plain
+pre-expiry refresh, which would turn it into a plain leaf and cancel it), or whose four fills are
+used (`exhausted`), in the operator's next round
 (`order_refresh_resting`): the order keeps its id, terms and amount at a fresh coin, a round's leaf
 with four fills ahead of it, and is listed at that coin once it rests there. While the refresh runs
-the order reads `refreshing` and the desk leaves it alone; an order due for a cancel its depth no
-longer allows is refreshed first and cancelled on a later pass. An order whose refresh round left the
+the order reads `refreshing` and the desk leaves it alone; an order past its delist time (within
+the operator's order margin of its landed expiry) is cancelled and rested anew from its returned
+coin; an order due for a cancel its depth no longer allows is refreshed first and cancelled on a
+later pass. Levels are rested top-of-book first across pairs, only when the operator's `info` shows
+enough `fundable` room (within any `in_flight_cap` headroom, less recently submitted pending rests)
+for the order and its change and a fresh rate for the asset; a slot whose resting participation
+ends `not_rested` is logged and backs off exponentially from five minutes up to an hour before being
+tried again. An order whose refresh round left the
 chain for good reads `lost`: the desk logs the coin whose exit brings its value home whole
 (`exit_coin`) and rests the level again from other coins. Every command slower than
 `slow_ms` (2,000 by default) is logged (`slow <command> <ms> ms {detail}`), answered or refused, which names what a slow firm offer
