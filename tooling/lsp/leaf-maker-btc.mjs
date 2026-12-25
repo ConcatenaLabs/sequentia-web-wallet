@@ -1220,5 +1220,12 @@ export async function btcDesk ({ cfg, cmd, log, liveRates, onTrade, lookup, onPa
     return null
   }
 
-  return { quotes, route, tick, stepNow, swaps, reserved }
+  const hasPendingRecovery = (s) => s.state === 'settled' && !s.posted && !!s.own_preimage
+  const hasActiveSwaps = (allowSoft = false) => !!stepping || [...swaps.values()].some((s) => {
+    if (!s || !OPEN.has(s.state)) return false
+    if (s.state === 'locking' || s.state === 'paying' || hasPendingRecovery(s)) return true
+    return !allowSoft && !s.home_but_paid
+  })
+
+  return { quotes, route, tick, stepNow, swaps, reserved, hasActiveSwaps }
 }

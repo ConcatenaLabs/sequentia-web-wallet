@@ -103,6 +103,14 @@
 //                                                quotes are empty with `stopped` saying why, and firm
 //                                                offers are refused with it; all of it ends by itself
 //                                                when a pass ends
+//     "compact_interval_ms": 21600000,           optional (6 hours by default; 0 disables; at least
+//                                                60000 when non-zero): how often the maker runs the
+//                                                library's `compact` command when idle between sync
+//                                                and upkeep passes, pruning expired terminal history
+//                                                from its SQLite store. Optional
+//                                                `compact_retain_seconds` (integer >= 3600; library
+//                                                default 48 h) and `compact_vacuum` (boolean; default
+//                                                true) pass through to `compact`
 //     "board_keep": "100000",                    on-chain atoms of each asset it gives that it keeps
 //                                                (for exit fees); what it holds above that is boarded.
 //                                                This, coin_size and fee_margin each take one figure
@@ -293,6 +301,7 @@ export function syncLoop (cmd, log, ran = null, opts = {}) {
       if (r && r.synced) {
         if (opts.record) opts.record.end()
         log('sync pass ' + JSON.stringify({ n: ++n, start: r.start, end: r.end, ms: r.end - r.start, slices: r.slices, library: r.library, longest: r.longest }))
+        if (typeof opts.onEnd === 'function') opts.onEnd(r)
       } else {
         if (opts.record) opts.record.abort(r && r.unreachable)
         log('sync pass failed ' + JSON.stringify(r ? { start: r.start, end: r.end, slices: r.slices } : {}))
@@ -1382,7 +1391,7 @@ export function commandTimes () {
 export const FORFEIT_SECONDS = 30
 export function forfeitPass (cmd, log) {
   let running = false
-  return async () => {
+  const run = async () => {
     if (running) return null
     running = true
     try {
@@ -1394,6 +1403,122 @@ export function forfeitPass (cmd, log) {
       return null
     } finally { running = false }
   }
+  run.isRunning = () => running
+  return run
+}
+
+// Periodic SQLite store compaction (`compact`), run at normal queue priority inside an atomic
+// turn only when the maker is idle between sync and upkeep passes. Eligibility is re-checked at
+// dispatch time so compaction never runs after a taker, quote hold, sync, or upkeep pass becomes
+// active while waiting in the queue. Default every 6 hours; `compact_interval_ms: 0` disables it.
+// Errors are logged non-fatally and back off for another interval; an older library without
+// `compact` (`no command`) is passed over in silence.
+export const COMPACT_INTERVAL_MS = 6 * 60 * 60 * 1000
+export const MIN_COMPACT_INTERVAL_MS = 60_000
+export const MIN_COMPACT_RETAIN_SECONDS = 3600
+export const COMPACT_SOFT_GRACE_MS = 60 * 60 * 1000
+export const compactIntervalMs = (cfg = {}) => (cfg && cfg.compact_interval_ms != null ? Number(cfg.compact_interval_ms) : COMPACT_INTERVAL_MS)
+// Why the maker is not idle for store compaction now, or null when it is. Hard guards (upkeep,
+// sync, forfeits, readiness, active firm offers/accepts, in-flight BTC desk requests and lock/pay/
+// preimage recovery, and offered/sending coins) always hold; soft guards (quote poll holds,
+// long-lived BTC swaps, and ongoing refresh rounds `given`/`forfeited`) hold while `allowSoft` is
+// false and relax once compaction is overdue past COMPACT_SOFT_GRACE_MS (the store preserves all
+// active swaps, locks, and rounds).
+export function compactIdleReason (state, { allowSoft = false } = {}) {
+  if (!state) return 'not_ready'
+  if (state.busy) return 'upkeep'
+  if (state.forfeiting) return 'forfeits'
+  if (state.firmInFlight > 0 || state.firmOpen > 0) return 'firm'
+  if (state.completing > 0) return 'accept'
+  if (!state.syncReady || !state.syncOk) return 'not_ready'
+  if (state.syncUnderWay) return 'sync'
+  if (!state.hasHoldings) return 'not_ready'
+  if (state.btcHardActive) return 'btc'
+  const coins = state.coins || []
+  if (coins.some((c) => c && (c.state === 'offered' || c.state === 'sending'))) return 'coin_active'
+  if (!allowSoft) {
+    if (state.quoteHeld) return 'quote_hold'
+    if (state.btcActive) return 'btc'
+    if (coins.some((c) => c && (c.state === 'given' || c.state === 'forfeited'))) return 'round'
+  }
+  return null
+}
+export function compactPass (cmd, log, opts = {}) {
+  const intervalMs = opts.intervalMs === undefined ? COMPACT_INTERVAL_MS : Number(opts.intervalMs)
+  const clock = opts.clock ?? Date.now
+  const graceMs = opts.softGraceMs === undefined
+    ? Math.min(Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 0, COMPACT_SOFT_GRACE_MS)
+    : Math.max(0, Number(opts.softGraceMs))
+  const idleReason = typeof opts.idleReason === 'function'
+    ? opts.idleReason
+    : (typeof opts.isIdle === 'function' ? () => (opts.isIdle() ? null : 'busy') : null)
+  const atomic = typeof opts.atomic === 'function' ? opts.atomic : null
+  const args = {}
+  if (opts.retainSeconds != null) args.retain_seconds = opts.retainSeconds
+  if (typeof opts.vacuum === 'boolean') args.vacuum = opts.vacuum
+  let running = false, executing = false, unsupported = false, overdueLogged = false
+  let lastAttempt = opts.since === undefined ? clock() : opts.since
+  const checkReason = (now) => {
+    if (!idleReason) return null
+    const overdue = now - lastAttempt - intervalMs
+    const allowSoft = overdue >= graceMs
+    const why = idleReason(allowSoft)
+    if (why && overdue >= graceMs && !overdueLogged) {
+      overdueLogged = true
+      log(`compact: overdue by ${Math.round(overdue / 1000)} s, waiting for idle (${why})`)
+    }
+    return why
+  }
+  const run = async () => {
+    if (!(Number.isFinite(intervalMs) && intervalMs > 0) || unsupported || running) return null
+    const now = clock()
+    if (now < lastAttempt) { lastAttempt = now; overdueLogged = false; return null }
+    if (now - lastAttempt < intervalMs) return null
+    if (checkReason(now)) return null
+    running = true
+    const SKIPPED = Symbol('skipped')
+    let started = null
+    try {
+      const exec = async (runCmd) => {
+        const atDispatch = clock()
+        if (atDispatch < lastAttempt) { lastAttempt = atDispatch; overdueLogged = false; return SKIPPED }
+        if (atDispatch - lastAttempt < intervalMs) return SKIPPED
+        if (checkReason(atDispatch)) return SKIPPED
+        executing = true
+        started = atDispatch
+        lastAttempt = started
+        overdueLogged = false
+        try {
+          return await runCmd('compact', { ...args })
+        } finally {
+          executing = false
+        }
+      }
+      const r = atomic ? await atomic(exec) : await exec(cmd)
+      if (r === SKIPPED) return null
+      const deleted = r && r.deleted && typeof r.deleted === 'object'
+        ? Object.values(r.deleted).reduce((n, v) => n + (Number(v) || 0), 0)
+        : 0
+      const freed = r && r.bytes_freed != null ? r.bytes_freed : 0
+      const sizeText = r && r.bytes_before != null && r.bytes_after != null ? ` (${r.bytes_before} -> ${r.bytes_after})` : ''
+      const vacWarn = r && r.vacuum_error ? `, vacuum_error: ${r.vacuum_error}` : ''
+      log(`compact: freed ${freed} bytes${sizeText}, deleted ${deleted} rows, vacuumed=${!!(r && r.vacuumed)} in ${Math.max(0, clock() - started)} ms${vacWarn}`)
+      lastAttempt = clock()
+      return r
+    } catch (e) {
+      const msg = String((e && e.message) || e)
+      if (/no command/.test(msg)) unsupported = true
+      else log('compact:', msg)
+      lastAttempt = clock()
+      return null
+    } finally {
+      executing = false
+      running = false
+    }
+  }
+  run.isRunning = () => running
+  run.isExecuting = () => executing
+  return run
 }
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1479,6 +1604,15 @@ export function checkConfig (c) {
   if (!c.operator || !c.operator.server || !c.operator.node_url) throw new Error('the configuration names no operator')
   for (const key of ['max_open_firm_per_source', 'max_open_firm_total']) {
     if (c[key] != null && (!Number.isSafeInteger(c[key]) || c[key] < 1)) throw new Error(`${key} must be a positive integer`)
+  }
+  if (c.compact_interval_ms != null && (!Number.isSafeInteger(c.compact_interval_ms) || (c.compact_interval_ms !== 0 && c.compact_interval_ms < MIN_COMPACT_INTERVAL_MS))) {
+    throw new Error(`compact_interval_ms must be 0 or an integer >= ${MIN_COMPACT_INTERVAL_MS}`)
+  }
+  if (c.compact_retain_seconds != null && (!Number.isSafeInteger(c.compact_retain_seconds) || c.compact_retain_seconds < MIN_COMPACT_RETAIN_SECONDS)) {
+    throw new Error(`compact_retain_seconds must be an integer >= ${MIN_COMPACT_RETAIN_SECONDS}`)
+  }
+  if (c.compact_vacuum != null && typeof c.compact_vacuum !== 'boolean') {
+    throw new Error('compact_vacuum must be a boolean')
   }
   for (const p of c.pairs || []) {
     if (!/^[0-9a-f]{64}$/.test(p.give) || !/^[0-9a-f]{64}$/.test(p.want) || p.give === p.want) throw new Error('a pair names two asset ids')
@@ -1721,8 +1855,8 @@ async function main () {
     onTime: (name, ms, waited, first) => {
       times.add(name, ms, waited); lastRan.set(name, ms)
       // The library time of the upkeep's pass under way: its own commands, not the sync's slices
-      // (a loop of its own) nor the takers' (first).
-      if (upkeepLibrary != null && !first && name !== 'sync' && name !== 'deposits') upkeepLibrary += ms
+      // (a loop of its own), periodic compaction (between passes), nor the takers' (first).
+      if (upkeepLibrary != null && !first && name !== 'sync' && name !== 'deposits' && name !== 'compact') upkeepLibrary += ms
     },
   })
   setInterval(() => { const l = times.line(); if (l) log(l) }, (cfg.times_seconds ?? TIMES_SECONDS) * 1000).unref()
@@ -2085,7 +2219,38 @@ async function main () {
     return { pair, give, want: w.want }
   }
   const HOLD_MS = 90_000, HOLD_EVERY_MS = 180_000
+  let firmInFlight = 0, btcInFlight = 0
+  const forfeits = forfeitPass(cmd, log)
+  const compactMs = compactIntervalMs(cfg)
+  const compactIdle = (allowSoft = false) => {
+    const sp = syncPasses.now()
+    return compactIdleReason({
+      busy,
+      forfeiting: forfeits.isRunning(),
+      firmInFlight,
+      firmOpen: firm.size,
+      completing: completing.size,
+      syncReady: sp.passes >= 1,
+      syncOk: standing().ok,
+      syncUnderWay: sp.under_way_ms != null,
+      quoteHeld: Date.now() - lastHold < HOLD_MS,
+      hasHoldings: !!holdings,
+      btcHardActive: btcInFlight > 0 || !!(desk && desk.hasActiveSwaps(true)),
+      btcActive: btcInFlight > 0 || !!(desk && desk.hasActiveSwaps(false)),
+      coins: holdings ? known(holdings).coins : null,
+    }, { allowSoft })
+  }
+  const compact = compactPass((name, args) => cmd(name, args, false), log, {
+    intervalMs: compactMs,
+    retainSeconds: cfg.compact_retain_seconds ?? undefined,
+    vacuum: typeof cfg.compact_vacuum === 'boolean' ? cfg.compact_vacuum : undefined,
+    idleReason: compactIdle,
+    atomic,
+    since: startedAt,
+  })
+  const triggerCompact = () => { if (compactMs > 0) setImmediate(() => { compact().catch((e) => log('compact:', (e && e.message) || String(e))) }) }
   async function tick () {
+    if (compact.isExecuting()) return
     if (busy || !upkeepDue(Date.now(), passEnd, passLibrary)) return
     busy = true
     const t0 = Date.now()
@@ -2097,6 +2262,7 @@ async function main () {
       upkeepPasses.end()
       log('upkeep pass ' + JSON.stringify({ n: upkeepPasses.now().passes, start: t0, end: passEnd, ms: passEnd - t0, library: passLibrary, gap: gapBefore }))
       if (gapBefore > boundMs) log(`error: the upkeep's gap was ${gapBefore} ms, past its bound (${boundMs} ms); its pass held the library ${passLibrary} ms`)
+      triggerCompact()
     }
   }
   async function tickOnce () {
@@ -2314,6 +2480,7 @@ async function main () {
     const p = url.pathname.replace(/\/+$/, '')
     let accepting = null   // the swap this request completes, kept from the sweep until it is answered
     let acceptUnlock = null
+    let inFlightFirm = false
     if (req.method === 'OPTIONS') return send(res, 200, {})
     let asked = null
     try {
@@ -2379,9 +2546,13 @@ async function main () {
         const stopped = stoppedNow()
         if (stopped) return send(res, 503, { error: stopped, stopped: true })
         if (b.want_asset && capped.has(b.want_asset)) return send(res, 409, { error: cappedRefusal(tickerOf(b.want_asset)), capped: true })
+        inFlightFirm = true
+        firmInFlight++
       }
       if (desk && p.startsWith('/v1/btc/')) {
-        const r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0, requestSource(req))
+        btcInFlight++
+        let r
+        try { r = await desk.route('POST', p, b, firmHoldings, cfg.fee_margin || 0, requestSource(req)) } finally { btcInFlight-- }
         if (r) { if (p === '/v1/btc/paid') { desk.stepNow().catch((e) => log('btc:', e.message)); tick() } return send(res, r[0], r[1]) }
       }
       if (p === '/v1/firm') return await firmOfferResponse(admitFirm, async () => {
@@ -2519,6 +2690,7 @@ async function main () {
       }
       return send(res, 409, httpRefusalBody(e, full, p === '/v1/accept'))
     } finally {
+      if (inFlightFirm) firmInFlight--
       if (acceptUnlock) acceptUnlock()
       if (accepting != null) { const n = completing.get(accepting) - 1; if (n) completing.set(accepting, n); else completing.delete(accepting) }
     }
@@ -2533,7 +2705,7 @@ async function main () {
   // back, not the sync, which a person's command overtakes between any two slices anyway.
   const syncCmd = (name, args, o = {}) => w.command(name, commandArgs(args, false), { unheld: true, turnMs: o.turnMs })
   const sync = syncLoop(syncCmd, log, (name) => lastRan.get(name) ?? null,
-    { sliceMs: Number(cfg.slice_ms ?? SLICE_MS), boundMs, record: syncPasses, lateTurnMs: LATE_TURN_MS })
+    { sliceMs: Number(cfg.slice_ms ?? SLICE_MS), boundMs, record: syncPasses, lateTurnMs: LATE_TURN_MS, onEnd: triggerCompact })
   setInterval(sync, (cfg.sync_seconds ?? 20) * 1000)
   // The upkeep starts when the first pass ends, or after the pass bound when it has not: a maker
   // whose first pass never ends still keeps itself (its coins settled, its offers renewed).
@@ -2547,7 +2719,8 @@ async function main () {
   }
   const firstWait = setTimeout(() => startUpkeep(`error: the first sync pass has not ended within ${boundMs} ms: the upkeep starts without it`), boundMs)
   sync().finally(() => { clearTimeout(firstWait); startUpkeep(null) })
-  setInterval(forfeitPass(cmd, log), (cfg.forfeit_seconds ?? FORFEIT_SECONDS) * 1000)
+  setInterval(forfeits, (cfg.forfeit_seconds ?? FORFEIT_SECONDS) * 1000)
+  if (compactMs > 0) setInterval(() => { compact().catch((e) => log('compact:', (e && e.message) || String(e))) }, Math.max(5_000, Math.min(60_000, compactMs))).unref()
   const stop = () => { log('stopping'); srv.close(); lib.stop(); process.exit(0) }
   process.on('SIGTERM', stop); process.on('SIGINT', stop)
 }
