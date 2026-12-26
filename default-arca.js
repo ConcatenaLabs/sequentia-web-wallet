@@ -107,6 +107,13 @@ export const DEFAULT_WORDS = Object.freeze({
   // (confidential-pay.js): the asset too when a confidential coin of another asset hides it.
   confidentialHidden: 'Anyone reading the chain can see that a payment was made, but not its asset or amount.',
   confidentialAmountHidden: (ticker) => `Anyone reading the chain can see that this payment is ${ticker}, but not how much.`,
+  // The review of a payment to both confidential and non-confidential addresses once every
+  // confidential part has its own blinded share (confidential-pay.js).
+  confidentialMixedHidden: 'What goes to a confidential address hides its asset and amount; the other amounts are visible on the chain.',
+  confidentialMixedAmountHidden: (tickers) => `What goes to a confidential address hides its amount, though anyone reading the chain can see ${tickers}; the other amounts are visible on the chain.`,
+  // A supervised asset must keep every output explicit, so it cannot go to a confidential address
+  // or share a transaction with one.
+  supervisedConfidential: (ticker) => `${ticker} is a supervised asset and cannot be sent to a confidential address or in the same payment as one.`,
   confidentialTip: 'Asks the payer to hide the amount, and the asset where it can, from everyone but you and them.',
   confidentialNote: 'Everyone can still see that a payment was made. A payment that arrives in seconds is never confidential, so this one arrives after the next block, in about a minute. BTC is never confidential: to receive BTC, turn this off.',
   sendTitle: (amount, ticker) => `Send ${amount} ${ticker}?`,
