@@ -494,7 +494,7 @@ export function makeSiteOrders (d) {
     try { lib = (await d.leaves.command('orders', {})) || [] } catch (e) { log('[site orders] orders:', e && e.message); return }
     for (const o of lib) {
       const rec = v.orders[o.order]
-      if (!rec || rec.listed || o.state !== 'resting') continue
+      if (!rec || rec.listed || o.state !== 'resting' || o.relay === null || o.legacy_fill_leaf) continue
       try {
         const res = await d.list(o, rec)
         const w = db(); w.orders[o.order] = { ...w.orders[o.order], listed: o.rests_at, relay_expires: res && res.relay_expires }; write(w)
