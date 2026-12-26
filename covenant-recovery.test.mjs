@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs'
 import { locateFunding, applyLocate, findUnrecordedLocks, expiryCandidates, rebuildOrder, recvCandidates, searchOrder, restingCoin, amountsFromRatios, amountsInRange, SLICE_MS,
   FUNDING_GRACE_MS, ABSENT_RECHECK_MS, ordersFromNotes } from './covenant-recovery.js'
 import { planPlaceOrder } from './covenant-order.js'
+import { deriveLegacyTaptree, bytesToHex } from './covenant.js'
 import { computeRate, covenantMinLot, covenantDerivationIds, orderExpiryTime } from './covenant-flow.js'
 import { secp256k1 } from './btc.js'
 import { noteKey, sealNote, openNote } from './order-note.js'
@@ -112,11 +113,16 @@ const makerKeys = (n) => Array.from({ length: n }, (_, i) => {
   const x = Buffer.from(secp256k1.getPublicKey(priv, true)).subarray(1).toString('hex')
   return { index: i, program: x, internalKey: x }
 })
-function placedOrder ({ sell, recv, index, expiry, idsInternal = true }) {
+function placedOrder ({ sell, recv, index, expiry, idsInternal = true, legacyFillLeaf = false }) {
   const m = makerKeys(index + 1)[index]
   const { rateNum, rateDen } = computeRate(sell, recv)
-  return planPlaceOrder({ ...covenantDerivationIds(A, B, idsInternal), sellAtoms: sell, rateNum, rateDen,
-    minLot: covenantMinLot(sell), expiryLocktime: expiry, makerProg: m.program, makerX: m.internalKey })
+  const order = { ...covenantDerivationIds(A, B, idsInternal), rateNum, rateDen,
+    minLot: covenantMinLot(sell), expiryLocktime: expiry, makerProg: m.program, makerVer: 1, makerX: m.internalKey }
+  if (legacyFillLeaf) {
+    const tap = deriveLegacyTaptree(order)
+    return { order, tap, spkHex: bytesToHex(tap.scriptPubKey), sellAtoms: sell }
+  }
+  return planPlaceOrder({ ...order, sellAtoms: sell })
 }
 
 test('an order is rebuilt from what the person asked for, only when it derives the coin\'s script', async () => {
@@ -140,10 +146,63 @@ test('an order is rebuilt from what the person asked for, only when it derives t
 
 test('an order placed before the asset byte-order fix is rebuilt in its own generation', async () => {
   const expiry = 209100 + 1440
-  const plan = placedOrder({ sell: 5000n, recv: 7n, index: 0, expiry, idsInternal: false })
+  const plan = placedOrder({ sell: 5000n, recv: 7n, index: 0, expiry, idsInternal: false, legacyFillLeaf: true })
   const lock = { txid: '22'.repeat(32), vout: 1, spkHex: plan.spkHex, asset: A, value: 5000n }
   const rec = await rebuildOrder({ lock, receive: [B], recvAtoms: [7n], makers: makerKeys(2), expiries: [expiry] })
   assert.equal(rec.idsInternal, false)
+  assert.equal(rec.legacyFillLeaf, true)
+})
+
+test('an order placed before the issuance guard is rebuilt as legacy for refund recovery', async () => {
+  const expiry = orderExpiryTime(1794465000)
+  const plan = placedOrder({ sell: 100_00000000n, recv: 9_000_000n, index: 1, expiry, idsInternal: true, legacyFillLeaf: true })
+  const lock = { txid: '23'.repeat(32), vout: 0, spkHex: plan.spkHex, asset: A, value: 100_00000000n }
+  const rec = await rebuildOrder({ lock, receive: [B], recvAtoms: [9_000_000n], makers: makerKeys(3), expiries: [expiry] })
+  assert.ok(rec, 'found pre-guard order')
+  assert.equal(rec.idsInternal, true)
+  assert.equal(rec.legacyFillLeaf, true)
+  assert.equal(rec.posted, false)
+})
+
+test('Gen 1 recovery at a head candidate succeeds quickly even with 200+ range candidates', async () => {
+  const expiry = orderExpiryTime(1794465000)
+  const plan = placedOrder({ sell: 100_00000000n, recv: 9_000_000n, index: 0, expiry, idsInternal: true, legacyFillLeaf: true })
+  const lock = { txid: '24'.repeat(32), vout: 0, spkHex: plan.spkHex, asset: A, value: 100_00000000n }
+  const candidates = [{ asset: B, recv: 9_000_000n }]
+  for (let i = 1; i <= 250; i++) candidates.push({ asset: B, recv: 9_000_000n + BigInt(i) })
+  const res = await searchOrder({ lock, candidates, makers: makerKeys(2), expiries: [expiry, 209100 + 1440] })
+  assert.ok(res.rec, 'found Gen 1 order without exhausting range tail')
+  assert.equal(res.rec.legacyFillLeaf, true)
+  assert.ok(res.tried < 100, `expected head-pass hit in <100 tries, got ${res.tried}`)
+})
+
+test('Gen 2 median-time order past index 16 is reached before height or Gen 0 passes', async () => {
+  const times = Array.from({ length: 15 }, (_, i) => orderExpiryTime(1794465000 + i * 60))
+  const heights = Array.from({ length: 60 }, (_, i) => 209100 + 1440 + i)
+  const expiry = times[0]
+  const plan = placedOrder({ sell: 100_00000000n, recv: 9_000_020n, index: 0, expiry, idsInternal: true, legacyFillLeaf: false })
+  const lock = { txid: '25'.repeat(32), vout: 0, spkHex: plan.spkHex, asset: A, value: 100_00000000n }
+  const candidates = Array.from({ length: 25 }, (_, i) => ({ asset: B, recv: 9_000_001n + BigInt(i) }))
+  const res = await searchOrder({ lock, candidates, makers: makerKeys(4), expiries: [...times, ...heights] })
+  assert.ok(res.rec, 'found Gen 2 order at index 19')
+  assert.equal(res.rec.legacyFillLeaf, undefined)
+  // Head runs only Gen 2+Gen 1 times (16 * 4 * 15 * 2 = 1920), never heights or Gen 0.
+  assert.ok(res.tried < 3000, `expected tiered hit before heights, got ${res.tried}`)
+})
+
+test('Gen 0 all-or-nothing order (minLot = sellAtoms) is recovered with minLotAtoms', async () => {
+  const expiry = 209100 + 1440
+  const m = makerKeys(2)[0]
+  const sell = 5000n, recv = 7n
+  const { rateNum, rateDen } = computeRate(sell, recv)
+  const tap = deriveLegacyTaptree({ ...covenantDerivationIds(A, B, false), rateNum, rateDen,
+    minLot: sell, expiryLocktime: expiry, makerProg: m.program, makerVer: 1, makerX: m.internalKey })
+  const lock = { txid: '26'.repeat(32), vout: 0, spkHex: bytesToHex(tap.scriptPubKey), asset: A, value: sell }
+  const rec = await rebuildOrder({ lock, receive: [B], recvAtoms: [recv], makers: makerKeys(2), expiries: [expiry] })
+  assert.ok(rec, 'found earliest Gen 0 order')
+  assert.equal(rec.idsInternal, false)
+  assert.equal(rec.legacyFillLeaf, true)
+  assert.equal(rec.minLotAtoms, '5000')
 })
 
 test('the locks an order can carry: a day after the median time of the blocks below its funding, or a day of blocks', async () => {

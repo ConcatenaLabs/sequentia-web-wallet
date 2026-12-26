@@ -29,7 +29,7 @@ const params = {
 
 // --- place-order derivation matches the golden covenant spk -----------------
 const plan = planPlaceOrder(params);
-check('place_spk', plan.spkHex, '5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa');
+check('place_spk', plan.spkHex, '5120e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d');
 check('place_required_b_full', String(plan.requiredBForFull), String((90n*100000000n*3n+6n)/7n));
 
 // --- CovenantTerms round-trip -----------------------------------------------
@@ -150,7 +150,7 @@ check('fill_part_rem_idx', String(recPart.plan.remainderIndex), '1');
   check('refund_leaf', refund.refundLeafHex, '029001b175202222222222222222222222222222222222222222222222222222222222222222ac');
   // Its control block commits the sibling (FILL) leaf hash, NOT the refund hash.
   check('refund_control_block', refund.controlBlockHex,
-    'c550929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac04d1a21f10826870560f07e69520416221c532fb8744bc0a0b2bf38032cd03343');
+    'c550929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0a55d235d2b6f845f9a9b6bd00cf700755a155c1aa6ceba16c83c7628af5355ab');
   // Maker-key agreement: the leaf's maker_x (last 32 bytes before CHECKSIG) equals
   // the order's makerX — the key the wasm helper signs the reclaim with.
   const leafMakerX = refund.refundLeafHex.slice(-66, -2);

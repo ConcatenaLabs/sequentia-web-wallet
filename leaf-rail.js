@@ -523,7 +523,7 @@ export function mountLeafRail(ctx) {
       const r = el('div', 'kv'); r.dataset.order = o.order; r.dataset.state = o.state || ''; r.dataset.restsAt = o.rests_at || ''; r.dataset.listed = rec.listed || ''
       r.appendChild(el('span', 'k', `${o.state}${o.rests_at ? ' at ' + o.rests_at : ''}`));
       r.appendChild(el('span', 'v', rec.listed ? `listed (${rec.listed})` : (o.note || '')));
-      if (o.state === 'resting' && !rec.listed) r.appendChild(btn('List it on the relay', 'swLeafList-' + o.order.slice(0, 8), () => step('list order', () => listOrder(o, rec)), 'ghost'));
+      if (o.state === 'resting' && o.relay && !rec.listed) r.appendChild(btn('List it on the relay', 'swLeafList-' + o.order.slice(0, 8), () => step('list order', () => listOrder(o, rec)), 'ghost'));
       b.appendChild(r);
     }
   }

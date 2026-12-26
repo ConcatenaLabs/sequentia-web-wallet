@@ -21,13 +21,13 @@
 // Run: node covenant-byteorder.test.mjs
 
 import { planPlaceOrder, buildCovenantTerms, planFillFromMatched, __test__ as covOrderTest } from './covenant-order.js';
-import { bytesToHex } from './covenant.js';
+import { bytesToHex, deriveTaptree, deriveLegacyTaptree, deriveTaptreeForSpk, hexToBytes, orderFromTerms, serializeExplicitTx } from './covenant.js';
 import { makeCovenantHooks, revHexStr, chainOf } from './covenant-fill-host.js';
 
 // swap.js reads `localStorage` at module load; a no-op shim is all the import needs.
 globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { __test__: swapTest } = await import('./swap.js');
-const { revHex, covenantDerivationIds, covenantLocksAsset } = swapTest;
+const { revHex, covenantDerivationIds, covenantLocksAsset, orderFromPlaced, isLegacyPlacedRecord, isGen2PlacedRecord } = swapTest;
 
 let fails = 0;
 function check(name, got, want){
@@ -41,10 +41,11 @@ const A_INTERNAL = bytesToHex(Uint8Array.from({length:32},(_,i)=>i));      // le
 const B_INTERNAL = bytesToHex(Uint8Array.from({length:32},(_,i)=>32+i));   // leaf_test.go asset_b
 const A_DISPLAY = revHex(A_INTERNAL);   // what the UI/wallet/registry hold
 const B_DISPLAY = revHex(B_INTERNAL);
-// The Go golden spk (leaf_test.go, pinned by covenant.test.mjs) — derived from INTERNAL ids.
-const GOLD_SPK = '5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa';
-// The spk the OLD buggy place path derived (same fixture, DISPLAY-order ids). Pinned so the
-// legacy refund derivation can never drift: legacy covenants were FUNDED against this spk.
+// The Go golden spk (leaf_test.go, pinned by covenant.test.mjs) — derived from INTERNAL ids + issuance guard.
+const GOLD_SPK = '5120e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d';
+// The pre-issuance-guard internal-order spk — pinned so legacy refunds can never drift.
+const PRE_GUARD_SPK = '5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa';
+// The spk the OLD buggy place path derived (same fixture, DISPLAY-order ids, pre-issuance-guard).
 const LEGACY_SPK = '5120a341bed2f0f11047494999730a05c06e2fac29576638aa6b95e4b4267d77468b';
 
 const FIXED = { sellAtoms: 90n*100000000n, rateNum: 3n, rateDen: 7n, minLot: 500000000n,
@@ -82,17 +83,21 @@ check('chain_absent', chainOf({}), 0);
   check('terms_asset_a_is_rev_of_display', ct.asset_a, revHex(A_DISPLAY));
 }
 
-// --- (b) LEGACY record (no marker): bug-compatible display-order derivation --
+// --- (b) LEGACY records (display-order and pre-guard internal-order): refund-compatible --
 {
   const rec = { pay: A_DISPLAY, receive: B_DISPLAY };   // pre-fix record shape: no idsInternal
   const ids = covenantDerivationIds(rec.pay, rec.receive, !!rec.idsInternal);
   check('legacy_ids_stay_display_a', ids.assetA, A_DISPLAY);
   check('legacy_ids_stay_display_b', ids.assetB, B_DISPLAY);
-  const plan = planPlaceOrder({ ...ids, ...FIXED });
-  check('legacy_rec_rederives_old_spk', plan.spkHex, LEGACY_SPK);
-  // The refund recipe (what cancel/reclaim broadcasts against) re-derives the SAME prevout spk.
-  const refund = covOrderTest.planRefund(plan.order, { txid: 'cd'.repeat(32), vout: 0, locked: FIXED.sellAtoms });
+  const legOrder = { ...ids, ...FIXED, makerVer: 1, legacyFillLeaf: true };
+  const legTap = deriveLegacyTaptree(legOrder);
+  check('legacy_rec_rederives_old_spk', bytesToHex(legTap.scriptPubKey), LEGACY_SPK);
+  const refund = covOrderTest.planRefund(legOrder, { txid: 'cd'.repeat(32), vout: 0, locked: FIXED.sellAtoms });
   check('legacy_refund_spk_unchanged', refund.covenantSpkHex, LEGACY_SPK);
+
+  const preGuardOrder = { ...covenantDerivationIds(A_DISPLAY, B_DISPLAY, true), ...FIXED, makerVer: 1, legacyFillLeaf: true };
+  const preGuardRefund = covOrderTest.planRefund(preGuardOrder, { txid: 'cd'.repeat(32), vout: 0, locked: FIXED.sellAtoms });
+  check('pre_guard_refund_spk_unchanged', preGuardRefund.covenantSpkHex, PRE_GUARD_SPK);
 }
 
 // --- (c) NEW record (idsInternal: true): internal-order derivation ----------
@@ -152,6 +157,130 @@ check('chain_absent', chainOf({}), 0);
   // NO double reversal: the consensus bytes are the golden ones, untouched.
   check('seam_leaf_untouched', captured.fillLeafHex, bytesToHex(plan.tap.fillLeaf));
   check('seam_ctrl_untouched', captured.controlBlockHex, bytesToHex(plan.tap.controlBlock));
+}
+
+// --- (e) orderFromPlaced & planRefund across Gen 0 (all-or-nothing + minLot), Gen 1, Gen 2 --
+{
+  const payout = { program: FIXED.makerProg, internalKey: FIXED.makerX };
+  const sell = 5000n, recv = 7n;
+  const { rateNum, rateDen } = { rateNum: 7n, rateDen: 5000n };
+  const minLotStd = 5n; // 5000 / 1000
+  const baseRec = { pay: A_DISPLAY, receive: B_DISPLAY, sellAtoms: String(sell), recvAtoms: String(recv), expiry: 400, makerIndex: 0 };
+
+  // Gen 0 earliest (display-order ids, pre-guard leaf, minLot = sellAtoms)
+  const g0aOrder = { assetA: A_DISPLAY, assetB: B_DISPLAY, rateNum, rateDen, minLot: sell, makerProg: payout.program, makerVer: 1, expiryLocktime: 400, makerX: payout.internalKey };
+  const g0aTap = deriveLegacyTaptree(g0aOrder);
+  const g0aRec = { ...baseRec, spkHex: bytesToHex(g0aTap.scriptPubKey) };
+  const g0aBuilt = orderFromPlaced(g0aRec, payout);
+  ok('orderFromPlaced_gen0_allornothing_legacy', g0aBuilt.order.legacyFillLeaf === true && g0aBuilt.order.minLot === sell);
+  const g0aRef = covOrderTest.planRefund(g0aBuilt.order, { txid: 'cd'.repeat(32), vout: 0, locked: sell, spkHex: g0aRec.spkHex });
+  check('gen0_allornothing_refund_cb', g0aRef.controlBlockHex, bytesToHex(g0aTap.refundControlBlock));
+  ok('gen0_is_legacy_record', isLegacyPlacedRecord(g0aRec) === true);
+
+  // Gen 0 standard (display-order ids, pre-guard leaf, minLot = sellAtoms/1000)
+  const g0bOrder = { ...g0aOrder, minLot: minLotStd };
+  const g0bTap = deriveLegacyTaptree(g0bOrder);
+  const g0bRec = { ...baseRec, spkHex: bytesToHex(g0bTap.scriptPubKey) };
+  const g0bBuilt = orderFromPlaced(g0bRec, payout);
+  ok('orderFromPlaced_gen0_std_legacy', g0bBuilt.order.legacyFillLeaf === true && g0bBuilt.order.minLot === minLotStd);
+  const g0bRef = covOrderTest.planRefund(g0bBuilt.order, { txid: 'cd'.repeat(32), vout: 0, locked: sell, spkHex: g0bRec.spkHex });
+  check('gen0_std_refund_cb', g0bRef.controlBlockHex, bytesToHex(g0bTap.refundControlBlock));
+
+  // Gen 1 (internal-order ids, pre-guard leaf, NO legacyFillLeaf stored in record)
+  const g1Order = { assetA: A_INTERNAL, assetB: B_INTERNAL, rateNum, rateDen, minLot: minLotStd, makerProg: payout.program, makerVer: 1, expiryLocktime: 400, makerX: payout.internalKey };
+  const g1Tap = deriveLegacyTaptree(g1Order);
+  const g1Rec = { ...baseRec, idsInternal: true, spkHex: bytesToHex(g1Tap.scriptPubKey) };
+  const g1Built = orderFromPlaced(g1Rec, payout);
+  ok('orderFromPlaced_gen1_legacy', g1Built.order.legacyFillLeaf === true);
+  ok('isLegacyPlacedRecord_gen1', isLegacyPlacedRecord(g1Rec, payout) === true && isGen2PlacedRecord(g1Rec, payout) === false);
+  ok('isLegacyPlacedRecord_no_signer_safe', isLegacyPlacedRecord(g1Rec) === false && isGen2PlacedRecord(g1Rec) === false);
+  const g1Ref = covOrderTest.planRefund(g1Built.order, { txid: 'cd'.repeat(32), vout: 0, locked: sell, spkHex: g1Rec.spkHex });
+  check('gen1_refund_cb', g1Ref.controlBlockHex, bytesToHex(g1Tap.refundControlBlock));
+  // Auto-detection via utxo.spkHex works even without caller setting legacyFillLeaf (extension/connect seam)
+  const g1AutoRef = covOrderTest.planRefund(g1Order, { txid: 'cd'.repeat(32), vout: 0, locked: sell, spkHex: g1Rec.spkHex });
+  check('gen1_auto_refund_cb', g1AutoRef.controlBlockHex, bytesToHex(g1Tap.refundControlBlock));
+
+  // Gen 2 (internal-order ids, guarded leaf)
+  const g2Tap = deriveTaptree(g1Order);
+  const g2Rec = { ...baseRec, idsInternal: true, spkHex: bytesToHex(g2Tap.scriptPubKey) };
+  const g2Built = orderFromPlaced(g2Rec, payout);
+  ok('orderFromPlaced_gen2_guarded', !g2Built.order.legacyFillLeaf);
+  ok('isGen2PlacedRecord_gen2', isLegacyPlacedRecord(g2Rec, payout) === false && isGen2PlacedRecord(g2Rec, payout) === true);
+  const g2Ref = covOrderTest.planRefund(g2Built.order, { txid: 'cd'.repeat(32), vout: 0, locked: sell, spkHex: g2Rec.spkHex });
+  check('gen2_refund_cb', g2Ref.controlBlockHex, bytesToHex(g2Tap.refundControlBlock));
+  ok('gen1_and_gen2_refund_cb_differ', g1Ref.controlBlockHex !== g2Ref.controlBlockHex);
+
+  // Maker's own non-NUMS order remains refundable when spkHex is supplied
+  const nonNumsOrder = { ...g1Order, internalKey: FIXED.makerX };
+  const nonNumsTap = deriveTaptree(nonNumsOrder);
+  const nonNumsRef = covOrderTest.planRefund(nonNumsOrder, { txid: 'cd'.repeat(32), vout: 0, locked: sell, spkHex: bytesToHex(nonNumsTap.scriptPubKey) });
+  check('non_nums_refund_cb', nonNumsRef.controlBlockHex, bytesToHex(nonNumsTap.refundControlBlock));
+
+  // Tampered or missing spkHex must fail closed
+  let threwTampered = false;
+  try { orderFromPlaced({ ...g2Rec, spkHex: '5120' + 'ff'.repeat(32) }, payout); } catch { threwTampered = true; }
+  ok('orderFromPlaced_rejects_tampered_spk', threwTampered);
+  let threwMissing = false;
+  try { orderFromPlaced({ ...baseRec, idsInternal: true }, payout); } catch { threwMissing = true; }
+  ok('orderFromPlaced_rejects_missing_spk', threwMissing);
+
+  // Validation hardening checks in covenant.js and covenant-order.js
+  const mustThrow = (name, fn, re) => {
+    let msg = '';
+    try { fn(); } catch (e) { msg = String((e && e.message) || e); }
+    ok(name, re.test(msg), `got ${JSON.stringify(msg)}, expected ${re}`);
+  };
+  mustThrow('hexToBytes_rejects_nonhex', () => hexToBytes('zz00'), /invalid hex/i);
+  check('orderFromTerms_preserves_ver0', String(orderFromTerms({ maker_prog_ver: 0 }).makerVer), '0');
+  mustThrow('serializeExplicitTx_rejects_issuance_vout_flag',
+    () => serializeExplicitTx(2, [{ txid: '11'.repeat(32), vout: 0x80000000 }], [], 0),
+    /invalid outpoint vout/i);
+  mustThrow('serializeExplicitTx_rejects_pegin_vout_flag',
+    () => serializeExplicitTx(2, [{ txid: '11'.repeat(32), vout: 0x40000000 }], [], 0),
+    /invalid outpoint vout/i);
+  mustThrow('serializeExplicitTx_rejects_short_txid',
+    () => serializeExplicitTx(2, [{ txid: '11'.repeat(31), vout: 0 }], [], 0),
+    /txid length/i);
+  mustThrow('serializeExplicitTx_rejects_null_vout',
+    () => serializeExplicitTx(2, [{ txid: '11'.repeat(32), vout: null }], [], 0),
+    /invalid outpoint vout/i);
+  mustThrow('planRefund_rejects_null_vout',
+    () => covOrderTest.planRefund(g2Built.order, { txid: '11'.repeat(32), vout: null, locked: 1000n, spkHex: g2Rec.spkHex }),
+    /invalid refund outpoint vout/i);
+  mustThrow('planRefund_rejects_pegin_vout',
+    () => covOrderTest.planRefund(g2Built.order, { txid: '11'.repeat(32), vout: 0x40000000, locked: 1000n, spkHex: g2Rec.spkHex }),
+    /invalid refund outpoint vout/i);
+  mustThrow('planRefund_rejects_issuance_vout',
+    () => covOrderTest.planRefund(g2Built.order, { txid: '11'.repeat(32), vout: 0x80000000, locked: 1000n, spkHex: g2Rec.spkHex }),
+    /invalid refund outpoint vout/i);
+  mustThrow('deriveTaptreeForSpk_rejects_non_nums',
+    () => deriveTaptreeForSpk({ ...g1Order, internalKey: FIXED.makerX }, bytesToHex(nonNumsTap.scriptPubKey)),
+    /NUMS/i);
+
+  // settleFill must fail closed when hooks.fetchUtxoSpk rejects or returns null/empty.
+  const { settleFill } = await import('./covenant-order.js');
+  const dummyMatched = {
+    offer_id: 'test-offer',
+    fill_amount: '1000',
+    covenant: {
+      covenant_txid: '11'.repeat(32), covenant_vout: 0,
+      asset_a: g1Order.assetA, asset_b: g1Order.assetB,
+      rate_num: '9', rate_den: '10', min_lot: '1000',
+      maker_prog: FIXED.makerProg, maker_prog_ver: 1,
+      expiry_locktime: 100, maker_x: FIXED.makerX,
+      internal_key: '50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0',
+    },
+  };
+  let errThrow = '';
+  try {
+    await settleFill(dummyMatched, { fetchUtxoSpk: async () => { throw new Error('esplora down'); } });
+  } catch (e) { errThrow = String((e && e.message) || e); }
+  ok('settleFill_fails_closed_on_fetchUtxoSpk_throw', /could not verify covenant output on-chain/i.test(errThrow), errThrow);
+  let errNull = '';
+  try {
+    await settleFill(dummyMatched, { fetchUtxoSpk: async () => null });
+  } catch (e) { errNull = String((e && e.message) || e); }
+  ok('settleFill_fails_closed_on_fetchUtxoSpk_null', /could not verify covenant output on-chain/i.test(errNull), errNull);
 }
 
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');

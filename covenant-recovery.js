@@ -33,7 +33,7 @@
 
 import { explorerScriptHash } from './explorer-script-hash.js'
 import { computeRate, covenantMinLot, covenantDerivationIds, orderExpiry, orderExpiryTime, leafProductFits, isTimeLock } from './covenant-flow.js'
-import { spkMatcher, leafHash, buildFillLeaf, buildRefundLeaf } from './covenant.js'
+import { spkMatcher, leafHash, buildFillLeaf, buildLegacyFillLeaf, buildRefundLeaf } from './covenant.js'
 import { noteOfScript } from './order-note.js'
 import { readTxBytes } from './own-txs.js'
 
@@ -252,34 +252,56 @@ export async function searchOrder ({ lock, candidates, makers, expiries, budgetM
   const refundH = new Map()   // `${index}:${expiry}` -> leaf hash
   const refund = (m, e) => { const k = m.index + ':' + e; let h = refundH.get(k); if (!h) { h = leafHash(buildRefundLeaf(e, m.internalKey)); refundH.set(k, h) } return h }
   const t0 = now(); let tried = 0, sliceAt = t0
-  for (const [idsInternal, locks] of [[true, times], [true, heights], [false, expiries]]) {
-    if (!locks.length) continue
-    for (const c of candidates) {
-      if (lc(c.asset) === lc(lock.asset) || BigInt(c.recv) < 1n) continue
-      const { rateNum, rateDen } = computeRate(sell, BigInt(c.recv))
-      if (!leafProductFits(sell, rateNum, rateDen)) continue
-      const ids = covenantDerivationIds(lc(lock.asset), lc(c.asset), idsInternal)
-      for (const m of makers) {
-        let fillH
-        try { fillH = leafHash(buildFillLeaf(ids.assetA, ids.assetB, rateNum, rateDen, minLot, m.program, 1)) } catch { continue }
-        for (const expiry of locks) {
-          tried++
-          const t = now()
-          if (t - sliceAt >= SLICE_MS) {
-            if (t - t0 > budgetMs) return { rec: null, complete: false, tried }
-            await pause()   // the page stays responsive
-            sliceAt = now()
+  const HEAD_CANDIDATES = 16
+  const head = candidates.slice(0, HEAD_CANDIDATES)
+  const tail = candidates.slice(HEAD_CANDIDATES)
+  const searchBatch = async (batch, passes) => {
+    for (const [idsInternal, legacyFillLeaf, minLotVal, locks] of passes) {
+      if (!locks.length || !batch.length) continue
+      const fillBuilder = legacyFillLeaf ? buildLegacyFillLeaf : buildFillLeaf
+      for (const c of batch) {
+        if (lc(c.asset) === lc(lock.asset) || BigInt(c.recv) < 1n) continue
+        const { rateNum, rateDen } = computeRate(sell, BigInt(c.recv))
+        // Historical orders could be funded before the placement arithmetic filter existed.
+        if (!legacyFillLeaf && !leafProductFits(sell, rateNum, rateDen)) continue
+        const ids = covenantDerivationIds(lc(lock.asset), lc(c.asset), idsInternal)
+        for (const m of makers) {
+          let fillH
+          try { fillH = leafHash(fillBuilder(ids.assetA, ids.assetB, rateNum, rateDen, minLotVal, m.program, 1)) } catch { continue }
+          for (const expiry of locks) {
+            tried++
+            const t = now()
+            if (t - sliceAt >= SLICE_MS) {
+              if (t - t0 > budgetMs) return { rec: null, complete: false, tried }
+              await pause()   // the page stays responsive
+              sliceAt = now()
+            }
+            if (!matches(fillH, refund(m, expiry))) continue
+            return { tried, complete: true, rec: {
+              offerId: null, pay: lc(lock.asset), receive: lc(c.asset),
+              sellAtoms: String(sell), recvAtoms: String(BigInt(c.recv)),
+              makerIndex: m.index, covTxid: lock.txid, covVout: lock.vout, spkHex: spk,
+              expiry, created: Date.now(), posted: false, idsInternal,
+              ...(legacyFillLeaf ? { legacyFillLeaf: true } : {}),
+              ...(minLotVal === sell && minLotVal !== minLot ? { minLotAtoms: String(sell) } : {}),
+              recovered: true,
+            } }
           }
-          if (!matches(fillH, refund(m, expiry))) continue
-          return { tried, complete: true, rec: {
-            offerId: null, pay: lc(lock.asset), receive: lc(c.asset),
-            sellAtoms: String(sell), recvAtoms: String(BigInt(c.recv)),
-            makerIndex: m.index, covTxid: lock.txid, covVout: lock.vout, spkHex: spk,
-            expiry, created: Date.now(), posted: false, idsInternal, recovered: true,
-          } }
         }
       }
     }
+    return null
+  }
+  const tiers = [
+    [[true, false, minLot, times], [true, true, minLot, times]],
+    [[true, false, minLot, heights], [true, true, minLot, heights]],
+    [[false, true, minLot, expiries], ...(sell !== minLot ? [[false, true, sell, expiries]] : [])],
+  ]
+  for (const passes of tiers) {
+    const headHit = await searchBatch(head, passes)
+    if (headHit) return headHit
+    const tailHit = await searchBatch(tail, passes)
+    if (tailHit) return tailHit
   }
   return { rec: null, complete: true, tried }
 }

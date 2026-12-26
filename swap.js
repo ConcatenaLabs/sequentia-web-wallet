@@ -39,7 +39,7 @@ import { T4_WAIT, T4_WAIT_SHORT, testnet4BlockAgeNow, blockAgeText } from './btc
 import { planPlaceOrder, buildCovenantTerms, settleFill as covSettleFill, planRefund as covPlanRefund, cancel as covCancel } from './covenant-order.js';
 import { locateFunding, applyLocate, findUnrecordedLocks, ordersFromNotes, restingCoin, expiryCandidates, searchOrder, recvCandidates, amountsFromRatios, amountsInRange } from './covenant-recovery.js';
 import { noteKey, sealNote, openNote } from './order-note.js';
-import { verifyAgainstSPK as covVerifyAgainstSPK } from './covenant.js';
+import { deriveTaptreeForSpk as covDeriveTaptreeForSpk, deriveLegacyTaptree as covDeriveLegacyTaptree, bytesToHex as covBytesToHex } from './covenant.js';
 import { makeCovenantHooks, makerPayout } from './covenant-fill-host.js';
 import { computeRate, orderExpiry, orderExpiryTime, lockState, deriveOtherField, buildCovenantOffer, fillRestSplit, leafProductFits, DEFAULT_ORDER_BLOCKS, covenantMinLot, revHex, covenantDerivationIds } from './covenant-flow.js';
 // HONEST per-asset Lightning-rail gating (offer LN only with a real usable channel).
@@ -7381,31 +7381,55 @@ function covFeeUnits(feeAsset){
 
 // Reconstruct the exact covenant Order a local PLACED record placed, so its
 // scriptPubKey / taptree re-derive byte-identically for the REFUND reclaim. Throws
-// if the re-derived spk does not match the funded one (a corrupt/foreign record).
-function orderFromPlaced(rec){
-  const payout = makerPayout(C.signer, C.network, rec.makerIndex);
-  const { rateNum, rateDen } = computeRate(BigInt(rec.sellAtoms), BigInt(rec.recvAtoms));
+// if `rec.spkHex` is missing or if no known generation reproduces the funded script.
+function orderFromPlaced(rec, payoutOverride){
+  if (!rec || !rec.spkHex) throw new Error('placed covenant record has no funded scriptPubKey (spkHex)');
+  const payout = payoutOverride || makerPayout(C.signer, C.network, rec.makerIndex);
+  const sell = BigInt(rec.sellAtoms);
+  const { rateNum, rateDen } = computeRate(sell, BigInt(rec.recvAtoms));
+  const minLot = rec.minLotAtoms ? BigInt(rec.minLotAtoms) : covenantMinLot(sell);
   const order = {
     // BYTE ORDER (fund safety): derive with the record's OWN generation. New records
     // (rec.idsInternal) baked INTERNAL-order ids into the funded taptree; legacy records baked
     // DISPLAY-order ids (the old bug) and their REFUND must re-derive that same taptree —
     // "fixing" a legacy record here would strand its locked coins forever.
     ...covenantDerivationIds(rec.pay, rec.receive, !!rec.idsInternal),
-    // minLot MUST equal what placeCovenant committed into the funded covenant
-    // (covenantMinLot(sellAtoms) = sellAtoms/1000), NOT the all-or-nothing sellAtoms:
-    // minLot is pushed into the fill leaf, which sets the merkle root, the tweaked
-    // output key/spk AND the refund control block's sibling hash. The old
-    // BigInt(rec.sellAtoms) re-derived a DIFFERENT taptree, so every cancel/refund
-    // built a consensus-invalid taproot spend and the locked asset was unreclaimable.
-    rateNum, rateDen, minLot: covenantMinLot(BigInt(rec.sellAtoms)),
+    rateNum, rateDen, minLot,
     makerProg: payout.program, makerVer: 1,
     expiryLocktime: Number(rec.expiry), makerX: payout.internalKey,
   };
-  // The promised guard (was missing): re-derive the spk and refuse to build a refund
-  // against a record whose taptree does not reproduce the funded covenant. verifyAgainstSPK
-  // throws loudly on a mismatch — better than silently broadcasting a consensus-invalid spend.
-  if (rec.spkHex) covVerifyAgainstSPK(order, rec.spkHex);
-  return { order, payout };
+  try {
+    const { legacyFillLeaf } = covDeriveTaptreeForSpk(order, rec.spkHex);
+    if (legacyFillLeaf) order.legacyFillLeaf = true;
+    return { order, payout };
+  } catch (err) {
+    // Earliest Gen 0 orders (display-order ids, pre-guard leaf) used all-or-nothing
+    // minLot = sellAtoms before covenantMinLot was introduced.
+    if (!rec.idsInternal && minLot !== sell) {
+      const gen0Order = { ...order, minLot: sell };
+      const gen0Spk = covBytesToHex(covDeriveLegacyTaptree(gen0Order).scriptPubKey);
+      if (gen0Spk === String(rec.spkHex).toLowerCase()) {
+        gen0Order.legacyFillLeaf = true;
+        return { order: gen0Order, payout };
+      }
+    }
+    throw err;
+  }
+}
+
+function isLegacyPlacedRecord(rec, payoutOverride){
+  if (!rec) return false;
+  if (rec.legacyFillLeaf || !rec.idsInternal) return true;
+  if (!rec.spkHex || (!payoutOverride && (!C || !C.signer))) return false;
+  try { return !!orderFromPlaced(rec, payoutOverride).order.legacyFillLeaf; }
+  catch { return false; }
+}
+
+function isGen2PlacedRecord(rec, payoutOverride){
+  if (!rec || !rec.idsInternal || rec.legacyFillLeaf || !rec.spkHex) return false;
+  if (!payoutOverride && (!C || !C.signer)) return false;
+  try { return !orderFromPlaced(rec, payoutOverride).order.legacyFillLeaf; }
+  catch { return false; }
 }
 
 // The maker REFUND hooks: reclaim an expired covenant's locked asset A. The fee is
@@ -7511,7 +7535,7 @@ export function resumeCovenantOrders(){
 async function listUnpostedPlaced(){
   const tipNow = await covTipNow();
   for (const rec of PLACED){
-    if (rec.posted || rec.recovered || rec.covTxid == null || rec._orphan || lockState(rec.expiry, tipNow).open) continue;
+    if (rec.posted || rec.recovered || rec.covTxid == null || rec._orphan || !isGen2PlacedRecord(rec) || lockState(rec.expiry, tipNow).open) continue;
     try { await repostCovenantOrder(rec); } catch {}
   }
   try { renderMyOrders(); } catch {}
@@ -10350,8 +10374,11 @@ function checkRestingExpiry(orders){
     if (!exp) continue;
     const left = exp - now;
     if (left > 0 && left <= RESTING_EXPIRY_WARN_S){
+      const id = o.offer_id || o.offerId || '';
+      const recMatch = PLACED.find(r => r.offerId === id && r.covTxid != null);
+      if (recMatch && !isGen2PlacedRecord(recMatch)) continue;
       const give = C.assetMeta(o.offer_asset || o.offerAsset), want = C.assetMeta(o.want_asset || o.wantAsset);
-      _notifiedOnce('expiry:' + (o.offer_id || o.offerId || '') + ':' + exp,
+      _notifiedOnce('expiry:' + id + ':' + exp,
         `A resting order (give ${give.ticker} · want ${want.ticker}) expires in ~${Math.max(1, Math.round(left / 60))} min. Re-post it to keep it live.`, undefined, { tag: 'expiry' });
     }
   }
@@ -10363,18 +10390,18 @@ function isNearExpiry(o){ const exp = Number(o.expires_at_unix || o.expiresAtUni
 // post step. Refuses if the re-derivation doesn't reproduce the funded output (never posts a mismatch).
 async function repostCovenantOrder(rec){
   if (!rec || rec.covTxid == null) throw new Error('this order is not funded on-chain');
+  if (!rec.spkHex) throw new Error('this order record is missing its funded script and cannot be re-posted');
+  if (isLegacyPlacedRecord(rec)) throw new Error('This order uses the previous covenant format and cannot be re-listed; reclaim it once its lock opens.');
   const payout = makerPayout(C.signer, C.network, rec.makerIndex);
   const { rateNum, rateDen } = computeRate(BigInt(rec.sellAtoms), BigInt(rec.recvAtoms));
   const minLot = covenantMinLot(BigInt(rec.sellAtoms));
   const plan = planPlaceOrder({
-    // rec.pay/rec.receive are DISPLAY hex; derive with the record's OWN generation byte order
-    // (internal for new records, display for legacy pre-fix ones) so the spk guard below matches.
-    ...covenantDerivationIds(rec.pay, rec.receive, !!rec.idsInternal),
+    ...covenantDerivationIds(rec.pay, rec.receive, true),
     sellAtoms: BigInt(rec.sellAtoms),
     rateNum, rateDen, minLot, expiryLocktime: Number(rec.expiry),
     makerProg: payout.program, makerX: payout.internalKey,
   });
-  if (rec.spkHex && plan.spkHex !== rec.spkHex) throw new Error('This order could not be re-posted - please try again.');
+  if (plan.spkHex !== String(rec.spkHex).toLowerCase()) throw new Error('This order could not be re-posted - its funded script does not match the current covenant format.');
   const covenant = buildCovenantTerms(plan.order, rec.covTxid, rec.covVout, plan.tap);
   const offer = buildCovenantOffer({
     assetA: rec.pay, assetB: rec.receive, sellAtoms: BigInt(rec.sellAtoms), recvAtoms: BigInt(rec.recvAtoms),
@@ -10737,11 +10764,14 @@ async function renderMyOrders(){
     // that is, instead of a Reclaim that answers with a toast and does nothing.
     const ls = lockState(r.expiry, tipNow);
     const locked = ls.known && !ls.open;
-    if (!r.posted && !r.delisted && locked) return `<div class="swbook-row myorder">
+    const legacy = isLegacyPlacedRecord(r);
+    const canList = isGen2PlacedRecord(r);
+    if (!r.posted && !r.delisted && canList && locked) return `<div class="swbook-row myorder">
       <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${wantText} · funded on-chain, ${relayDown ? 'listing not checked' : 'not listed yet'}</span>
       <button type="button" class="ghost swrepost" data-id="${esc(r.offerId)}">List it</button><button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}">Cancel</button></div>`;
+    const statusWord = legacy ? 'previous covenant format (reclaim only)' : (relayDown && !r.delisted ? 'listing not checked' : 'delisted');
     return `<div class="swbook-row myorder">
-      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''}${wantText} · ${relayDown && !r.delisted ? 'listing not checked' : 'delisted'} · ${locked
+      <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''}${wantText} · ${statusWord} · ${locked
         ? `locked on-chain until ${esc(ls.until)}, ${esc(lockLeftText(ls))} from now`
         : 'its lock has expired: reclaim it'}</span>
       <button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}"${locked ? ' disabled title="The covenant returns the coins only once its lock has passed."' : ''}>${locked ? 'Reclaim later' : 'Reclaim'}</button></div>`;
@@ -10767,7 +10797,8 @@ async function renderMyOrders(){
     // P5.3 — a resting order within its TTL warn window: flag it + offer a Re-post (refresh the relay
     // listing) for a covenant order this wallet funded (repost re-sends the SAME signed offer, no funds move).
     const near = isNearExpiry(o);
-    const hasRec = PLACED.some(r => r.offerId === id && r.covTxid != null);
+    const recMatch = PLACED.find(r => r.offerId === id && r.covTxid != null);
+    const hasRec = !!recMatch && isGen2PlacedRecord(recMatch);
     const expBadge = near ? ' · <b class="actneed">expiring soon</b>' : '';
     const repostBtn = (near && hasRec) ? `<button type="button" class="ghost swrepost" data-id="${esc(id)}">Re-post</button>` : '';
     return `<div class="swbook-row myorder${near ? ' needsact' : ''}">
@@ -11159,7 +11190,7 @@ async function reclaimPlaced(rec, tipNow, confirm){
     if (gen !== _signerGen) return { cancelled: true };
     const { order } = orderFromPlaced(rec);
     const payout = makerPayout(C.signer, C.network, rec.makerIndex);
-    const recipe = covPlanRefund(order, { txid: rec.covTxid, vout: rec.covVout, locked });
+    const recipe = covPlanRefund(order, { txid: rec.covTxid, vout: rec.covVout, locked, spkHex: rec.spkHex });
     // planRefund copies order.assetA into covenantAsset — INTERNAL byte order for a new
     // (idsInternal) record. The refund host seam speaks DISPLAY hex, and rec.pay is display in BOTH
     // generations, so hand it the display id explicitly.
@@ -11360,5 +11391,6 @@ export const __test__ = {
   book: () => BOOK,
   flushLiveBook: () => { const lb = _liveBook; if (!lb) return; if (lb.timer){ try { clearTimeout(lb.timer); } catch {} lb.timer = null; } if (lb._rebuild) lb._rebuild(); },
   GHOST_GRACE_SECS,
+  isLegacyPlacedRecord, isGen2PlacedRecord,
   state: S,
 };
