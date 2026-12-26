@@ -77,8 +77,10 @@ export function ownShare ({ amount, margin, hideMargin = margin, onchain }) {
 }
 
 // Conservative transaction size in vbytes for a confidential payment (single or multi-recipient).
-// Single confidential recipient with <=2 inputs and no decoy keeps the 1,000 vB baseline.
-export function confidentialVbytes (recipients, { feeAsset = null, inputs = 0, decoy = false } = {}) {
+// Sequentia nodes count full witness weight for CT rangeproofs (~4,174 B) and surjection proofs
+// (ct_discount = false), so each blinded output weighs ~1,184-1,250 vB. Whenever any input is
+// confidential (decoy or existing blinded UTXO), SWK also blinds wallet change outputs.
+export function confidentialVbytes (recipients, { feeAsset = null, inputs = 0, decoy = false, blindedInputs = false } = {}) {
   const list = Array.isArray(recipients) ? recipients : []
   let conf = 0; let exp = 0
   const confAssets = new Set()
@@ -90,11 +92,12 @@ export function confidentialVbytes (recipients, { feeAsset = null, inputs = 0, d
     if (r.confidential) { conf++; if (r.asset) confAssets.add(r.asset) }
     else exp++
   }
-  const blinded = conf + confAssets.size // each confidential recipient + one own blinded output per confidential asset
-  const extraBlinded = Math.max(0, blinded - 2)
-  const extraAssets = Math.max(0, allAssets.size - 1)
-  const extraInputs = Math.max(0, (Number(inputs) || 0) - 2)
-  return 1000 + extraBlinded * 350 + exp * 50 + extraAssets * 150 + extraInputs * 100 + (decoy ? 350 : 0)
+  const anyBlindedIn = Boolean(decoy || blindedInputs)
+  const explicitOnlyNonFee = [...allAssets].filter((h) => h !== feeAsset && !confAssets.has(h)).length
+  const blindedChange = anyBlindedIn ? (1 + explicitOnlyNonFee) : 0
+  const blinded = conf + confAssets.size + (decoy ? 1 : 0) + blindedChange
+  const nInputs = Math.max(1, Number(inputs) || 0) + (decoy ? 1 : 0)
+  return 350 + blinded * 1250 + exp * 80 + Math.max(0, nInputs - 1) * 100
 }
 
 function assetSpec (assets, hex) {

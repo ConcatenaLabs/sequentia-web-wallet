@@ -79,14 +79,29 @@ test('what can be moved now, by the library\'s own refusal of a larger move', ()
   assert.deepEqual(confidentialPlan({ amount: U, margin: M, onchain: 0n, instant: liveFromRefusal(msg), minLeaf: 1000000n }), { move: 399999893n, hides: true })
 })
 
-test('confidentialVbytes: preserves 1,000 vB baseline for single recipient and scales for multi-recipient', () => {
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }]), 1000)
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }], { feeAsset: A, inputs: 2, decoy: false }), 1000)
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }, { asset: A, confidential: true }]), 1350)
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }, { asset: A, confidential: false }]), 1050)
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }, { asset: B, confidential: true }]), 1850)
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }], { feeAsset: F, inputs: 2, decoy: false }), 1150)
-  assert.equal(confidentialVbytes([{ asset: A, confidential: true }], { inputs: 5, decoy: true }), 1650)
+test('confidentialVbytes: accounts for non-discounted Elements CT rangeproofs, blinded change, and extra inputs', () => {
+  // 1 conf + 1 own = 2 blinded outputs, 1 input: 350 + 2*1250 = 2850 vB
+  assert.equal(confidentialVbytes([{ asset: A, confidential: true }]), 2850)
+  // 2 conf + 1 own = 3 blinded outputs, 1 input: 350 + 3*1250 = 4100 vB
+  assert.equal(confidentialVbytes([{ asset: A, confidential: true }, { asset: A, confidential: true }]), 4100)
+  // 3 conf + 1 own = 4 blinded outputs, 1 input: 350 + 4*1250 = 5350 vB
+  assert.equal(confidentialVbytes([
+    { asset: A, confidential: true },
+    { asset: A, confidential: true },
+    { asset: A, confidential: true },
+  ]), 5350)
+  // 1 conf + 1 exp same asset: 350 + 2*1250 + 80 = 2930 vB
+  assert.equal(confidentialVbytes([{ asset: A, confidential: true }, { asset: A, confidential: false }]), 2930)
+  // 2 conf across 2 assets + 2 own = 4 blinded outputs, 2 inputs: 350 + 4*1250 + 100 = 5450 vB
+  assert.equal(confidentialVbytes([{ asset: A, confidential: true }, { asset: B, confidential: true }], { feeAsset: A, inputs: 2 }), 5450)
+  // Decoy adds 1 blinded decoy output + 1 blinded fee change + 1 decoy input: 350 + 4*1250 + 100 = 5450 vB
+  assert.equal(confidentialVbytes([{ asset: A, confidential: true }], { feeAsset: A, inputs: 1, decoy: true }), 5450)
+  // Blinded input on mixed 2-asset send blinds both fee change and explicit non-fee asset change:
+  // conf(1) + own(1) + blindedChange(1 fee + 1 explicit non-fee B) = 4 blinded + 1 exp + 2 inputs = 5530 vB
+  assert.equal(confidentialVbytes(
+    [{ asset: A, confidential: true }, { asset: B, confidential: false }],
+    { feeAsset: A, inputs: 2, blindedInputs: true },
+  ), 5530)
 })
 
 test('multi-recipient same-asset: all-confidential and mixed confidential + explicit hide amounts via own blinded share', () => {

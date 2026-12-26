@@ -616,6 +616,7 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
     margin or less), the payment is still offered, and the review says "This payment’s amount and asset
     can still be worked out by anyone reading the chain."
   - BTC is never confidential: a `tsqb1…` address takes Sequentia assets only.
+  - A supervised asset cannot be sent to a confidential address, or in the same payment as one.
 
 ## Stake, pools and Mix
 
