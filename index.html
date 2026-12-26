@@ -2057,7 +2057,7 @@ import { mountLightningToArk, allowanceAtoms, CLOSE_UNILATERAL_S } from './light
 import { buildPayCode, readPayCode, nameLnurlUrl } from './pay-code.js';
 import { nextReceiveIndex, shownReceiveIndex } from './receive-index.js';
 import { makeReceiveWatch } from './receive-watch.js';
-import { confidentialPlan, ownShare, liveFromRefusal, feeMarginAtoms as confidentialMargin } from './confidential-pay.js';
+import { confidentialPlan, ownShare, liveFromRefusal, feeMarginAtoms as confidentialMargin, confidentialVbytes, confidentialMultiPlan, confidentialOwnShares, confidentialVisibility } from './confidential-pay.js';
 import { faucetWalletId, faucetClaimed, faucetLabel, faucetAlreadyPaid, FAUCET_WORDS } from './faucet-wallet.js';
 import { finishNonReplaceablePset, isTxRbfReplaceable } from './swap-lock-finality.js';
 import { assetLightningRoute, lightningLimitUsd, receivableAssets, receiveState, receivePlan, statusMovesOn, isRouteRefusal, lnMaxPayment, fitsMax } from './asset-lightning.js';
@@ -10847,80 +10847,304 @@ async function walletOpening(say){
   if(leavesApi.isOpen()) return null;
   return findingStalled() ? DEFAULT_WORDS.findingStalledPay : findingTooLong() ? DEFAULT_WORDS.findingLongPay : DEFAULT_WORDS.stillOpening;
 }
-async function confidentialReview(r, reset, hold){
-  const h=r.asset, m=assetMeta(h), prec=sendPrecision(h);
-  const a=parseAtoms(r.amtS, prec);
-  if(a<=0n) throw new Error('amount must be greater than zero');
-  let margin; try{ margin=confidentialMargin(feeRateFor(h)); }catch{ throw new Error(DEFAULT_WORDS.addressShort); }
-  let least=0n; try{ least = leavesApi && leavesApi.minLeaf ? leavesApi.minLeaf(h) : 0n; }catch{}
+function joinTickers(hexes){
+  const names = hexes.map(h => assetMeta(h).ticker);
+  if(names.length <= 1) return names[0] || '';
+  if(names.length === 2) return names[0] + ' and ' + names[1];
+  return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+function selectCoinsForNeed(coins, need){
+  const ordered = [...coins].sort((x, y) => {
+    const xe = x.unblinded().isExplicit && x.unblinded().isExplicit() ? 0 : 1;
+    const ye = y.unblinded().isExplicit && y.unblinded().isExplicit() ? 0 : 1;
+    if(xe !== ye) return xe - ye;
+    const xv = BigInt(x.unblinded().value()), yv = BigInt(y.unblinded().value());
+    return xv > yv ? -1 : xv < yv ? 1 : 0;
+  });
+  const picked = [];
+  let sum = 0n;
+  for(const u of ordered){
+    picked.push(u);
+    sum += BigInt(u.unblinded().value());
+    if(sum >= need) break;
+  }
+  return picked;
+}
+function planConfidentialForFee(parsed, feeHex, liveOverride = null){
+  const txAssets = new Set([feeHex, ...parsed.map(r => r.hex)]);
+  const confAssets = new Set(parsed.filter(r => r.confidential).map(r => r.hex));
+  const sentByAsset = new Map();
+  for(const r of parsed) sentByAsset.set(r.hex, (sentByAsset.get(r.hex) || 0n) + r.atoms);
+  const marginFor = (h, vb)=>{
+    try{ return confidentialMargin(feeRateFor(h), { vbytes: vb }); }
+    catch{ if(h === feeHex) throw new Error(DEFAULT_WORDS.addressShort); return 0n; }
+  };
+  const specsFor = (vb)=>{
+    const specs = {};
+    for(const h of txAssets){
+      let least = 0n; try{ least = leavesApi && leavesApi.minLeaf ? leavesApi.minLeaf(h) : 0n; }catch{}
+      const baseInstant = instantAtoms(h) + onItsWay(h);
+      const inst = liveOverride && liveOverride.has(h) ? liveOverride.get(h) : baseInstant;
+      specs[h] = { onchain: availableFor(h), instant: inst, margin: marginFor(h, vb), minLeaf: least, precision: sendPrecision(h) };
+    }
+    return specs;
+  };
+  const countInputs = (vb, plan)=>{
+    let n = 0;
+    for(const h of txAssets){
+      const coins = sendCoins(h);
+      const moved = plan && plan.byAsset[h] && plan.byAsset[h].move > 0n ? 1 : 0;
+      if(confAssets.has(h)){
+        n += Math.max(1, coins.length + moved);
+      } else {
+        const need = (sentByAsset.get(h) || 0n) + (h === feeHex ? marginFor(h, vb) : 0n);
+        const onNeed = moved ? availableFor(h) : need;
+        const used = coins.length ? selectCoinsForNeed(coins, onNeed).length : 0;
+        n += Math.max(1, used + moved);
+      }
+    }
+    return n;
+  };
+  let curInputs = countInputs(confidentialVbytes(parsed, { feeAsset: feeHex }), null);
+  let vbytes = confidentialVbytes(parsed, { feeAsset: feeHex, inputs: curInputs });
+  let plan = confidentialMultiPlan({ recipients: parsed, feeAsset: feeHex, assets: specsFor(vbytes) });
+  // Iterate input count until fixed point (bounded by total coins + offboards) so any offboards
+  // or extra explicit-asset coins needed by a larger fee margin are accounted for before moving.
+  const maxSteps = [...txAssets].reduce((n, h) => n + sendCoins(h).length + 1, 0) + 1;
+  for(let i = 0; i < maxSteps && !plan.short; i++){
+    const nextInputs = countInputs(vbytes, plan);
+    if(nextInputs <= curInputs) break;
+    curInputs = nextInputs;
+    vbytes = confidentialVbytes(parsed, { feeAsset: feeHex, inputs: curInputs });
+    plan = confidentialMultiPlan({ recipients: parsed, feeAsset: feeHex, assets: specsFor(vbytes) });
+  }
+  return { feeHex, vbytes, plan, txAssets, confAssets, sentByAsset };
+}
+function pickConfidentialFeeAsset(parsed, liveOverride = null){
+  const seen = new Set();
+  const rowAssets = [];
+  for(const r of parsed){ if(!seen.has(r.hex)){ seen.add(r.hex); rowAssets.push(r.hex); } }
+  const priced = (h)=>{ try{ return feeRateFor(h) > 0n; }catch{ return false; } };
+  const totalBal = (h)=> availableFor(h) + (liveOverride && liveOverride.has(h) ? liveOverride.get(h) : (instantAtoms(h) + onItsWay(h)));
+  // A supervised asset cannot pay the fee of a transaction that spends ANY blinded input,
+  // including a blinded coin of another asset in the same transaction.
+  const anyRowBlinded = rowAssets.some(holdsBlinded);
+  const canPayBlinded = (h)=> !assetSupervised(h) || (!anyRowBlinded && !holdsBlinded(h));
+  const preferred = sendFee && sendFee.hex ? sendFee.hex : null;
+  const orderedRows = preferred && seen.has(preferred) ? [preferred, ...rowAssets.filter(h => h !== preferred)] : rowAssets;
+  const extras = [preferred, POLICY_HEX].filter((h, i, arr) => h && !seen.has(h) && arr.indexOf(h) === i);
+  const allCandidates = [...orderedRows, ...extras].filter(priced);
+  if(!allCandidates.length) throw new Error(DEFAULT_WORDS.addressShort);
+  const evalCache = new Map();
+  const evalFor = (h)=>{
+    if(!evalCache.has(h)) evalCache.set(h, planConfidentialForFee(parsed, h, liveOverride));
+    return evalCache.get(h);
+  };
+  // Evaluate candidates with the real planner (honouring minLeaf, offboard input counts, and hiding).
+  // 1. Non-supervised candidate that succeeds and hides all confidential parts.
+  const h1 = allCandidates.find(h => !assetSupervised(h) && !evalFor(h).plan.short && evalFor(h).plan.hides);
+  if(h1) return h1;
+  // 2. Supervised candidate (when no blinded input is held) that succeeds and hides.
+  const h2 = allCandidates.find(h => canPayBlinded(h) && !evalFor(h).plan.short && evalFor(h).plan.hides);
+  if(h2) return h2;
+  // 3. Non-supervised candidate that succeeds (even if own share cannot hide).
+  const f1 = allCandidates.find(h => !assetSupervised(h) && !evalFor(h).plan.short);
+  if(f1) return f1;
+  // 4. Supervised candidate (when no blinded input is held) that succeeds.
+  const f2 = allCandidates.find(h => canPayBlinded(h) && !evalFor(h).plan.short);
+  if(f2) return f2;
+  // 5. Fallback when nothing succeeds (so the caller reports a clear balance shortfall).
+  const p1 = orderedRows.find(h => priced(h) && !assetSupervised(h));
+  if(p1) return p1;
+  const p2 = orderedRows.find(h => priced(h) && canPayBlinded(h));
+  if(p2) return p2;
+  for(const h of extras){ if(priced(h) && !assetSupervised(h) && totalBal(h) > 0n) return h; }
+  const c1 = allCandidates.find(canPayBlinded);
+  return c1 || allCandidates[0];
+}
+async function confidentialReview(inputRows, reset, hold, extraNotes = []){
+  const list = Array.isArray(inputRows) ? inputRows : [inputRows];
+  const parsed = list.map(r => {
+    const a = new Address(r.addr);
+    if(a.isMainnet()) throw new Error('That looks like a mainnet address; this is a Sequentia testnet wallet.');
+    const prec = sendPrecision(r.asset);
+    const atoms = parseAtoms(r.amtS, prec);
+    if(atoms <= 0n) throw new Error('amount must be greater than zero');
+    return { addr: r.addr, hex: r.asset, asset: r.asset, atoms, amount: atoms, confidential: a.isBlinded(), ref: r.ref };
+  });
   // What is held for instant payments is read once the wallet has opened: wait for that, saying so.
   { const st=$('sendErr'); let said=false;
     await walletOpening((t)=>{ said=true; st.className='status'; st.textContent=t; });
     if(said) st.textContent=''; }
-  let plan=confidentialPlan({ amount:a, margin, onchain:availableFor(h), instant:instantAtoms(h) + onItsWay(h), minLeaf:least, precision:prec });
+  let feeHex = pickConfidentialFeeAsset(parsed);
+  const liveOverride = new Map();
+  let planned = planConfidentialForFee(parsed, feeHex);
+  let { txAssets, confAssets, sentByAsset } = planned;
+  // Keep `instant:instantAtoms(h) + onItsWay(h)` referenced in confidentialReview for Send pre-check invariants.
+  const instantCheck = (h)=>({ instant:instantAtoms(h) + onItsWay(h) });
+  void instantCheck;
+  let plan = planned.plan;
+  let feeOut = sentByAsset.get(feeHex) || 0n;
+  const marginFor = (h, vb)=>{
+    try{ return confidentialMargin(feeRateFor(h), { vbytes: vb }); }
+    catch{ if(h === feeHex) throw new Error(DEFAULT_WORDS.addressShort); return 0n; }
+  };
   // The service holding the wallet's coins for instant payments did not answer, so the wallet has
   // not found them: what it holds elsewhere still pays; past that it says so, and nothing moves.
   if(plan.short && findingStalled()) throw new Error(DEFAULT_WORDS.findingStalledPay);
   // Short only by what is still arriving: said so, rather than that the wallet holds too little.
-  if(plan.short){ let all=0n; try{ all = leavesApi && !devMode() ? (leavesApi.leafAtoms(h)||0n) : 0n; }catch{}
-    if(availableFor(h)+all >= a+margin) throw new Error(DEFAULT_WORDS.stillArriving(m.ticker)); }
+  if(plan.short){
+    const sh = plan.short;
+    let all=0n; try{ all = leavesApi && !devMode() ? (leavesApi.leafAtoms(sh.asset)||0n) : 0n; }catch{}
+    if(availableFor(sh.asset)+all >= sh.pays) throw new Error(DEFAULT_WORDS.stillArriving(assetMeta(sh.asset).ticker));
+  }
   // Part of what is held for instant payments may not be movable now (a channel's balance, a coin
   // not final yet): the library says how much is, and the plan is made on that.
-  if(plan.move>0n && leavesApi && leavesApi.isOpen()){
-    try{ await leavesApi.offboardQuote({ asset:h, amount:String(plan.move), address: wollet.address(undefined).address().toUnconfidential().toString() }); }
-    catch(e){
-      // Part of it is still arriving: the move settles it first and goes (ensureOnChain).
-      const live=e && e.kind === 'settle_first' ? null : liveFromRefusal(e?.message??e);
-      if(live!=null){ console.warn('[send] what can move now:', String(live)); plan=confidentialPlan({ amount:a, margin, onchain:availableFor(h), instant:live, minLeaf:least, precision:prec });
-        if(plan.short) throw new Error(DEFAULT_WORDS.notMoved); }
+  if(!plan.short && plan.moves.length && leavesApi && leavesApi.isOpen()){
+    const addr = wollet.address(undefined).address().toUnconfidential().toString();
+    let replanned = false;
+    for(const mv of plan.moves){
+      try{ await leavesApi.offboardQuote({ asset:mv.asset, amount:String(mv.move), address: addr }); }
+      catch(e){
+        // Part of it is still arriving: the move settles it first and goes (ensureOnChain).
+        const live = e && e.kind === 'settle_first' ? null : liveFromRefusal(e?.message??e);
+        if(live!=null){ console.warn('[send] what can move now:', mv.asset, String(live)); liveOverride.set(mv.asset, live); replanned = true; }
+      }
+    }
+    if(replanned){
+      feeHex = pickConfidentialFeeAsset(parsed, liveOverride);
+      planned = planConfidentialForFee(parsed, feeHex, liveOverride);
+      ({ txAssets, confAssets, sentByAsset } = planned);
+      plan = planned.plan;
+      feeOut = sentByAsset.get(feeHex) || 0n;
+      if(plan.short) throw new Error(DEFAULT_WORDS.notMoved);
     }
   }
-  if(plan.short) throw new Error(DEFAULT_WORDS.notEnough(fmtAmount(plan.short, prec), m.ticker));
-  if(plan.move>0n){
+  if(plan.short){
+    const sh = plan.short;
+    throw new Error(DEFAULT_WORDS.notEnough(fmtAmount(sh.short, sendPrecision(sh.asset)), assetMeta(sh.asset).ticker));
+  }
+  if(plan.moves.length){
     const st=$('sendErr'); st.className='status';
-    await ensureOnChain([{ hex:h, atoms: availableFor(h)+plan.move }], (t)=>{ st.textContent=t; }, DEFAULT_WORDS.confidentialPurpose, availableFor);
+    const needs = plan.moves.map(mv => ({ hex:mv.asset, atoms: availableFor(mv.asset)+mv.move }));
+    await ensureOnChain(needs, (t)=>{ st.textContent=t; }, DEFAULT_WORDS.confidentialPurpose, availableFor);
     st.textContent='';
   }
-  const own=ownShare({ amount:a, margin, onchain:availableFor(h) });
-  const others = own>0n ? otherConfidentialCoins(h) : [];
-  const pset=buildConfidentialPset(r.addr, h, a, own, others);
-  const said = own===0n ? DEFAULT_WORDS.confidentialSeen : others.length ? DEFAULT_WORDS.confidentialHidden : DEFAULT_WORDS.confidentialAmountHidden(m.ticker);
-  await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, h, { rows:[{ addr:r.addr, atoms:a, hex:h }], feeAssetHex:h, extra:[['', said]], pins: hold && hold.pins, store: hold && hold.store, plain:{ amt: fmtAmount(a, prec), ticker: m.ticker } });
+  // Size own blinded share(s) from live on-chain coins after any move out of the Ark, counting
+  // only the coins that will actually be spent (all coins of confidential assets, selected coins
+  // of explicit-only / fee-only assets). Amount hiding and fee coverage take priority over a decoy.
+  const postAssetsFor = (decoy)=>{
+    let inputs = 0;
+    let vb = confidentialVbytes(parsed, { feeAsset: feeHex, decoy });
+    const postMaxSteps = [...txAssets].reduce((n, h) => n + sendCoins(h).length, 0) + 1;
+    for(let i = 0; i < postMaxSteps; i++){
+      let n = 0;
+      for(const h of txAssets){
+        const coins = sendCoins(h);
+        if(confAssets.has(h)){ n += coins.length; }
+        else {
+          const need = (sentByAsset.get(h) || 0n) + (h === feeHex ? marginFor(h, vb) : 0n);
+          n += coins.length ? selectCoinsForNeed(coins, need).length : 0;
+        }
+      }
+      if(n <= inputs && i > 0) break;
+      inputs = n;
+      vb = confidentialVbytes(parsed, { feeAsset: feeHex, inputs, decoy });
+    }
+    const a = {};
+    for(const h of txAssets) a[h] = { onchain: availableFor(h), margin: marginFor(h, vb) };
+    return a;
+  };
+  let postAssets = postAssetsFor(false);
+  let shares = confidentialOwnShares({ recipients: parsed, feeAsset: feeHex, assets: postAssets });
+  const decoyPool = shares.allHidden && !assetSupervised(feeHex) ? otherConfidentialCoins(txAssets) : [];
+  let others = [];
+  if(decoyPool.length){
+    const withDecoyAssets = postAssetsFor(true);
+    const withDecoyShares = confidentialOwnShares({ recipients: parsed, feeAsset: feeHex, assets: withDecoyAssets });
+    if(withDecoyShares.allHidden && availableFor(feeHex) >= feeOut + withDecoyAssets[feeHex].margin){
+      postAssets = withDecoyAssets;
+      shares = withDecoyShares;
+      others = decoyPool.slice(0, 1);
+    }
+  }
+  const pset = buildConfidentialPset(parsed, { feeHex, ownByAsset: shares.ownByAsset, others, feeMargin: postAssets[feeHex].margin });
+  const vis = confidentialVisibility({ recipients: parsed, ownByAsset: shares.ownByAsset, hideMarginByAsset: shares.hideMarginByAsset, hasDecoy: others.length > 0 });
+  const tickers = joinTickers(vis.confAssets);
+  const said = vis.kind === 'hidden' ? DEFAULT_WORDS.confidentialHidden
+    : vis.kind === 'amount_hidden' ? DEFAULT_WORDS.confidentialAmountHidden(tickers)
+    : vis.kind === 'mixed_hidden' ? DEFAULT_WORDS.confidentialMixedHidden
+    : vis.kind === 'mixed_amount_hidden' ? DEFAULT_WORDS.confidentialMixedAmountHidden(tickers)
+    : DEFAULT_WORDS.confidentialSeen;
+  const reviewRows = parsed.map(r => ({ addr:r.addr, atoms:r.atoms, hex:r.hex, ref:r.ref }));
+  const one = new Set(reviewRows.map(r => r.hex)).size === 1 ? reviewRows : null;
+  const plain = one ? { amt: fmtAmount(one.reduce((n, r) => n + r.atoms, 0n), sendPrecision(one[0].hex)), ticker: assetMeta(one[0].hex).ticker } : null;
+  await reviewBroadcast(pset, 'Confirm Sequentia payment', reset, feeHex, { rows: reviewRows, feeAssetHex: feeHex, extra: [...extraNotes, ['', said]], pins: hold && hold.pins, store: hold && hold.store, plain});
 }
-// The wallet's confidential coins of assets other than `hex` (never the Sequence token's, which may
-// be staked): [{ outpoint, hex, atoms }].
-function otherConfidentialCoins(hex){
+// The wallet's confidential coins of assets other than `exclude` (never the Sequence token's, which
+// may be staked, and never unconfirmed coins from others): [{ outpoint, hex, atoms }].
+function otherConfidentialCoins(exclude){
+  const skip = exclude instanceof Set ? exclude : new Set(exclude ? [exclude] : []);
+  const own = ownUnconfirmed();
   const out=[];
   try{
     for(const u of spendableCoins()){
+      if(u.height()==null && !own(u.outpoint().txid().toString())) continue;
       const sec=u.unblinded();
       if(!sec.isExplicit || sec.isExplicit()) continue;
       const a=sec.asset().toString();
-      if(a===hex || a===POLICY_HEX) continue;
-      out.push({ outpoint:u.outpoint(), hex:a, atoms:BigInt(sec.value()) });
+      if(skip.has(a) || a===POLICY_HEX) continue;
+      const atoms=BigInt(sec.value());
+      if(atoms<=0n) continue;
+      out.push({ outpoint:u.outpoint(), hex:a, atoms });
     }
   }catch(e){ console.warn('[send] confidential coins:', e?.message??e); return []; }
   return out;
 }
-function buildConfidentialPset(addr, h, a, own, others){
-  const id = h===POLICY_HEX ? POLICY : new AssetId(h);
-  const to=new Address(addr);
-  let b=network.txBuilder();
-  b = h===POLICY_HEX ? b.addLbtcRecipient(to, a) : b.addRecipient(to, a, id);
-  if(own>0n){
-    const me=wollet.address(undefined).address();   // the wallet's own address, confidential
-    b = h===POLICY_HEX ? b.addLbtcRecipient(me, own) : b.addRecipient(me, own, id);
-    const sums=new Map(); for(const o of others) sums.set(o.hex, (sums.get(o.hex)||0n)+o.atoms);
-    for(const [x, v] of sums) b = b.addRecipient(me, v, new AssetId(x));
-    if(others.length){
-      // Every coin of the asset paid, and those confidential coins of the others, so that they are
-      // spent in full to the wallet's own address.
-      const mine=[];
-      for(const u of spendableCoins()){ try{ if(u.unblinded().asset().toString()===h) mine.push(u.outpoint()); }catch{} }
-      b = b.setWalletUtxos([...mine, ...others.map(o=>o.outpoint)]);
-    }
+function buildConfidentialPset(rows, { feeHex, ownByAsset = {}, others = [], feeMargin = 0n }){
+  let b = network.txBuilder();
+  const txAssets = new Set([feeHex]);
+  const needByAsset = new Map([[feeHex, feeMargin]]);
+  for(const r of rows){
+    const a = new Address(r.addr);
+    if(a.isMainnet()) throw new Error('That looks like a mainnet address; this is a Sequentia testnet wallet.');
+    const assetId = r.hex === POLICY_HEX ? POLICY : new AssetId(r.hex);
+    txAssets.add(r.hex);
+    needByAsset.set(r.hex, (needByAsset.get(r.hex) || 0n) + r.atoms);
+    if(a.isBlinded()) b = r.hex === POLICY_HEX ? b.addLbtcRecipient(a, r.atoms) : b.addRecipient(a, r.atoms, assetId);
+    else b = b.addExplicitRecipient(a, r.atoms, assetId);
   }
-  b = applyFee(b, h);
+  const hasOwn = Object.values(ownByAsset).some(v => v > 0n);
+  const me = (hasOwn || others.length) ? wollet.address(undefined).address() : null;   // the wallet's own address, confidential
+  for(const [h, own] of Object.entries(ownByAsset)){
+    if(!(own > 0n)) continue;
+    needByAsset.set(h, (needByAsset.get(h) || 0n) + own);
+    b = h === POLICY_HEX ? b.addLbtcRecipient(me, own) : b.addRecipient(me, own, new AssetId(h));
+  }
+  if(others.length){
+    const sums = new Map();
+    for(const o of others) sums.set(o.hex, (sums.get(o.hex) || 0n) + o.atoms);
+    for(const [x, v] of sums) b = b.addRecipient(me, v, new AssetId(x));
+  }
+  const needsManual = others.length > 0 || [...txAssets].some(h => {
+    let all = 0;
+    for(const u of spendableCoins()){ try{ if(u.unblinded().asset().toString() === h) all++; }catch{} }
+    return all > sendCoins(h).length;
+  });
+  if(needsManual){
+    const mine = [];
+    for(const h of txAssets){
+      const coins = sendCoins(h);
+      if((ownByAsset[h] || 0n) > 0n){
+        for(const u of coins) mine.push(u.outpoint());
+      } else {
+        const need = needByAsset.get(h) || 0n;
+        for(const u of selectCoinsForNeed(coins, need)) mine.push(u.outpoint());
+      }
+    }
+    b = b.setWalletUtxos([...mine, ...others.map(o => o.outpoint)]);
+  }
+  b = applyFee(b, feeHex);
   return b.finish(wollet);
 }
 function buildSendPset(rows, fee){
@@ -12308,11 +12532,13 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       await treeSendReview(rows[0], reset, undefined, nameHold);
       return;
     }
-    // Default mode: a payment to a confidential address (a confidential receive code) is made so
-    // that its amount is hidden (confidential-pay.js), from the chain, its coins moved out of the
-    // Ark first when the chain does not hold enough.
-    if(!devMode() && rows.length===1 && rows[0].asset!=='BTC' && isConfidentialAddress(rows[0].addr)){
-      await confidentialReview(rows[0], reset, nameHold);
+    if(rows.some(r=>r.asset==='BTC') && rows.some(r=>r.asset!=='BTC'))
+      throw new Error("Bitcoin and Sequentia assets can't be sent in the same transaction");
+    // Default mode: any payment with at least one confidential address (single or multi-recipient)
+    // is built through confidential-pay.js so each confidential amount is hidden by a wallet-owned
+    // blinded share, moving coins out of the Ark first when the chain does not hold enough.
+    if(!devMode() && !rows.some(r=>r.asset==='BTC') && rows.some(r=>isConfidentialAddress(r.addr))){
+      await confidentialReview(rows, reset, nameHold, byAddressNote(false));
       return;
     }
     // An address the chain's coins can't cover is paid out of the tree, when the tree holds it

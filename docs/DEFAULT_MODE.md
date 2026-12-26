@@ -583,12 +583,12 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
   - "This wallet is out of date for this: update it, then try again. Nothing was taken." when
     the operator declines a payment or a settlement because the wallet needs updating.
 
-- A confidential address (`tsqb1…`, a confidential receive code), paid on its own, is paid on the
-  chain so that its amount is hidden (`confidential-pay.js`). A blinded output alone hides
-  nothing when every other value is in the clear, so the payment comes with a second blinded
-  output, to the wallet's own confidential address, which takes what the inputs hold beyond the
-  payment and its fee; anyone reading the chain learns only the two together, and the wallet's
-  share stays in its balance as a confidential coin.
+- A payment with any confidential address (`tsqb1…`, a confidential receive code) is paid on the
+  chain so that each confidential amount is hidden (`confidential-pay.js`). A blinded output alone
+  hides nothing when every other value is in the clear, so each asset with a confidential recipient
+  comes with a blinded output to the wallet's own confidential address, which takes what the inputs
+  hold beyond the payment and its fee; anyone reading the chain learns only those blinded outputs
+  together, and the wallet's share stays in its balance as a confidential coin.
   - What is held for instant payments is never confidential, and is paid out only in the clear.
     When the chain holds too little, the wallet first moves coins out to its own address, in an
     amount that does not give the payment away: all it holds of the asset there, or the smallest
@@ -606,11 +606,15 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
     coin of another asset (not the Sequence token, which may be staked), it is spent to the
     wallet's own confidential address in the same transaction, and the review says "Anyone
     reading the chain can see that a payment was made, but not its asset or amount."; otherwise
-    "Anyone reading the chain can see that this payment is <TICKER>, but not how much."
-  - When what the wallet holds leaves too little beside the payment to hide it (its fee margin
-    or less), the payment is still offered, and the review says "This payment’s amount and asset
-    can still be worked out by anyone reading the chain." So does the review of a payment with a
-    confidential address among several recipients, which is built as any other.
+    "Anyone reading the chain can see that this payment is <TICKER>, but not how much." When a
+    payment has both confidential and non-confidential recipients, the non-confidential outputs
+    remain visible on the chain and the review says "What goes to a confidential address hides its
+    asset and amount; the other amounts are visible on the chain." (or "What goes to a confidential
+    address hides its amount, though anyone reading the chain can see <TICKER>; the other amounts
+    are visible on the chain." without a confidential coin of another asset).
+  - When what the wallet holds leaves too little beside any confidential part to hide it (its fee
+    margin or less), the payment is still offered, and the review says "This payment’s amount and asset
+    can still be worked out by anyone reading the chain."
   - BTC is never confidential: a `tsqb1…` address takes Sequentia assets only.
 
 ## Stake, pools and Mix
