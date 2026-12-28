@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
-import { arkConfig, routeOf, destination, arkFigures, boardAmount, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, RECEIVE_HISTORY_TIMEOUT_MS, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept, ARK_FEE_LIMIT } from './btc-ark.js'
+import { arkConfig, routeOf, destination, arkFigures, boardAmount, exitReserve, exitEstimateUsable, selectBoardPlan, mountBtcArk, BOARD_MARGIN_SATS, BOARD_FEERATE, BTC_DUST_SATS, EXIT_RESERVE_VBYTES, EXIT_RESERVE_BOARD_VBYTES, EXIT_RESERVE_FLOOR_SATS, RECEIVE_HISTORY_TIMEOUT_MS, BTC_WORDS, exitNoteOf, fmtBtc, towerExcept, ARK_FEE_LIMIT } from './btc-ark.js'
 import { decodeBolt11 } from './bolt11.js'
 import { forbiddenIn } from './user-trade.js'
 
@@ -165,11 +165,14 @@ test("Max: what the ark can pay a destination, its fee taken off", async () => {
 
 test('a board: the server cosigns before the page signs and sends the funding', async () => {
   const order = []
+  const reserve = exitReserve({ fee_rate: 2, coins: [], worth: null })
+  const expected = boardAmount([{ value: 200000n, confirmed: true }], INFO, 330n, BOARD_FEERATE, null, reserve)
   const { w } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '0', total: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
     board_address: (a) => { order.push('address'); return { address: 'tb1pboard', key_index: 7, expiry_height: 160000, fee: '330', asked: a.sats } },
-    board_psbt: (a) => { order.push('cosign:' + a.psbt + ':' + a.key_index + ':' + a.expiry_height); return { funding_txid: 'ee'.repeat(32), amount: '199426' } },
+    board_psbt: (a) => { order.push('cosign:' + a.psbt + ':' + a.key_index + ':' + a.expiry_height); return { funding_txid: 'ee'.repeat(32), amount: String(expected.amount - 330n) } },
   })
   const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
   await ark.open()
@@ -180,7 +183,7 @@ test('a board: the server cosigns before the page signs and sends the funding', 
   }
   const r = await ark.board(chain)
   assert.equal(r.txid, 'ee'.repeat(32))
-  assert.deepEqual(order, ['address', 'build:tb1pboard:199756', 'cosign:70736274ff:7:160000', 'sign', 'broadcast:0200'])
+  assert.deepEqual(order, ['address', 'build:tb1pboard:' + expected.amount, 'cosign:70736274ff:7:160000', 'sign', 'broadcast:0200'])
   // Nothing confirmed: nothing boarded.
   const none = await ark.board({ ...chain, utxos: async () => [{ value: 200000n, confirmed: false }] })
   assert.equal(none, null)
@@ -192,6 +195,7 @@ test('a refused cosign signs nothing', async () => {
   const { w } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '0', total: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
     board_address: () => ({ address: 'tb1pboard', key_index: 1, expiry_height: 1, fee: '330' }),
     board_psbt: () => { throw new Error('error requesting board cosign') },
   })
@@ -684,4 +688,474 @@ test('a history that does not answer holds "paid" back a few seconds, not the wa
   assert.ok(RECEIVE_HISTORY_TIMEOUT_MS <= 5_000)
   t.mock.timers.reset()
   ark.close()
+})
+
+// #450: automatic boarding keeps confirmed BTC at the wallet's Bitcoin address to pay unilateral
+// exit CPFP fees even if the ark stops answering.
+test('exitReserve floors at BOARD_FEERATE, scales with fast fee rate, and covers existing coins', () => {
+  // Empty ark / fallback at 2 sat/vB: 1,700 * 2 = 3,400 + 20% = 4,080 sat.
+  assert.equal(exitReserve(null), 4_080n)
+  assert.equal(exitReserve({ fee_rate: 2, coins: [], worth: null }), 4_080n)
+  // Low est fee_rate (1 sat/vB) is floored at BOARD_FEERATE (2 sat/vB) by default so a bump from
+  // 1 to 2 sat/vB never leaves a round coin unfundable; explicit feerate=1 yields 2,040 sat.
+  assert.equal(exitReserve({ fee_rate: 1, coins: [], worth: null }), 4_080n)
+  assert.equal(exitReserve({ fee_rate: 1, coins: [], worth: null }, 1), 2_040n)
+  assert.ok(exitReserve({ fee_rate: 1 }, 1) >= EXIT_RESERVE_FLOOR_SATS)
+  assert.ok(exitReserve({ fee_rate: 1 }, 1) > BTC_DUST_SATS)
+  // High fast fee rate (10 sat/vB): 1,700 * 10 = 17,000 + 20% = 20,400 sat.
+  assert.equal(exitReserve({ fee_rate: 10, coins: [], worth: null }), 20_400n)
+  // Fractional fee rate rounds up (2.2 -> 3 -> 1,700*3*1.2 = 6,120).
+  assert.equal(exitReserve({ fee_rate: 2.2, coins: [], worth: null }), 6_120n)
+  assert.equal(exitReserve({ fee_rate: 0.4, coins: [], worth: null }, 1), 2_040n)
+  // Invalid / non-finite fee rates fall back cleanly.
+  for (const bad of [0, -5, NaN, Infinity, -Infinity, 'nope', null]) {
+    assert.equal(exitReserve({ fee_rate: bad }), 4_080n)
+  }
+  // Existing coins whose exit fees exceed one round coin: (6,000 + 350*2) * 1.2 = 8,040.
+  assert.equal(exitReserve({ fee_rate: 2, worth: { fees: '6000', claim_fee: '500', cost: '6500', transactions: 5, fundable: true } }), 8_040n)
+  // Non-integral 20% ceiling: (6,001 + 700) = 6,701; ceil(6,701 / 5) = 1,341 -> 8,042.
+  assert.equal(exitReserve({ fee_rate: 2, worth: { fees: '6001', cost: '6501' } }), 8_042n)
+  // worth.fees === '0' is honored (does not fall through to worth.cost); floor still applies.
+  assert.equal(exitReserve({ fee_rate: 2, worth: { fees: '0', cost: '9000' } }), 4_080n)
+  // Missing worth.fees falls back to worth.cost: (6,500 + 700) * 1.2 = 8,640.
+  assert.equal(exitReserve({ fee_rate: 2, worth: { cost: '6500' } }), 8_640n)
+  // Existing coins where aggregate `worth` was null: sums worth coin costs (6,500 + 700) * 1.2 = 8,640.
+  assert.equal(exitReserve({ fee_rate: 2, worth: null, coins: [{ worth: true, cost: '4000' }, { worth: false, cost: '900' }, { worth: true, cost: '2500' }] }), 8_640n)
+  // Existing freshly boarded coin cheaper than one round coin: floor (4,080) still holds.
+  assert.equal(exitReserve({ fee_rate: 2, worth: { fees: '650', cost: '900' } }), 4_080n)
+  // Low est.fee_rate (1 sat/vB) with substantial existing fees rescales upward to BOARD_FEERATE (2):
+  // 6,000 * 2 = 12,000 + 350*2 = 12,700; +20% = 15,240.
+  assert.equal(exitReserve({ fee_rate: 1, worth: { fees: '6000' } }), 15_240n)
+  // Fractional est.fee_rate below floorRate (0.5 and sub-0.001 sat/vB -> floor 2): exact rescaling to 12,000 -> 15,240.
+  assert.equal(exitReserve({ fee_rate: 0.5, worth: { fees: '3000' } }), 15_240n)
+  assert.equal(exitReserve({ fee_rate: 0.0005, worth: { fees: '3' } }), 15_240n)
+})
+
+test('exitEstimateUsable accepts complete estimates and rejects malformed or unpriced-coin responses', () => {
+  assert.equal(exitEstimateUsable({ fee_rate: 2, coins: [], worth: null }), true)
+  assert.equal(exitEstimateUsable({ fee_rate: 3, coins: [{ worth: true, cost: '4500' }], worth: { fees: '4000', cost: '4500' } }), true)
+  // Dust / too-small coin without a cost is a valid non-error skip from bark-wasm.
+  assert.equal(exitEstimateUsable({
+    fee_rate: 2,
+    coins: [{ worth: false, cost: null, why_not: 'This coin is too small to go on the Bitcoin chain by itself; it stays in the ark, where it is renewed.' }],
+    worth: null,
+  }), true)
+  // Malformed or incomplete estimates fail closed.
+  assert.equal(exitEstimateUsable(null), false)
+  assert.equal(exitEstimateUsable({}), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 2 }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 0, coins: [], worth: null }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 1e-12, coins: [], worth: null }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 2, coins: [], worth: {} }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 2, coins: [], worth: { fees: 'invalid', cost: '6500' } }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 2, coins: 'not-an-array', worth: { fees: '4000' } }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 2, worth: null, coins: [{ cost: '20000' }] }), false)
+  assert.equal(exitEstimateUsable({ fee_rate: 2, worth: null, coins: [{ worth: true, cost: 'invalid' }] }), false)
+  // bark-wasm price() catches Esplora errors and returns Ok with "This coin's exit cannot be priced: ...".
+  assert.equal(exitEstimateUsable({
+    fee_rate: 2,
+    worth: null,
+    coins: [{ worth: false, cost: null, why_not: "This coin's exit cannot be priced: esplora 502" }],
+  }), false)
+  assert.equal(exitEstimateUsable({
+    fee_rate: 2,
+    worth: null,
+    coins: [{ worth: false, cost: '0', why_not: "This coin's exit cannot be priced: timeout" }],
+  }), false)
+  assert.equal(exitEstimateUsable({
+    fee_rate: 2,
+    worth: { fees: '3400' },
+    coins: [{ worth: true, cost: '3800' }, { worth: false, cost: null, why_not: "This coin's exit cannot be priced: timeout" }],
+  }), false)
+})
+
+test('boardAmount with reserve matches exact multi-input fees, dust boundaries, caps, and max_vtxo_sat', () => {
+  const info = { min_board_sat: '50000', max_vtxo_sat: '10000000' }
+  // 1, 2, 3, and 10 confirmed inputs: fee = (85 + 68*n) * 2 = 170 + 136*n.
+  for (const [n, expectedFee] of [[1, 306n], [2, 442n], [3, 578n], [10, 1_530n]]) {
+    const utxos = Array.from({ length: n }, () => ({ value: 100_000n, confirmed: true }))
+    const plan = boardAmount(utxos, info, 330n, BOARD_FEERATE, null, 4_080n)
+    assert.equal(plan.chainFee, expectedFee, `n=${n} fee`)
+    assert.equal(plan.inputs, n)
+    assert.equal(BigInt(n) * 100_000n - plan.amount - plan.chainFee, 4_080n, `n=${n} change`)
+  }
+  // Exact minimum sum boundary for 1 input, min_board=50000, boardFee=330, margin=1000, fee=306, reserve=4080 -> 55,716.
+  assert.equal(boardAmount([{ value: 55_715n, confirmed: true }], info, 330n, BOARD_FEERATE, null, 4_080n), null)
+  assert.deepEqual(boardAmount([{ value: 55_716n, confirmed: true }], info, 330n, BOARD_FEERATE, null, 4_080n), { amount: 51_330n, chainFee: 306n, inputs: 1 })
+  // Dust boundaries on positive reserve: <= 294 clamps to 295; >= 295 kept verbatim; <= 0 disables change output.
+  for (const [r, wantChange] of [[1n, 295n], [293n, 295n], [294n, 295n], [295n, 295n], [296n, 296n]]) {
+    const p = boardAmount([{ value: 200_000n, confirmed: true }], info, 0n, BOARD_FEERATE, null, r)
+    assert.equal(p.chainFee, 306n)
+    assert.equal(200_000n - p.amount - p.chainFee, wantChange, `reserve=${r}`)
+  }
+  assert.deepEqual(boardAmount([{ value: 200_000n, confirmed: true }], info, 0n, BOARD_FEERATE, null, -1n), { amount: 199_756n, chainFee: 244n, inputs: 1 })
+  // Binding cap and binding max_vtxo_sat leave >= reserve as change.
+  const capped = boardAmount([{ value: 200_000n, confirmed: true }], info, 0n, BOARD_FEERATE, 100_000n, 4_080n)
+  assert.deepEqual(capped, { amount: 100_000n, chainFee: 306n, inputs: 1 })
+  assert.equal(200_000n - capped.amount - capped.chainFee, 99_694n)
+  const maxed = boardAmount([{ value: 20_000_000n, confirmed: true }], info, 0n, BOARD_FEERATE, null, 4_080n)
+  assert.deepEqual(maxed, { amount: 10_000_000n, chainFee: 306n, inputs: 1 })
+  assert.equal(20_000_000n - maxed.amount - maxed.chainFee, 9_999_694n)
+  // max_vtxo_sat below min (min_board_sat + boardFee + margin) returns null.
+  assert.equal(boardAmount([{ value: 200_000n, confirmed: true }], { min_board_sat: '50000', max_vtxo_sat: '51000' }, 330n, BOARD_FEERATE, null, 4_080n), null)
+})
+
+test('selectBoardPlan keeps an existing confirmed reserve UTXO untouched on re-board, or creates change when none fits', () => {
+  const info = { min_board_sat: '50000', max_vtxo_sat: '10000000' }
+  const uRes = { txid: 'aa', vout: 1, value: 4_080n, confirmed: true }
+  const uNew = { txid: 'bb', vout: 0, value: 200_000n, confirmed: true }
+  // Prior confirmed reserve UTXO stays untouched (zero confirmation gap) and only the new coin is boarded.
+  const keepPlan = selectBoardPlan([uRes, uNew], info, 0n, BOARD_FEERATE, null, 4_080n)
+  assert.equal(keepPlan.kept, uRes)
+  assert.deepEqual(keepPlan.utxos, [uNew])
+  assert.equal(keepPlan.reserve, 0n)
+  assert.equal(keepPlan.amount, 199_756n)
+  assert.equal(keepPlan.chainFee, 244n)
+  // If reserve grew past the old reserve UTXO, consolidate both and return the new larger reserve as change.
+  const growPlan = selectBoardPlan([uRes, uNew], info, 0n, BOARD_FEERATE, null, 8_040n)
+  assert.equal(growPlan.kept, null)
+  assert.deepEqual(growPlan.utxos, [uRes, uNew])
+  assert.equal(growPlan.reserve, 8_040n)
+  assert.equal(growPlan.amount, 195_598n) // 204,080 - 442 - 8,040
+  // A large unboarded UTXO (> 2*reserve) is NOT left idle; both are consolidated with reserve as change.
+  const uBig = { txid: 'cc', vout: 0, value: 50_000n, confirmed: true }
+  const sweepPlan = selectBoardPlan([uBig, uNew], info, 0n, BOARD_FEERATE, null, 4_080n)
+  assert.equal(sweepPlan.kept, null)
+  assert.equal(sweepPlan.utxos.length, 2)
+  assert.equal(sweepPlan.reserve, 4_080n)
+  assert.equal(sweepPlan.amount, 245_478n) // 250,000 - 442 - 4,080
+})
+
+test('index.html btcDrainUnsigned matches boardAmount fee/change parity and refuses to drop the exit reserve', async () => {
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  // Verify the page wires btcDrainUnsigned directly (forwarding the 3rd { utxos, reserve } arg).
+  assert.match(html, /btcArk\.board\(\{ utxos: btcGatherUtxos, buildUnsigned: btcDrainUnsigned, cap,/)
+  const dustMatch = html.match(/const BTC_DUST = (\d+n);/)
+  const rateMatch = html.match(/const BTC_DEFAULT_FEERATE = (\d+);/)
+  assert.ok(dustMatch && rateMatch)
+  const realDust = BigInt(dustMatch[1].slice(0, -1))
+  const realRate = Number(rateMatch[1])
+  assert.equal(realDust, BTC_DUST_SATS)
+  assert.equal(realRate, BOARD_FEERATE)
+  const start = html.indexOf('async function btcDrainUnsigned(')
+  const end = html.indexOf('\nasync function btcBroadcastHex(', start)
+  assert.ok(start > 0 && end > start)
+  const fnSrc = html.slice(start, end)
+  const vbytesStart = html.indexOf('function btcVbytes(')
+  const vbytesEnd = html.indexOf('\nfunction btcFeeRate(', vbytesStart)
+  const vbytesSrc = html.slice(vbytesStart, vbytesEnd)
+  let gatherCalls = 0
+  let lastOutputs = null
+  class FakeTx {
+    constructor () { this.inputs = []; this.outputs = []; this.id = '11'.repeat(32); this.hex = '0200' }
+    addInput (x) { this.inputs.push(x) }
+    addOutputAddress (addr, amt) { this.outputs.push({ addr, amt }); lastOutputs = this.outputs }
+    toPSBT () { return new Uint8Array([0x70, 0x73]) }
+    sign () {}
+    finalize () {}
+  }
+  const makeDrain = (utxos) => new Function('btc', 'btcGatherUtxos', 'btcAddr', 'BTC_DEFAULT_FEERATE', 'BTC_DUST', `
+    let btcChangeNext = 0, _btcDrainLeft = null;
+    ${vbytesSrc}
+    ${fnSrc}
+    return btcDrainUnsigned;
+  `)({ Transaction: FakeTx, TEST_NETWORK: {} }, async () => { gatherCalls++; return utxos }, (_i, idx) => 'tb1qchange' + idx, realRate, realDust)
+
+  const info = { min_board_sat: '50000', max_vtxo_sat: '10000000' }
+  for (const n of [1, 2, 5]) {
+    const utxos = Array.from({ length: n }, (_, i) => ({ txid: String(i).repeat(64).slice(0, 64), vout: i, value: 100_000n, script: new Uint8Array(22), priv: new Uint8Array(32), address: 'tb1qa' + i, confirmed: true }))
+    const plan = boardAmount(utxos, info, 330n, BOARD_FEERATE, null, 4_080n)
+    const drain = makeDrain([])
+    await drain('tb1pboard', plan.amount, { utxos, reserve: 4_080n })
+    assert.equal(gatherCalls, 0, 'uses passed UTXO snapshot without re-fetching Esplora')
+    assert.equal(lastOutputs.length, 2)
+    assert.equal(lastOutputs[0].amt, plan.amount)
+    assert.equal(lastOutputs[1].amt, 4_080n, `n=${n} exact change parity`)
+  }
+  // Kept-UTXO 1-output drain (reserve = 0n): exact feeFor(1) = 244 sat accepted; 1 sat below rejected.
+  const oneUtxo = [{ txid: 'aa'.repeat(32), vout: 0, value: 200_000n, script: new Uint8Array(22), priv: new Uint8Array(32), address: 'tb1qa', confirmed: true }]
+  const drain = makeDrain(oneUtxo)
+  await drain('tb1pboard', 199_756n, { utxos: oneUtxo, reserve: 0n })
+  assert.equal(lastOutputs.length, 1)
+  assert.equal(lastOutputs[0].amt, 199_756n)
+  await assert.rejects(drain('tb1pboard', 199_757n, { utxos: oneUtxo, reserve: 0n }), /insufficient BTC for the move and its fee/)
+  // If inputs shrink below board + fee + reserve, throws instead of silently dropping change.
+  await assert.rejects(drain('tb1pboard', 199_478n, { utxos: oneUtxo, reserve: 4_080n }), /exit reserve/)
+})
+
+test('ark.board keeps the exit reserve, preserves confirmed reserve UTXOs, handles races, and fails closed', async () => {
+  // 1. Live exit_estimate with existing ark coins: (9,000 + 350*3) = 10,050; +20% = 12,060; board = 250,000 - 306 - 12,060 = 237,634.
+  const builtCalls = []
+  const quotedAmounts = []
+  let estCalls = 0
+  const estAnswer = { fee_rate: 3, worth: { fees: '9000', claim_fee: '600', cost: '9600', transactions: 4, fundable: true }, coins: [{ worth: true, cost: '9600' }] }
+  const { w } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '500000', total: '500000' }),
+    exit_estimate: () => { estCalls++; return estAnswer },
+    board_address: (a) => { quotedAmounts.push(a.sats); return { address: 'tb1pboard', key_index: 2, expiry_height: 160000, fee: '330' } },
+    board_psbt: () => ({ funding_txid: 'cc'.repeat(32), amount: String(237_634n - 330n) }),
+  })
+  const ark = mountBtcArk({ makeWorker: () => w, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await ark.open()
+  try {
+    const chain = {
+      utxos: async () => [{ value: 250_000n, confirmed: true }],
+      buildUnsigned: async (_addr, sats, opts) => { builtCalls.push({ sats, opts }); return { psbtHex: '70736274', finish: () => ({ hex: '0200' }) } },
+      broadcast: async () => 'cc'.repeat(32),
+    }
+    // Concurrent board() calls share one single-flight attempt.
+    const [r1, r2] = await Promise.all([ark.board(chain), ark.board(chain)])
+    assert.equal(r1.amount, '237634')
+    assert.equal(r2.amount, '237634')
+    assert.deepEqual(quotedAmounts, ['237634'])
+    assert.equal(builtCalls.length, 1)
+    assert.equal(builtCalls[0].sats, 237_634n)
+    assert.equal(builtCalls[0].opts.reserve, 12_060n)
+    assert.equal(estCalls, 1)
+
+    // 2. Steady state: only the reserve UTXO sits at the address -> skips exit_estimate.
+    const steady = await ark.board({ ...chain, utxos: async () => [{ value: 12_060n, confirmed: true }] })
+    assert.equal(steady, null)
+    assert.equal(estCalls, 1, 'steady-state reserve-only tick skips exit_estimate')
+
+    // 3. Re-board when a confirmed reserve UTXO (12,060) already exists alongside a new 250,000 UTXO:
+    //    keeps 12,060 untouched & confirmed and boards 250,000 - 244 = 249,756.
+    builtCalls.length = 0
+    const uRes = { txid: 'aa', vout: 1, value: 12_060n, confirmed: true }
+    const uNew = { txid: 'bb', vout: 0, value: 250_000n, confirmed: true }
+    const { w: wKeep } = standIn({
+      info: () => INFO,
+      balance: () => ({ spendable: '500000', total: '500000' }),
+      exit_estimate: () => estAnswer,
+      board_address: () => ({ address: 'tb1pboard', key_index: 3, expiry_height: 160000, fee: '330' }),
+      board_psbt: () => ({ funding_txid: 'dd'.repeat(32), amount: String(249_756n - 330n) }),
+    })
+    const arkKeep = mountBtcArk({ makeWorker: () => wKeep, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    await arkKeep.open()
+    try {
+      const rk = await arkKeep.board({
+        utxos: async () => [uRes, uNew],
+        buildUnsigned: async (_addr, sats, opts) => { builtCalls.push({ sats, opts }); return { psbtHex: '70736274', finish: () => ({ hex: '0200' }) } },
+        broadcast: async () => 'dd'.repeat(32),
+      })
+      assert.equal(rk.amount, '249756')
+      assert.equal(builtCalls[0].opts.reserve, 0n)
+      assert.deepEqual(builtCalls[0].opts.utxos, [uNew])
+    } finally { arkKeep.close() }
+  } finally { ark.close() }
+
+  // 4. RPC/Esplora exit_estimate failure fails closed even when cached balance is 0.
+  for (const total of ['0', '500000']) {
+    let signed = false
+    const { w: wErr, asked: askedErr } = standIn({
+      info: () => INFO,
+      balance: () => ({ spendable: total, total }),
+      exit_estimate: () => { throw new Error('esplora unavailable') },
+      board_address: () => { throw new Error('board_address must not be called') },
+    })
+    const arkErr = mountBtcArk({ makeWorker: () => wErr, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    await arkErr.open()
+    try {
+      const res = await arkErr.board({
+        utxos: async () => [{ value: 250_000n, confirmed: true }],
+        buildUnsigned: async () => { signed = true; return { psbtHex: '00', finish: () => ({ hex: '00' }) } },
+        broadcast: async () => { throw new Error('never') },
+      })
+      assert.equal(res, null)
+      assert.equal(signed, false)
+      assert.equal(askedErr.filter((x) => x.command === 'board_address').length, 0)
+    } finally { arkErr.close() }
+  }
+
+  // 5. Malformed or per-coin-unpriced exit_estimate fails closed.
+  for (const badEst of [
+    {},
+    { fee_rate: 2, worth: null, coins: [{ worth: false, cost: null, why_not: "This coin's exit cannot be priced: 502" }] },
+    { fee_rate: 2, worth: null, coins: [{ worth: true, cost: 'bad' }] },
+  ]) {
+    const { w: wBad, asked: askedBad } = standIn({
+      info: () => INFO,
+      balance: () => ({ spendable: '500000', total: '500000' }),
+      exit_estimate: () => badEst,
+      board_address: () => { throw new Error('board_address must not be called') },
+    })
+    const arkBad = mountBtcArk({ makeWorker: () => wBad, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    await arkBad.open()
+    try {
+      const res = await arkBad.board({
+        utxos: async () => [{ value: 250_000n, confirmed: true }],
+        buildUnsigned: async () => { throw new Error('never') },
+        broadcast: async () => { throw new Error('never') },
+      })
+      assert.equal(res, null)
+      assert.equal(askedBad.filter((x) => x.command === 'board_address').length, 0)
+    } finally { arkBad.close() }
+  }
+
+  // 6. Reload with an in-progress unilateral exit (balance.pending_exit > 0) sets exitHolds during
+  //    open() before exitCheck() runs, preventing board() from draining confirmed exit funds.
+  const { w: wPend, asked: askedPend } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '0', total: '0', pending_exit: '500000' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
+    board_address: () => { throw new Error('board_address must not be called while exit pending') },
+  })
+  const arkPend = mountBtcArk({ makeWorker: () => wPend, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await arkPend.open()
+  try {
+    assert.equal(arkPend.exitHolds(), true)
+    const res = await arkPend.board({
+      utxos: async () => [{ value: 250_000n, confirmed: true }],
+      buildUnsigned: async () => { throw new Error('never') },
+      broadcast: async () => { throw new Error('never') },
+    })
+    assert.equal(res, null)
+    assert.equal(askedPend.filter((x) => x.command === 'board_address').length, 0)
+  } finally { arkPend.close() }
+
+  // 7. Race: exitHolds turns true during buildUnsigned -> aborts before board_psbt/sign/broadcast.
+  let signedRace = false, broadcastRace = false
+  const { w: wRace, asked: askedRace } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '100000', total: '100000', pending_exit: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
+    exit_auto: () => ({ action: 'cannot_start', ark: 'unreachable', amount: '100000', needed: '5000', available: '0' }),
+    board_address: () => ({ address: 'tb1pboard', key_index: 1, expiry_height: 160000, fee: '330' }),
+    board_psbt: () => { throw new Error('board_psbt must not be called once exitHolds turns true') },
+  })
+  const arkRace = mountBtcArk({ makeWorker: () => wRace, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await arkRace.open()
+  try {
+    const res = await arkRace.board({
+      utxos: async () => [{ value: 250_000n, confirmed: true }],
+      buildUnsigned: async () => {
+        await arkRace.exitCheck(true)
+        assert.equal(arkRace.exitHolds(), true)
+        return { psbtHex: '70736274', finish: () => { signedRace = true; return { hex: '0200' } } }
+      },
+      broadcast: async () => { broadcastRace = true; return 'ff'.repeat(32) },
+    })
+    assert.equal(res, null)
+    assert.equal(signedRace, false)
+    assert.equal(broadcastRace, false)
+    assert.equal(askedRace.filter((x) => x.command === 'board_psbt').length, 0)
+  } finally { arkRace.close() }
+
+  // 8. Race: exitHolds turns true while board_psbt is in flight -> aborts cleanly without signing,
+  //    broadcasting, or setting a spurious boardHeld fee note.
+  let signedAfterPsbt = false, broadcastAfterPsbt = false
+  let triggerExitDuringPsbt = null
+  const { w: wPsbt } = standIn({
+    info: () => INFO,
+    balance: () => ({ spendable: '100000', total: '100000', pending_exit: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
+    exit_auto: () => ({ action: 'cannot_start', ark: 'unreachable', amount: '100000', needed: '5000', available: '0' }),
+    board_address: () => ({ address: 'tb1pboard', key_index: 1, expiry_height: 160000, fee: '330' }),
+    board_psbt: () => { if (triggerExitDuringPsbt) triggerExitDuringPsbt(); return { funding_txid: 'ee'.repeat(32), amount: '100' } },
+  })
+  const origPost = wPsbt.postMessage.bind(wPsbt)
+  let releasePsbt = null
+  wPsbt.postMessage = (msg) => {
+    if (msg.args && msg.args.command === 'board_psbt') {
+      releasePsbt = () => origPost(msg)
+      if (triggerExitDuringPsbt) triggerExitDuringPsbt()
+      return
+    }
+    origPost(msg)
+  }
+  const arkPsbt = mountBtcArk({ makeWorker: () => wPsbt, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await arkPsbt.open()
+  try {
+    triggerExitDuringPsbt = () => {
+      triggerExitDuringPsbt = null
+      arkPsbt.exitCheck(true).then(() => releasePsbt && releasePsbt())
+    }
+    const res = await arkPsbt.board({
+      utxos: async () => [{ value: 250_000n, confirmed: true }],
+      buildUnsigned: async () => ({ psbtHex: '70736274', finish: () => { signedAfterPsbt = true; return { hex: '0200' } } }),
+      broadcast: async () => { broadcastAfterPsbt = true; return 'ff'.repeat(32) },
+    })
+    assert.equal(res, null)
+    assert.equal(signedAfterPsbt, false)
+    assert.equal(broadcastAfterPsbt, false)
+    assert.equal(arkPsbt.feeNote(), null)
+  } finally { arkPsbt.close() }
+
+  // 9. Post-quote consolidation fallback: keeping 8,160 untouched leaves 51,400 - 244 = 51,156 which
+  //    passes min=51,000 at fee 0 but fails min=51,330 at fee 330; board() retries once consolidating
+  //    both UTXOs -> 59,560 - 442 - 4,080 = 55,038 with 4,080 reserve change.
+  const info50k = { ...INFO, min_board_sat: '50000' }
+  const quoteLog = []
+  let builtFallback = null
+  const uKeep = { txid: '11', vout: 0, value: 8_160n, confirmed: true }
+  const uEdge = { txid: '22', vout: 0, value: 51_400n, confirmed: true }
+  const { w: wCons } = standIn({
+    info: () => info50k,
+    balance: () => ({ spendable: '0', total: '0', pending_exit: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
+    board_address: (a) => { quoteLog.push(a.sats); return { address: 'tb1pboard', key_index: 4, expiry_height: 160000, fee: '330' } },
+    board_psbt: () => ({ funding_txid: 'ab'.repeat(32), amount: String(55_038n - 330n) }),
+  })
+  const arkCons = mountBtcArk({ makeWorker: () => wCons, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await arkCons.open()
+  try {
+    const r = await arkCons.board({
+      utxos: async () => [uKeep, uEdge],
+      buildUnsigned: async (_a, sats, opts) => { builtFallback = { sats, opts }; return { psbtHex: '70736274', finish: () => ({ hex: '0200' }) } },
+      broadcast: async () => 'ab'.repeat(32),
+    })
+    assert.deepEqual(quoteLog, ['51156', '55038'])
+    assert.equal(r.amount, '55038')
+    assert.equal(builtFallback.sats, 55_038n)
+    assert.equal(builtFallback.opts.reserve, 4_080n)
+    assert.deepEqual(builtFallback.opts.utxos, [uKeep, uEdge])
+  } finally { arkCons.close() }
+
+  // 10. Unsupported exit_estimate fallback: permits ONLY exact zero total & pending_exit; rejects
+  //     missing, malformed, negative, or non-zero balance fields.
+  const okBalance = { spendable: '0', total: '0', pending_exit: '0' }
+  const { w: wCompat } = standIn({
+    info: () => INFO,
+    balance: () => okBalance,
+    exit_estimate: () => { throw new Error("unknown command 'exit_estimate'") },
+    board_address: () => ({ address: 'tb1pboard', key_index: 5, expiry_height: 160000, fee: '330' }),
+    board_psbt: () => ({ funding_txid: 'cd'.repeat(32), amount: String(195_614n - 330n) }),
+  })
+  const arkCompat = mountBtcArk({ makeWorker: () => wCompat, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+  await arkCompat.open()
+  try {
+    const r = await arkCompat.board({
+      utxos: async () => [{ value: 200_000n, confirmed: true }],
+      buildUnsigned: async (_a, sats, opts) => { assert.equal(sats, 195_614n); assert.equal(opts.reserve, 4_080n); return { psbtHex: '70736274', finish: () => ({ hex: '0200' }) } },
+      broadcast: async () => 'cd'.repeat(32),
+    })
+    assert.equal(r.amount, '195614')
+  } finally { arkCompat.close() }
+
+  for (const badBal of [
+    { total: '0' },
+    { total: '0', pending_exit: 'invalid' },
+    { total: '-1', pending_exit: '0' },
+    { total: '100', pending_exit: '0' },
+    { total: '0', pending_exit: '100' },
+  ]) {
+    const { w: wBadBal, asked: askedBadBal } = standIn({
+      info: () => INFO,
+      balance: () => badBal,
+      exit_estimate: () => { throw new Error("unknown command 'exit_estimate'") },
+      board_address: () => { throw new Error('must not board with invalid/non-zero balance') },
+    })
+    const arkBadBal = mountBtcArk({ makeWorker: () => wBadBal, mnemonic: () => 'x', config: arkConfig({ server: 'https://s', esplora: 'https://e', network: 'testnet4' }), decode: decodeBolt11 })
+    await arkBadBal.open()
+    try {
+      const r = await arkBadBal.board({
+        utxos: async () => [{ value: 200_000n, confirmed: true }],
+        buildUnsigned: async () => { throw new Error('never') },
+        broadcast: async () => { throw new Error('never') },
+      })
+      assert.equal(r, null)
+      assert.equal(askedBadBal.filter((x) => x.command === 'board_address').length, 0)
+    } finally { arkBadBal.close() }
+  }
 })

@@ -6194,10 +6194,10 @@ function btcFailText(e, { invoice = false } = {}){
   }
   return BTC_WORDS.failed(why);
 }
-// The page's confirmed coins, drained to one output (the board's funding), unsigned: the ark's
-// server cosigns the board first, then finish() signs it with the page's key.
-async function btcDrainUnsigned(address, sats){
-  const sel = (await btcGatherUtxos()).filter(u=> u.confirmed);
+// The page's confirmed coins, funding a board output (and change >= exit reserve when reserved),
+// unsigned: the ark's server cosigns the board first, then finish() signs it with the page's key.
+async function btcDrainUnsigned(address, sats, opts = null){
+  const sel = (opts && Array.isArray(opts.utxos) ? opts.utxos : await btcGatherUtxos()).filter(u=> u && u.confirmed);
   if(!sel.length) throw new Error('no confirmed BTC to move');
   const inSum = sel.reduce((n,u)=> n+u.value, 0n);
   const feeFor = (nout)=> BigInt(Math.ceil((btcVbytes(sel.length, nout) + 12) * BTC_DEFAULT_FEERATE));
@@ -6205,8 +6205,10 @@ async function btcDrainUnsigned(address, sats){
   for(const u of sel) tx.addInput({ txid:u.txid, index:u.vout, witnessUtxo:{ script:u.script, amount:u.value } });
   tx.addOutputAddress(address, BigInt(sats), btc.TEST_NETWORK);
   let change = inSum - BigInt(sats) - feeFor(2), changeIndex = null;
+  const reserve = opts && opts.reserve != null ? BigInt(opts.reserve) : 0n;
+  if(reserve > 0n && (change < reserve || change <= BTC_DUST)) throw new Error('insufficient BTC for the move, its fee, and exit reserve');
   if(change > BTC_DUST){ tx.addOutputAddress(btcAddr(true, btcChangeNext), change, btc.TEST_NETWORK); changeIndex = btcChangeNext; }
-  else if(inSum <= BigInt(sats)) throw new Error('insufficient BTC for the move and its fee');
+  else if(inSum - BigInt(sats) < feeFor(1)) throw new Error('insufficient BTC for the move and its fee');
   const psbt = tx.toPSBT(0);
   const keys=[], seen=new Set(); for(const u of sel){ const k=[...u.priv].join(','); if(!seen.has(k)){ seen.add(k); keys.push(u.priv); } }
   return { psbtHex: Array.from(psbt, b=> b.toString(16).padStart(2,'0')).join(''), txid: tx.id,

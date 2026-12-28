@@ -147,6 +147,16 @@ export const CATCH_UP_MS = 5 * 60_000
 export const BOARD_MARGIN_SATS = 1_000n
 // testnet4's fee floor for the board's funding (sat/vB).
 export const BOARD_FEERATE = 2
+// P2WPKH dust threshold (sats): a board keeping an exit reserve always leaves change above this so
+// the funding transaction creates a change output at the wallet's own Bitcoin address.
+export const BTC_DUST_SATS = 294n
+// Confirmed BTC kept at the wallet's Bitcoin address so unilateral exits can pay their CPFP anchor
+// fees if the ark refuses or stops answering (#450). One coin in a round of 64 takes about 1,700 vB
+// to exit (bark-wasm exit.rs); one freshly boarded coin adds about 350 vB (exit tx + CPFP child).
+// A 20% headroom covers P2WPKH-vs-P2TR child weight and modest fee movement.
+export const EXIT_RESERVE_VBYTES = 1_700n
+export const EXIT_RESERVE_BOARD_VBYTES = 350n
+export const EXIT_RESERVE_FLOOR_SATS = 1_000n
 
 // The most the ark's server is paid for a board or a renewal the wallet makes by itself, whatever
 // fees it publishes: a share of what is boarded or renewed (ARK_FEE_MOST_PPM), never less than
@@ -322,22 +332,141 @@ export function splitPay (sats, firstCap, secondCap, dust = 0n) {
   return b <= c ? [a, b] : null
 }
 
+const rateOf = (v) => {
+  const p = positive(v)
+  if (p != null) return p
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return BigInt(Math.ceil(v))
+  return null
+}
+
+// Confirmed sats kept at the wallet's Bitcoin address for unilateral-exit CPFP fees (#450), from
+// bark-wasm's `exit_estimate` answer (`est`, or null when unavailable). Always returns a positive
+// reserve well above dust: at least one round coin (~1,700 vB at max(fast fee rate, feerate)) plus
+// 20% headroom, or the estimated exit broadcast fees of existing coins (rescaled upward to the
+// floored rate when `est.fee_rate < feerate`) plus one newly boarded coin (~350 vB) plus 20%
+// headroom, whichever is larger.
+export function exitReserve (est, feerate = BOARD_FEERATE) {
+  const floorRate = rateOf(feerate) ?? BigInt(BOARD_FEERATE)
+  const rawRate = est && est.fee_rate
+  const estRate = rateOf(rawRate)
+  const rate = estRate != null && estRate > floorRate ? estRate : floorRate
+  let existing = whole(est && est.worth && est.worth.fees)
+  if (existing == null) existing = whole(est && est.worth && est.worth.cost)
+  if (existing == null && est && Array.isArray(est.coins)) {
+    let sum = 0n
+    for (const c of est.coins) {
+      if (c && c.worth) sum += whole(c.cost) ?? 0n
+    }
+    existing = sum
+  }
+  // When est.fee_rate is below the effective floor rate, rescale existing fees upward to `rate`
+  // (using a conservative floor-rounded rational denominator for fractional numeric rates so we
+  // never underestimate the fee needed if the mempool moves up to `floorRate`).
+  if (existing != null && existing > 0n && estRate != null) {
+    if (typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate > 0 && !Number.isInteger(rawRate)) {
+      if (rawRate < Number(rate)) {
+        let scale = 1000n
+        while (rawRate * Number(scale) < 1 && scale < 10n ** 18n) scale *= 1000n
+        const denom = BigInt(Math.max(1, Math.floor(rawRate * Number(scale))))
+        existing = (existing * rate * scale + denom - 1n) / denom
+      }
+    } else if (rate > estRate) {
+      existing = (existing * rate + estRate - 1n) / estRate
+    }
+  }
+  const floor = EXIT_RESERVE_VBYTES * rate
+  const base = existing != null && existing > 0n ? existing + EXIT_RESERVE_BOARD_VBYTES * rate : 0n
+  const raw = base > floor ? base : floor
+  const padded = raw + (raw + 4n) / 5n
+  return padded > EXIT_RESERVE_FLOOR_SATS ? padded : EXIT_RESERVE_FLOOR_SATS
+}
+
+// Whether `est` is a complete `exit_estimate` answer safe to size an exit reserve from: requires a
+// positive fee rate, valid coins/worth fields (never accepting malformed fees/coins or missing
+// boolean worth classifications), and no coin whose exit failed to price (only dust / too-small
+// coins may omit a cost).
+export function exitEstimateUsable (est) {
+  if (!est || typeof est !== 'object') return false
+  if (rateOf(est.fee_rate) == null) return false
+  if (typeof est.fee_rate === 'number' && est.fee_rate < 1e-9) return false
+  if (est.coins !== undefined && est.coins !== null && !Array.isArray(est.coins)) return false
+  const hasCoins = Array.isArray(est.coins)
+  const hasWorth = est.worth != null && typeof est.worth === 'object'
+  if (!hasCoins && !hasWorth) return false
+  if (est.worth != null) {
+    if (!hasWorth) return false
+    if (est.worth.fees !== undefined && est.worth.fees !== null && whole(est.worth.fees) == null) return false
+    if (est.worth.cost !== undefined && est.worth.cost !== null && whole(est.worth.cost) == null) return false
+    if (whole(est.worth.fees) == null && whole(est.worth.cost) == null) return false
+  }
+  if (hasCoins) {
+    for (const c of est.coins) {
+      if (!c || typeof c !== 'object') return false
+      if (typeof c.worth !== 'boolean') return false
+      const why = String(c.why_not || '')
+      if (/cannot be priced/i.test(why)) return false
+      const cost = whole(c.cost)
+      if (c.worth && cost == null) return false
+      if (cost == null && !/too small/i.test(why)) return false
+    }
+  }
+  return true
+}
+
 // What a board of the confirmed coins `utxos` (each { value }) carries: what is left after the
-// funding's fee at `feerate` (one P2WPKH input each, one taproot output) and the ark's board fee,
-// or null when that is below the ark's least board. `cap`, when set, is the most it carries (the
-// page's limit, ark-limits.js); the coins left over come back as change. -> { amount, chainFee } or null.
-export function boardAmount (utxos, info, boardFee, feerate = BOARD_FEERATE, cap = null) {
+// funding's fee at `feerate` (one P2WPKH input each, one taproot output, plus a P2WPKH change
+// output when `reserve > 0`), the exit `reserve`, and the ark's board fee, or null when that is
+// below the ark's least board. `cap`, when set, is the most it carries (the page's limit,
+// ark-limits.js); the coins left over come back as change. -> { amount, chainFee, inputs } or null.
+export function boardAmount (utxos, info, boardFee, feerate = BOARD_FEERATE, cap = null, reserve = 0n) {
   const conf = (utxos || []).filter((u) => u && u.confirmed !== false)
   if (!conf.length || !info) return null
   const sum = conf.reduce((n, u) => n + big(u.value), 0n)
-  const vbytes = BigInt(Math.ceil(10.75 + 68 * conf.length + 43))
+  const res = big(reserve)
+  const keep = res > 0n ? (res > BTC_DUST_SATS ? res : BTC_DUST_SATS + 1n) : 0n
+  const vbytes = BigInt(Math.ceil(10.75 + 68 * conf.length + 43 + (keep > 0n ? 31 : 0)))
   const chainFee = vbytes * BigInt(feerate)
-  let amount = sum - chainFee
+  let amount = sum - chainFee - keep
   const min = big(info.min_board_sat) + big(boardFee) + BOARD_MARGIN_SATS
   if (cap != null && amount > big(cap)) amount = big(cap)
-  if (amount < min) return null
   const max = info.max_vtxo_sat != null ? big(info.max_vtxo_sat) : null
-  return { amount: max != null && amount > max ? max : amount, chainFee, inputs: conf.length }
+  if (max != null && amount > max) amount = max
+  if (amount < min) return null
+  return { amount, chainFee, inputs: conf.length }
+}
+
+// Plans a board of confirmed `utxos` while keeping `reserve` sats at the wallet's Bitcoin address:
+// when a reserve-sized confirmed UTXO (between `reserve` and `2 * reserve`, and not boardable alone)
+// already exists alongside other confirmed UTXOs that can board on their own, keeps that UTXO
+// untouched so confirmed exit funding never drops to 0 while the board confirms. Otherwise (first
+// board, or when the required reserve grew past any existing UTXO) spends all confirmed UTXOs to
+// produce a single clean change output of at least `reserve` (> dust), avoiding UTXO fragmentation
+// and multi-input CPFP overhead at exit time (at the tradeoff of 1 block of change confirmation).
+export function selectBoardPlan (utxos, info, boardFee, feerate = BOARD_FEERATE, cap = null, reserve = 0n) {
+  const conf = (utxos || []).filter((u) => u && u.confirmed !== false)
+  if (!conf.length || !info) return null
+  const res = big(reserve)
+  const keep = res > 0n ? (res > BTC_DUST_SATS ? res : BTC_DUST_SATS + 1n) : 0n
+  if (keep > 0n && conf.length >= 2) {
+    let keptIdx = -1, keptVal = null
+    for (let i = 0; i < conf.length; i++) {
+      const v = big(conf[i].value)
+      if (v >= keep && v <= keep * 2n && (keptVal == null || v < keptVal)) {
+        if (boardAmount([conf[i]], info, boardFee, feerate, cap, keep) == null) {
+          keptIdx = i
+          keptVal = v
+        }
+      }
+    }
+    if (keptIdx >= 0) {
+      const rest = conf.filter((_, i) => i !== keptIdx)
+      const plan = boardAmount(rest, info, boardFee, feerate, cap, 0n)
+      if (plan) return { ...plan, utxos: rest, reserve: 0n, kept: conf[keptIdx] }
+    }
+  }
+  const plan = boardAmount(conf, info, boardFee, feerate, cap, keep)
+  if (!plan) return null
+  return { ...plan, utxos: conf, reserve: keep, kept: null }
 }
 
 // A board the page just put on the network spends its coins `hold.inputs` ('txid:vout') and may
@@ -879,7 +1008,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         if (r && r.action === 'started' && r.started) { keepCost(String(r.started.cost), String(r.started.amount)); log('[btc ark] leaving alone:', r.started.started, 'cost', r.started.cost) }
         const b = await run('balance').catch(() => null)
         const pending = big(b && b.pending_exit)
-        exitPending = leaving(r) || !!(r && r.progress && r.progress.pending > 0)
+        exitPending = pending > 0n || leaving(r) || !!(r && r.progress && r.progress.pending > 0)
         const note = exitNoteOf(r, { pendingSats: pending, lastCost: keptCost(), lastAmount: kept('btcArk.exitAmount'), fmt })
         if (note && note.kind === 'arrived' && !leaving(r)) keepCost(null, null)
         // What arrived stays said until something else happens; a coin too small to leave is said after it.
@@ -907,6 +1036,9 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     if (!isOpen) return figures
     const b = await run('balance')
     const f = arkFigures(b)
+    // An in-progress unilateral exit persists across reloads: hold boarding before open() resolves
+    // so confirmed BTC needed for subsequent CPFP steps is never drained ahead of exitCheck(true).
+    if (big(b && b.pending_exit) > 0n) { exitPending = true; exitHolds = true }
     const changed = f.total !== figures.total || f.spendable !== figures.spendable || f.arriving !== figures.arriving
     figures = f; read = true
     if (changed) { try { onChange(f) } catch {} }
@@ -1043,10 +1175,12 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     }
   }
 
-  // Boards the page's confirmed on-chain BTC, signed by the page's own key. `chain`:
+  // Boards the page's confirmed on-chain BTC, signed by the page's own key, keeping an exit-fee
+  // reserve at the wallet's Bitcoin address so unilateral exits stay funded (#450). `chain`:
   //   utxos()                        the page's coins, each { value, confirmed }
-  //   buildUnsigned(address, sats)   -> { psbtHex, txid, finish() -> { hex } }: one output to the
-  //                                  address, the page's coins in, no change
+  //   buildUnsigned(address, sats, { utxos, reserve }) -> { psbtHex, txid, finish() -> { hex } }:
+  //                                  builds from the selected `utxos` snapshot with `sats` to the
+  //                                  board address and change >= `reserve` (> dust) when reserve > 0
   //   broadcast(hex)                 -> txid
   //   cap                            optional: the most the board carries, in sats
   // -> the board's answer, or null when nothing is boarded.
@@ -1056,22 +1190,67 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
   // signed. Above it nothing is signed or sent, the BTC stays at the address, default mode says so
   // (feeNote), and nothing more is boarded by itself until the page opens again.
   let boarding = null, boardHeld = null
+  const minExitReserve = exitReserve(null)
   function board (chain) {
     if (boarding) return boarding
     boarding = (async () => {
-      if (!isOpen || boardHeld) return null
-      const utxos = (await chain.utxos()).filter((u) => u.confirmed)
-      const first = boardAmount(utxos, info, 0n, BOARD_FEERATE, chain.cap ?? null)
+      const blocked = () => !isOpen || boardHeld || exitHolds
+      if (blocked()) return null
+      const utxos = (await chain.utxos()).filter((u) => u && u.confirmed)
+      if (blocked()) return null
+      // Pre-check at the strict lower bound of exitReserve (BOARD_FEERATE, empty ark) so
+      // steady-state ticks holding only the exit reserve return null without hitting exit_estimate.
+      if (!selectBoardPlan(utxos, info, 0n, BOARD_FEERATE, chain.cap ?? null, minExitReserve)) return null
+      let est = null, estErr = null
+      try { est = await run('exit_estimate', {}, PAY_TIMEOUT_MS) } catch (e) {
+        estErr = e
+        log('[btc ark] exit reserve:', e && e.message)
+      }
+      if (blocked()) return null
+      let reserve
+      if (estErr) {
+        // Fail closed on RPC/Esplora errors. Only fall back to the empty-ark floor if the worker
+        // explicitly lacks `exit_estimate` AND a fresh balance read confirms exact zero total and
+        // exact zero pending_exit.
+        const unsupported = /^(?:unknown command|no (?:exit )?command)\s+['"]?exit_estimate['"]?$/i.test(String(estErr && estErr.message || estErr).trim())
+        if (!unsupported) return null
+        const b = await run('balance').catch(() => null)
+        if (blocked() || !b || whole(b.total) !== 0n || whole(b.pending_exit) !== 0n) return null
+        reserve = exitReserve(null)
+      } else {
+        if (!exitEstimateUsable(est)) return null
+        reserve = exitReserve(est)
+      }
+      const first = selectBoardPlan(utxos, info, 0n, BOARD_FEERATE, chain.cap ?? null, reserve)
       if (!first) return null
-      const ba = await run('board_address', { sats: String(first.amount) })
+      let ba = await run('board_address', { sats: String(first.amount) })
+      if (blocked()) return null
       const quoted = whole(ba && ba.fee)
       if (quoted == null || !arkFeeWithin(quoted, first.amount)) refuseBoard(quoted, first.amount, 'quotes')
-      const plan = boardAmount(utxos, info, quoted, BOARD_FEERATE, chain.cap ?? null)
-      if (!plan) return null
-      const built = await chain.buildUnsigned(ba.address, plan.amount)
+      let plan = boardAmount(first.utxos, info, quoted, BOARD_FEERATE, chain.cap ?? null, first.reserve)
+      let chosen = first
+      // If keeping a reserve UTXO untouched barely missed the minimum once the server's board fee
+      // was quoted, retry once consolidating all confirmed UTXOs with `reserve` returned as change.
+      if (!plan && first.kept) {
+        const keep = reserve > BTC_DUST_SATS ? reserve : BTC_DUST_SATS + 1n
+        const allPlan = boardAmount(utxos, info, quoted, BOARD_FEERATE, chain.cap ?? null, keep)
+        if (!allPlan) return null
+        ba = await run('board_address', { sats: String(allPlan.amount) })
+        if (blocked()) return null
+        const quoted2 = whole(ba && ba.fee)
+        if (quoted2 == null || !arkFeeWithin(quoted2, allPlan.amount)) refuseBoard(quoted2, allPlan.amount, 'quotes')
+        plan = boardAmount(utxos, info, quoted2, BOARD_FEERATE, chain.cap ?? null, keep)
+        if (!plan) return null
+        chosen = { ...plan, utxos, reserve: keep, kept: null }
+      } else if (!plan) {
+        return null
+      }
+      const built = await chain.buildUnsigned(ba.address, plan.amount, { utxos: chosen.utxos, reserve: chosen.reserve })
+      if (blocked()) return null
       // The server cosigns the board before the funding is signed and sent: the wallet then waits
       // for the funding to appear on the chain.
       const r = await run('board_psbt', { psbt: built.psbtHex, key_index: ba.key_index, expiry_height: ba.expiry_height })
+      if (blocked()) return null
       // What the cosigned coin holds: the board less the fee the server took.
       const net = whole(r && r.amount)
       if (net == null || net > plan.amount || !arkFeeWithin(plan.amount - net, plan.amount)) refuseBoard(net == null || net > plan.amount ? null : plan.amount - net, plan.amount, 'took')

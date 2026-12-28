@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-import { arkConfig, arkFeeMost, arkFeeWithin, arkPayHold, renewalCosts, mountBtcArk, boardAmount, fmtBtc, ARK_FEE_FLOOR_SATS, ARK_FEE_MOST_SATS, ARK_FEE_LIMIT, ARK_HTLC_SEND_MOST_BLOCKS, BTC_WORDS } from '../btc-ark.js'
+import { arkConfig, arkFeeMost, arkFeeWithin, arkPayHold, renewalCosts, mountBtcArk, boardAmount, exitReserve, BOARD_FEERATE, fmtBtc, ARK_FEE_FLOOR_SATS, ARK_FEE_MOST_SATS, ARK_FEE_LIMIT, ARK_HTLC_SEND_MOST_BLOCKS, BTC_WORDS } from '../btc-ark.js'
 import { installClaimLogging } from '../btc-ark/claim-logging.js'
 import { createEngine } from '../user-trade.js'
 import { decodeBolt11 } from '../bolt11.js'
@@ -149,6 +149,7 @@ test('a quoted board fee over the ceiling signs nothing, and nothing more is boa
   const { w, asked } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '0', total: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
     board_address: () => { addresses++; return { address: 'tb1pboard', key_index: 1, expiry_height: 1, fee: '990000' } },
     board_psbt: () => { throw new Error('cosign was asked') },
   })
@@ -166,7 +167,7 @@ test('a quoted board fee over the ceiling signs nothing, and nothing more is boa
   assert.equal(broadcast, false)
   assert.equal(addresses, 1)
   assert.equal(asked.filter((x) => x.command === 'board_psbt').length, 0)
-  const amount = boardAmount([{ value: 200000n, confirmed: true }], INFO, 0n).amount
+  const amount = boardAmount([{ value: 200000n, confirmed: true }], INFO, 0n, BOARD_FEERATE, null, exitReserve(null)).amount
   assert.equal(ark.feeNote(), BTC_WORDS.boardFeeHeld(fmtBtc(amount), fmtBtc(990000n)))
   assert.equal(await ark.board(chain), null)
   assert.equal(addresses, 1, 'a second board asks the server nothing')
@@ -176,6 +177,7 @@ test('a cosigned board that took more than the ceiling is not signed or broadcas
   const { w } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '0', total: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
     board_address: () => ({ address: 'tb1pboard', key_index: 1, expiry_height: 1, fee: '330' }),
     board_psbt: () => ({ funding_txid: 'ee'.repeat(32), amount: '100' }),
   })
@@ -198,10 +200,11 @@ test('a board fee inside the ceiling is signed and broadcast', async (t) => {
   const { w } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '0', total: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
     board_address: () => { order.push('address'); return { address: 'tb1pboard', key_index: 7, expiry_height: 160000, fee: '330' } },
     board_psbt: () => {
       order.push('cosign')
-      const plan = boardAmount([{ value: 200000n, confirmed: true }], INFO, 330n)
+      const plan = boardAmount([{ value: 200000n, confirmed: true }], INFO, 330n, BOARD_FEERATE, null, exitReserve(null))
       return { funding_txid: 'ee'.repeat(32), amount: String(plan.amount - 330n) }
     },
   })
@@ -213,7 +216,7 @@ test('a board fee inside the ceiling is signed and broadcast', async (t) => {
     buildUnsigned: async (_address, sats) => { order.push('build:' + sats); return { psbtHex: '70736274', finish: () => { order.push('sign'); return { hex: '0200' } } } },
     broadcast: async () => { order.push('broadcast'); return 'ee'.repeat(32) },
   }
-  const plan = boardAmount(await chain.utxos(), INFO, 330n)
+  const plan = boardAmount(await chain.utxos(), INFO, 330n, BOARD_FEERATE, null, exitReserve(null))
   assert.equal(arkFeeWithin(330n, plan.amount), true)
   const r = await ark.board(chain)
   assert.equal(r.txid, 'ee'.repeat(32))
@@ -946,6 +949,7 @@ test('a malformed board_psbt net greater than plan.amount refuses with null fee 
   const { w } = standIn({
     info: () => INFO,
     balance: () => ({ spendable: '0', total: '0' }),
+    exit_estimate: () => ({ fee_rate: 2, coins: [], worth: null }),
     board_address: () => ({ address: 'tb1pboard', key_index: 1, expiry_height: 1, fee: '330' }),
     board_psbt: () => ({ funding_txid: 'ee'.repeat(32), amount: '999999999' }),
   })
