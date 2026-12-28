@@ -31,46 +31,127 @@ const here = dirname(fileURLToPath(import.meta.url))
 // ---------------------------------------------------------------------------
 
 const MAX_BODY = 64 * 1024 * 1024
+const MAX_TIMER_MS = 2_147_483_647
+export const DEFAULT_HTTP_TIMEOUT_MS = 120_000
+export const HTTP_SYNC_GUARD_MS = 15_000
+
+function normalizePosMs (value, fallback) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_TIMER_MS) : fallback
+}
+
 const HELPER = `
 const { parentPort, workerData } = require('node:worker_threads')
 const ctl = new Int32Array(workerData.ctl)
 const data = new Uint8Array(workerData.data)
 parentPort.on('message', async (req) => {
-  let status = 0, body = new Uint8Array(0)
+  let status = 0, len = 0
+  let t = null
+  const writeErr = (msg) => {
+    status = 0
+    const enc = new TextEncoder().encode(String(msg || 'network error'))
+    len = Math.min(enc.length, data.length)
+    data.set(enc.subarray(0, len))
+  }
   try {
     const ac = new AbortController()
-    const t = req.timeout > 0 ? setTimeout(() => ac.abort(), req.timeout) : null
+    const rawTimeout = Number(req && req.timeout)
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, ${MAX_TIMER_MS}) : ${DEFAULT_HTTP_TIMEOUT_MS}
+    t = setTimeout(() => ac.abort(), timeoutMs)
     const r = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body == null ? undefined : req.body, signal: ac.signal })
-    body = new Uint8Array(await r.arrayBuffer())
-    status = r.status
+    if (r.body && typeof r.body.getReader === 'function') {
+      const reader = r.body.getReader()
+      let tooLarge = false
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value && value.byteLength) {
+          if (len + value.byteLength > data.length) {
+            tooLarge = true
+            try { await reader.cancel() } catch {}
+            break
+          }
+          data.set(value, len)
+          len += value.byteLength
+        }
+      }
+      if (tooLarge) writeErr('answer too large')
+      else status = r.status
+    } else {
+      const body = new Uint8Array(await r.arrayBuffer())
+      if (body.length > data.length) writeErr('answer too large')
+      else { data.set(body); len = body.length; status = r.status }
+    }
+  } catch (e) {
+    writeErr(e && e.message || e)
+  } finally {
     if (t) clearTimeout(t)
-  } catch (e) { status = 0; body = new TextEncoder().encode(String(e && e.message || e)) }
-  if (body.length > data.length) { status = 0; body = new TextEncoder().encode('answer too large') }
-  data.set(body)
-  ctl[1] = status; ctl[2] = body.length
-  Atomics.store(ctl, 0, 1); Atomics.notify(ctl, 0)
+    ctl[1] = status
+    ctl[2] = len
+    Atomics.store(ctl, 0, 1)
+    Atomics.notify(ctl, 0)
+  }
 })
 `
 let helper = null
+let helperCap = 0
+let helperSrc = null
 let ctl = null
 let data = null
-function httpSync (req) {
-  if (!helper) {
-    const ctlBuf = new SharedArrayBuffer(16), dataBuf = new SharedArrayBuffer(MAX_BODY)
-    ctl = new Int32Array(ctlBuf); data = new Uint8Array(dataBuf)
-    helper = new Worker(HELPER, { eval: true, workerData: { ctl: ctlBuf, data: dataBuf } })
-    helper.unref()
+
+export function resetHttpSyncHelper () {
+  if (helper) {
+    const dead = helper
+    helper = null
+    helperCap = 0
+    helperSrc = null
+    ctl = null
+    data = null
+    try { Promise.resolve(dead.terminate()).catch(() => {}) } catch {}
   }
-  Atomics.store(ctl, 0, 0)
-  helper.postMessage(req)
-  // A request the helper never answers (it cannot hang: fetch is aborted at the timeout) would
-  // block here; the library sets a timeout on every request it makes.
-  while (Atomics.wait(ctl, 0, 0, 600000) === 'timed-out') {}
-  const status = ctl[1], len = ctl[2]
-  return { status, text: new TextDecoder().decode(data.slice(0, len)) }
 }
 
-class SyncXMLHttpRequest {
+export function httpSync (req, { defaultTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS, guardMs = HTTP_SYNC_GUARD_MS, helperCode = HELPER, maxBodyBytes = MAX_BODY } = {}) {
+  const defMs = normalizePosMs(defaultTimeoutMs, DEFAULT_HTTP_TIMEOUT_MS)
+  const timeoutMs = normalizePosMs(req && req.timeout, defMs)
+  const rawGuard = Number(guardMs)
+  const guard = Number.isFinite(rawGuard) ? Math.min(Math.max(0, rawGuard), MAX_TIMER_MS) : HTTP_SYNC_GUARD_MS
+  const waitMs = Math.max(1, timeoutMs + guard)
+  const bodyCap = Math.max(1, Math.floor(normalizePosMs(maxBodyBytes, MAX_BODY)))
+  if (helper && (helperCap !== bodyCap || helperSrc !== helperCode)) {
+    resetHttpSyncHelper()
+  }
+  if (!helper) {
+    const ctlBuf = new SharedArrayBuffer(16), dataBuf = new SharedArrayBuffer(bodyCap)
+    ctl = new Int32Array(ctlBuf); data = new Uint8Array(dataBuf)
+    const w = new Worker(helperCode, { eval: true, workerData: { ctl: ctlBuf, data: dataBuf } })
+    w.on('exit', () => { if (helper === w) { helper = null; helperCap = 0; helperSrc = null; ctl = null; data = null } })
+    w.on('error', () => { if (helper === w) { helper = null; helperCap = 0; helperSrc = null; ctl = null; data = null } })
+    w.unref()
+    helper = w
+    helperCap = bodyCap
+    helperSrc = helperCode
+  }
+  const curCtl = ctl
+  const curData = data
+  Atomics.store(curCtl, 0, 0)
+  helper.postMessage({ ...req, timeout: timeoutMs })
+  const deadline = performance.now() + waitMs
+  while (Atomics.load(curCtl, 0) === 0) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) {
+      // Bound the wait even if fetch/undici or the helper worker wedges on a stalled socket:
+      // discard this worker and its SharedArrayBuffer so a late write can never race the next call.
+      resetHttpSyncHelper()
+      return { status: 0, text: `request timed out after ${waitMs} ms` }
+    }
+    Atomics.wait(curCtl, 0, 0, remaining)
+  }
+  const status = curCtl[1], len = curCtl[2]
+  return { status, text: new TextDecoder().decode(curData.slice(0, len)) }
+}
+
+export class SyncXMLHttpRequest {
   constructor () { this.headers = {}; this.status = 0; this.responseText = ''; this.timeout = 0 }
   open (method, url, async) {
     if (async !== false && async !== undefined && async !== 0) throw new Error('this XMLHttpRequest is synchronous only')
@@ -285,11 +366,27 @@ export function nextWake (queue, now, holdUntil, turnMs = SYNC_TURN_MS, followUn
 //   await w.command('sync')
 export async function leafLibraryThread (storeRoot, opts = {}) {
   const { Worker: W } = await import('node:worker_threads')
-  const worker = new W(new URL(import.meta.url), { workerData: { leafThread: storeRoot } })
+  const worker = opts.worker || new W(new URL(import.meta.url), { workerData: { leafThread: storeRoot } })
   const waiting = new Map()
+  let terminalError = null
+  const failWaiting = (message) => {
+    terminalError ??= { ok: false, error: { message } }
+    for (const r of waiting.values()) r(terminalError)
+    waiting.clear()
+  }
   worker.on('message', (m) => { const r = waiting.get(m.id); waiting.delete(m.id); if (r) r(m) })
-  worker.on('error', (e) => { for (const r of waiting.values()) r({ ok: false, error: { message: e.message } }); waiting.clear() })
-  const q = libraryQueue((job) => new Promise((r) => { waiting.set(job.id, r); worker.postMessage({ id: job.id, op: job.op, args: job.args }) }), opts)
+  worker.on('error', (e) => failWaiting(e && e.message ? e.message : String(e)))
+  worker.on('exit', (code) => failWaiting(`leaf library worker exited with code ${code}`))
+  const q = libraryQueue((job) => new Promise((r) => {
+    if (terminalError) return r(terminalError)
+    waiting.set(job.id, r)
+    try {
+      worker.postMessage({ id: job.id, op: job.op, args: job.args })
+    } catch (e) {
+      waiting.delete(job.id)
+      r({ ok: false, error: { message: String(e && e.message || e) } })
+    }
+  }), opts)
   const wallet = {
     command: (name, args = {}, o = {}) => q.call('command', { name, args }, !!o.first, !!o.unheld, o.turnMs),
     atomic: (fn, o = {}) => q.atomic((call) => fn((name, args = {}) => call('command', { name, args })), !!o.first),
