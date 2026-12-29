@@ -76,3 +76,24 @@ test('without a service that answers, and without the payment lock at all, trade
   X.openFromComposer({ courier: true, offer: buyOffer, market: { seq_asset: ASSET }, seq_amount: 250000n, btc_amount: 25000n });
   await settle(); assert.ok(t.did.includes('send terms_request'));
 });
+
+test('a payment-lock sale that cannot start never turns into a hash-locked one', async () => {
+  const { did } = await sell(new Error('the explorer answered 502'));
+  assert.ok(!did.some((d) => /^(send|wait|review)/.test(d)), did.join());
+  assert.ok(did.includes('exit') && did.some((d) => /^notice .*did not start.*Nothing was sold/.test(d)), did.join());
+});
+
+test('a buyer without the coins is told so, and no other offer is tried', async () => {
+  const { did } = await buy(Object.assign(new Error('Your confirmed BTC does not cover this'), { noFunds: true }));
+  assert.ok(did.includes('notice Your confirmed BTC does not cover this'), did.join());
+  assert.equal(did.filter((d) => d.startsWith('open')).length, 1);
+});
+
+test('an offer still held from a trade just cancelled is waited for', async () => {
+  const { openWhenFree } = await import('./xcourier.js');
+  let n = 0, waits = 0;
+  assert.equal(await openWhenFree(async () => { if (++n < 3) throw new Error('relay: offer has a lift in progress; retry when it frees'); return 'open'; }, () => waits++, { everyMs: 1 }), 'open');
+  assert.deepEqual([n, waits], [3, 1]);
+  await assert.rejects(openWhenFree(async () => { n++; throw new Error('relay down'); }, null, { everyMs: 1 }), /relay down/);
+  assert.equal(n, 4, 'any other refusal is not repeated');
+});

@@ -27,7 +27,7 @@ function world(over = {}){
     signer: () => ({ payLockKeys: () => ({ buyer: TERMS.buyer, seller: 'S', receiveKey: 'R' }), payLockSignClaim: () => { did.push('sign claim'); return 'claim'; } }),
     btcNetwork: 'testnet', services: [{ url: 'http://svc' }], pollMs: 1, sleep: () => new Promise((r) => setTimeout(r, 1)), walletId: () => w.wallet,
     exclusive: (id, f) => exclusively(id, f, null),
-    btc: { tipHeight: async () => w.tip, blockHash: async (h) => 'h' + h, newSpk: () => '00', feeRate: () => 1,
+    btc: { ensure: async () => { if (w.poor) throw Object.assign(new Error('not enough'), { noFunds: true }); }, tipHeight: async () => w.tip, blockHash: async (h) => 'h' + h, newSpk: () => '00', feeRate: () => 1,
       txStatus: async (t) => (t === PAY ? { known: w.paid, confirmed: w.paid, height: 101, block_hash: 'x' } : { known: false, confirmed: false }),
       outspend: async () => (w.taken ? { known: true, spent: true, confirmed: true, txid: CANCEL } : { known: true, spent: false }),
       build: async (o) => { did.push('sign payment'); w.built = o; return { hex: 'pay', txid: PAY, inputs: [{ txid: '11', vout: 0, value: 9n }], sats_fee: 100n, release: () => did.push('release'), signCancel: () => ({ hex: 'cancel', txid: CANCEL }) }; },
@@ -94,7 +94,7 @@ test('a lock that is not safe is never paid, whoever says so', async () => {
   ]){
     const w = world(over);
     setTimeout(() => { w.tip = 103; }, 30);         // D - 3: too late to pay
-    await assert.rejects(w.buy(), /never became safe to pay/, name);
+    await assert.rejects(w.buy(), /was not made/, name);
     assert.equal(at(w, 'sign payment'), -1, name);
     assert.equal(w.saved[0].status, 'cancelled', name);
   }
@@ -112,10 +112,25 @@ test('a lock that stops being payable while the payment is signed is not paid', 
 test('a browser that cannot store the payment does not send it', async () => {
   const w = world();
   const build = w.ctx.btc.build;
-  w.ctx.btc.build = async (o) => { const p = await build(o); w.saveFails = true; return p; };
+  w.ctx.btc.build = async (o) => { const p = await build(o); w.saveFails = true; setTimeout(() => { w.saveFails = false; w.tip = 103; }, 20); return p; };
   await assert.rejects(w.buy(), /storage is full/);
   assert.equal(at(w, 'post /jobs'), -1); assert.equal(at(w, 'broadcast'), -1);
   assert.throws(() => browserStore({ getItem: () => null, setItem(){} }).save([1]), /did not store/);
+});
+
+test('without the coins, the seller is never asked', async () => {
+  const w = world({ poor: true });
+  await assert.rejects(w.buy(), (e) => e.noFunds);
+  assert.deepEqual([w.session.sent, w.saved], [[], []]);
+});
+
+test('a failure while preparing the payment is tried again, and pays once', async () => {
+  const w = world();
+  const build = w.ctx.btc.build; let n = 0;
+  w.ctx.btc.build = async (o) => { if (n++ < 3) throw new Error('the explorer answered 502'); return build(o); };
+  assert.equal((await w.buy()).status, 'done');
+  assert.equal(w.did.filter((d) => d === 'sign payment').length, 1);
+  assert.equal(w.did.filter((d) => d === 'broadcast pay').length, 1);
 });
 
 test('a maker without the payment lock is said so, with its answer, before anything is committed', async () => {
@@ -151,13 +166,22 @@ test('one swap has one driver, and only while its own wallet is open', async () 
   assert.equal(w.did.filter((d) => d === 'sign payment').length, 1, 'paid once');
 });
 
+test('an ended swap is shown until it is read, and a new state shows it again', async () => {
+  const w = world();
+  const s = await w.buy();
+  assert.equal(w.engine.shown().length, 1);
+  w.engine.dismiss(s.id);
+  assert.equal(w.engine.shown().length, 0);
+  assert.equal(w.saved.length, 1, 'its record is kept');
+});
+
 test('the review says the swap is final, and when the page may close', () => {
   const fmt = { fmtAtoms: (a, p) => (Number(a) / 10 ** p).toFixed(p), assetMeta: () => ({ ticker: 'GOLD', precision: 2 }) };
   for (const role of ['buyer', 'seller']){
-    const r = reviewRows(role, TERMS, fmt), all = r.kv.flat().join(' ');
+    const r = reviewRows(role, TERMS, fmt), all = [...r.kv.flat(), ...r.notes].join(' ');
     assert.match(all, /can't be cancelled/); assert.match(all, /10\.00 GOLD/); assert.match(all, /0\.00050000 BTC/);
   }
-  assert.match(reviewRows('buyer', TERMS, fmt).kv.flat().join(' '), /Keep this page open/);
+  assert.match(reviewRows('buyer', TERMS, fmt).notes.join(' '), /Keep this page open/);
   assert.equal(describe({ role: 'buyer', status: 'agreed' }).keepOpen, true);
   assert.equal(describe({ role: 'buyer', status: 'paid' }).keepOpen, false);
 });

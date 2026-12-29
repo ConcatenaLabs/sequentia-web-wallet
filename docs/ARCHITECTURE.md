@@ -225,6 +225,8 @@ offer can be taken, and several trades run at once.
 `tooling/paylock_webwallet.py` runs both directions against SeqDEX's maker, five committee nodes,
 Bitcoin Core and the completion service: a page closed before and after it pays, a service that
 dies, a payment that does not confirm, a buyer that disappears, a maker without the payment lock.
+`tooling/paylock_browser.py` serves the page itself over the same network, to be tried by hand, with
+commands to mine, to stop a maker or a service, to hold a payment back and to replace Bitcoin blocks.
 
 ### Cross-chain HTLC (xswap.js, xrswap.js, xmaker.js over xcourier.js)
 

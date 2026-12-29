@@ -13,27 +13,26 @@ export function reviewRows(role, terms, { fmtAtoms, assetMeta }){
   const m = assetMeta(terms.asset);
   const asset = fmtAtoms(big(terms.atoms), m.precision) + ' ' + m.ticker, sats = fmtAtoms(big(terms.price_sat), 8) + ' BTC';
   return role === 'buyer'
-    ? { title: 'Buy ' + m.ticker + ' with BTC', button: 'Confirm: pay ' + sats, kv: [
-        ['You pay', sats + ' + the Bitcoin network fee'],
-        ['You receive', asset + ', less a small network fee'],
-        ['This is final', 'Once you confirm, the seller locks the asset for you and the swap can\'t be cancelled.'],
-        ['Keep this page open', 'for a minute or two, until your payment is sent. If it closes before that, nothing was paid: open the wallet again within half an hour and it goes on by itself.'],
-        ['Then', 'you can close it. The asset arrives after one Bitcoin block, about 10 minutes.'],
-      ] }
-    : { title: 'Sell ' + m.ticker + ' for BTC', button: 'Confirm: sell ' + asset, kv: [
-        ['You sell', asset + ' + a small network fee'],
-        ['You receive', sats + ', less the Bitcoin network fee'],
-        ['This is final', 'Once you confirm, your asset is locked for the buyer and the swap can\'t be cancelled.'],
-        ['When it is paid', 'after one Bitcoin block, about 10 minutes. The bitcoin moves to your balance when the wallet is open.'],
-        ['If the buyer doesn\'t pay', 'your asset comes back in about two hours. Open the wallet then.'],
-      ] };
+    ? { title: 'Buy ' + m.ticker + ' with BTC', button: 'Confirm: pay ' + sats,
+        kv: [['You pay', sats], ['Bitcoin network fee', 'on top'], ['You receive', asset], ['Sequentia network fee', 'deducted, very small']],
+        notes: ['Once you confirm, the seller locks the asset for you and the swap can\'t be cancelled.',
+          'Keep this page open for a minute or two, until your payment is sent. If it closes before that, nothing was paid: open the wallet again within half an hour and the swap goes on by itself.',
+          'The asset arrives after one Bitcoin block, usually about 10 minutes.'] }
+    : { title: 'Sell ' + m.ticker + ' for BTC', button: 'Confirm: sell ' + asset,
+        kv: [['You sell', asset], ['Sequentia network fee', 'on top, very small'], ['You receive', sats], ['Bitcoin network fee', 'deducted']],
+        notes: ['Once you confirm, your asset is locked for the buyer and the swap can\'t be cancelled.',
+          'You are paid after one Bitcoin block, usually about 10 minutes. The bitcoin moves to your balance while the wallet is open.',
+          'If the buyer doesn\'t pay, your asset comes back in about two hours. Open the wallet then.'] };
 }
 
 // ctx: what createPayLock needs, plus
 //   host()        where the swaps under way are drawn (an element, or null)
 //   el, fmtAtoms, assetMeta, modalRows, toast, logTrade
+//   started()     a swap was just confirmed: the composer is cleared, so it is not placed twice
+//   changed()     balances moved
 export function mountPayLock(ctx){
-  const engine = createPayLock({ ...ctx, onChange: (s) => { draw(); if (ended(s)) settle(s); } });
+  const engine = createPayLock({ ...ctx, onChange: (s) => { draw(); if (ended(s) && !told.has(s.id)){ told.add(s.id); settle(s); } } });
+  const told = new Set(engine.list().filter(ended).map((s) => s.id));     // said once each, when it ends
   const explorer = (txid, bitcoin) => (bitcoin ? '/testnet4/tx/' : '/explorer/tx/') + txid;
 
   function settle(s){
@@ -47,11 +46,12 @@ export function mountPayLock(ctx){
         txid: s.claim_txid || s.refund_txid || (s.lock && s.lock.txid) || null });
     } catch {}
     try { ctx.toast(describe(s).text); } catch {}
+    try { ctx.changed && ctx.changed(); } catch {}
   }
 
   function draw(){
     const host = ctx.host && ctx.host(); if (!host) return;
-    const { el } = ctx, list = engine.active();
+    const { el } = ctx, list = engine.shown();
     host.textContent = '';
     host.classList.toggle('hide', !list.length);
     for (const s of list){
@@ -60,14 +60,17 @@ export function mountPayLock(ctx){
       const asset = ctx.fmtAtoms(big(s.terms.atoms), m.precision) + ' ' + m.ticker, sats = ctx.fmtAtoms(big(s.terms.price_sat), 8) + ' BTC';
       card.appendChild(el('label', 'lbl', buyer ? `Buying ${asset} for ${sats}` : `Selling ${asset} for ${sats}`));
       card.appendChild(el('div', 'status', d.text));
-      card.appendChild(el('p', 'sub', d.keepOpen
+      if (!d.end) card.appendChild(el('p', 'sub', d.keepOpen
         ? 'Keep this page open until your payment is sent.'
-        : buyer ? 'You can close the wallet. For extra safety, open it again within an hour to check that the asset arrived.'
-          : 'You can close the wallet. Open it again later to bring in the bitcoin, or your asset if nobody pays.'));
+        : buyer ? (s.claim_txid ? 'You can close the wallet.' : 'You can close the wallet. For extra safety, open it again within an hour to check that the asset arrived.')
+          : s.collected ? 'You can close the wallet.' : 'You can close the wallet. Open it again later to bring in the bitcoin, or your asset if nobody pays.'));
       const links = el('p', 'sub');
       const link = (label, txid, bitcoin) => { if (!txid) return; const a = el('a', '', label); a.href = explorer(txid, bitcoin); a.target = '_blank'; a.rel = 'noopener'; a.style.marginRight = '12px'; links.appendChild(a); };
-      link('Asset lock', s.lock && s.lock.txid); link('Bitcoin payment', buyer ? s.status !== 'agreed' && s.payment && s.payment.txid : s.paid_by, true);
+      link('Asset lock', s.lock && s.lock.txid); link('Bitcoin payment', buyer ? !['agreed', 'cancelled'].includes(s.status) && s.payment && s.payment.txid : s.paid_by, true);
+      link('Bitcoin returned', s.returned, true);
+      link('Asset received', s.status === 'done' && s.claim_txid); link('Asset returned', s.status === 'refunded' && s.refund_txid);
       if (links.childNodes.length) card.appendChild(links);
+      if (d.end){ const b = el('button', 'ghost', 'Dismiss'); b.onclick = () => { engine.dismiss(s.id); draw(); }; card.appendChild(b); }
       host.appendChild(card);
     }
   }
@@ -76,6 +79,7 @@ export function mountPayLock(ctx){
     const r = reviewRows(role, terms, ctx);
     const { m, ok } = ctx.modalRows({ title: r.title, kv: r.kv });
     ok.textContent = r.button;
+    for (const n of r.notes) ok.parentNode.parentNode.insertBefore(ctx.el('p', 'sub', n), ok.parentNode);
     const end = (v) => { try { m.remove(); } catch {} resolve(v); };
     ok.onclick = () => end(true);
     const no = m.querySelector && m.querySelector('button.ghost'); if (no) no.onclick = () => end(false);
@@ -90,7 +94,12 @@ export function mountPayLock(ctx){
     return new Promise((resolve, reject) => {
       let started = false;
       engine[role === 'buyer' ? 'buy' : 'sell']({ session, asset, atoms: big(atoms), sats: big(sats), confirm: confirm(role),
-        onStart: () => { started = true; resolve({ started: true }); } })
+        onStart: () => {
+          started = true; resolve({ started: true });
+          try { ctx.started && ctx.started(); } catch {}
+          draw();
+          const host = ctx.host && ctx.host(); if (host && host.scrollIntoView) host.scrollIntoView({ block: 'center' });
+        } })
         .then((s) => { if (!s) resolve({ declined: true }); }, (e) => {
           if (e instanceof PayLockUnsupported) return resolve({ unsupported: true, reply: e.reply });
           if (!started) return reject(e);

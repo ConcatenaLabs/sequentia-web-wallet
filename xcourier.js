@@ -286,6 +286,19 @@ export async function openCourierSession(offer, takeAtoms, feeAsset, opts){
   }
 }
 
+// The relay holds an offer for some fifteen seconds after a taker leaves it, in case that taker comes
+// back: a trade cancelled and placed again meets its own hold. Waits it out instead of failing.
+export async function openWhenFree(open, onWait, { tries = 9, everyMs = 3000 } = {}){
+  for (let i = 1; ; i++){
+    try { return await open(); }
+    catch (e){
+      if (i >= tries || !/lift in progress/i.test(String(e && e.message))) throw e;
+      if (i === 1 && onWait) onWait();
+      await new Promise((r) => setTimeout(r, everyMs));
+    }
+  }
+}
+
 // REATTACH A SESSION WHOSE SOCKET DIED, INSTEAD OF LOSING THE SWAP.
 //
 // A cross swap commits real BTC on-chain and then keeps talking to the maker over this WebSocket. Any

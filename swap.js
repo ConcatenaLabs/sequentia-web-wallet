@@ -4562,6 +4562,8 @@ function renderTiming(route){
     const recvBtc = !route.mixedSame && !route.payIsBtc;
     tx.innerHTML = (recvBtc
         ? `Appears immediately, confirmed in the next Bitcoin block · <b>about ${esc(onchainConf().t)}</b>.`
+        : pr === 'chain' && route.payIsBtc
+        ? `Arrives once your Bitcoin payment is in a block · <b>about ${esc(onchainConf().t)}</b>.`
         : `Appears immediately, confirmed in <b>about a minute</b> · ${ANCHOR_FINAL}.`)
       + (canFixRecv ? ` To receive instantly &amp; finally, <span class="swfix" data-fix="recv">switch Receive to Lightning</span>.` : '');
     if (canFixRecv) wireFix();

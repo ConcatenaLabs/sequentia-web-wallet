@@ -638,8 +638,13 @@ async function verifyMakerBtcLeg(){
 
 // Sells through the payment lock (paylock.js) where the page offers it and the maker speaks it: this
 // wallet locks the asset, and the maker pays an ordinary address of its own. Answers 'taken' (under
-// way, or declined by the user), 'retry' (this maker did not answer; nothing was committed) or
+// way, or declined by the user), { retry: why } (not with this maker now; nothing was committed) or
 // 'hash' (sell to it the hash-locked way below, over a session of its own).
+function askingCard(text){
+  const w = C.$('xrStepper'); if (!w) return;
+  w.innerHTML = ''; w.classList.toggle('hide', !text);
+  if (text){ const c = C.el('div', 'card'); c.appendChild(C.el('div', 'status', text)); w.appendChild(c); }
+}
 async function sellWithPayLock(q){
   if (!q.offer || !C.paylock || !(await C.paylock.ready())) return 'hash';
   const whole = big(offerField(q.offer, 'want_amount', 'wantAmount', 'base_amount', 'baseAmount'));
@@ -648,18 +653,20 @@ async function sellWithPayLock(q){
       || minSafeBtcReason(slice, whole, pays, DEFAULT_SPEND_FEE_SATS)
       || minSafeAssetReason(q.market.seq_asset, slice, whole, slice, DEFAULT_SPEND_FEE_SATS)) return 'hash';   // refused there, in its words
   let s = null;
+  askingCard('Contacting the buyer…');
   try {
-    s = await (C.openCourierSession || xcourier.openCourierSession)(q.offer, slice, '');
+    s = await xcourier.openWhenFree(() => (C.openCourierSession || xcourier.openCourierSession)(q.offer, slice, ''),
+      () => askingCard('The buyer is finishing another trade. Trying again…'));
     const r = await C.paylock.takeSell({ session: s, asset: q.market.seq_asset, atoms: slice, sats: pays });
+    askingCard('');
     if (r.unsupported){ await s.fail('cancelled', 'trading the hash-locked way'); s.close(); return 'hash'; }
     if (r.declined) s.close();
     LAST_RQUOTE = null; SWAP = null; renderStepper(); if (C.onExit) C.onExit();
     return 'taken';
   } catch (e){
     try { s && s.close(); } catch {}
-    const m = 'The sale did not start: ' + C.prettyErr(e);
-    if (C.$('xrswapErr')) C.$('xrswapErr').textContent = m;
-    return 'retry';
+    askingCard('');
+    return { retry: C.prettyErr(e) };
   }
 }
 
@@ -680,7 +687,17 @@ async function onOpen(){
     const sm = C.assetMeta(q.market.seq_asset);
     const pl = await sellWithPayLock(q);
     if (pl === 'taken') return;
-    if (pl === 'retry' && i < attempts.length - 1) continue;
+    if (pl.retry){
+      // Never the hash-locked way because this one failed: it is another trade, with other risks,
+      // and is offered only to a maker that says it has no other.
+      if (i < attempts.length - 1) continue;
+      LAST_RQUOTE = null;
+      if (C.onExit) C.onExit();
+      if (C.notice) C.notice(/lift in progress|another lift is in flight/i.test(pl.retry)
+        ? 'This offer is taken by another trade until it settles, usually after one Bitcoin block. Nothing was sold - try again then.'
+        : 'The sale did not start: ' + pl.retry + ' Nothing was sold - try again in a moment.');
+      return;
+    }
     // REVIEW == EXECUTION: for a courier lift, driveReverse pays (and we CLAIM) the FLOOR-proportional BTC for
     // the slice (proportionalBtcFloor), which is what the seller actually receives — NOT the composer's
     // ceil q.btc_amount (a partial can round them apart by up to 1 sat). Show the floor here so the confirm
@@ -706,7 +723,7 @@ async function onOpen(){
       ok.onclick = () => { ok.disabled = true; st.className = 'status'; st.innerHTML = '<span class="spin"></span>Starting the swap…'; resolve(true); };
       const no = modal.querySelector('.ghost'); if (no) no.onclick = () => { modal.remove(); resolve(false); };
     });
-    if (!go) return;   // user cancelled — stop the whole flow
+    if (!go){ LAST_RQUOTE = null; if (C.onExit) C.onExit(); return; }   // user cancelled — stop the whole flow, back to the composer
 
     try {
       modal.remove();

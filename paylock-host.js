@@ -98,6 +98,13 @@ export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
       try { return await x.broadcast(hex); }
       catch (e){ if (already(e)) return btc.Transaction.fromRaw(bytesOf(hex), { allowUnknownOutputs: true, allowUnknownInputs: true }).id; throw e; }
     },
+    async ensure(sats){
+      const coins = (await wallet.gather()).filter((u) => u.confirmed && !held.has(u.txid + ':' + u.vout)).sort((a, b) => (a.value < b.value ? 1 : a.value > b.value ? -1 : 0));
+      const rate = await this.feeRate(); let sum = 0n, n = 0;
+      // One P2WSH output (43 vB) and the wallet's inputs: what the payment weighs without change.
+      for (const u of coins){ sum += u.value; n++; if (sum >= sats + BigInt(Math.ceil((10.75 + 68 * n + 43) * rate))) return; }
+      throw Object.assign(new Error('Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.'), { noFunds: true });
+    },
     // Builds and signs the buyer's payment and hands back what signs its cancel. The payment
     // signals replacement, so the cancel can take it back while it waits.
     async build({ address, sats, lockTime }){

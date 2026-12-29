@@ -3070,13 +3070,13 @@ async function btcScan(){
 
 // gather spendable utxos across the full scanned range (same window as btcScan, plus any
 // in-session change index not yet re-scanned), each carrying its signing key
-async function btcGatherUtxos(){
+async function btcGatherUtxos(strict){   // strict: an address that could not be read throws, rather than reading as empty
   const lim = Math.max(btcScanLimit, btcChangeNext+1);
   const jobs=[];
   for(const internal of [false,true]) for(let i=0;i<lim;i++) jobs.push([internal,i]);
   const lists = await Promise.all(jobs.map(async([internal,i])=>{
     const node=btcNode(internal,i); const p=btc.p2wpkh(node.publicKey, btc.TEST_NETWORK);
-    const us=await fetch(`${T4_API}/address/${p.address}/utxo`).then(r=>r.json()).catch(()=>[]);
+    const us=await fetch(`${T4_API}/address/${p.address}/utxo`).then(r=>{ if(strict && !r.ok) throw new Error('the Bitcoin explorer answered '+r.status); return r.json(); }).catch((e)=>{ if(strict) throw e; return []; });
     return us.map(u=>({txid:u.txid, vout:u.vout, value:BigInt(u.value), address:p.address, script:p.script, priv:node.privateKey, confirmed:!!(u.status && u.status.confirmed)}));
   }));
   // A board just sent spends its coins even where the read has not seen it yet.
@@ -8443,13 +8443,14 @@ function startPayLock(){
   const estimate = feeEstimate(T4_API);
   payLock = mountPayLock({
     wasm: lwk, signer: ()=>signer, walletId: walletTag, btcNetwork: 'testnet', services: conf.services,
-    btc: bitcoinSide(T4_API, { gather: btcGatherUtxos, changeAddress: ()=>btcAddr(true, btcChangeNext),
+    btc: bitcoinSide(T4_API, { gather: ()=>btcGatherUtxos(true), changeAddress: ()=>btcAddr(true, btcChangeNext),
       usedChange: ()=>{ btcChangeNext++; }, feeRate: async ()=> Math.max(btcFeeRate(), await estimate()) }),
     seq: sequentiaSide(ESPLORA, { lwk, network: ()=>network, wollet: ()=>wollet, signer: ()=>signer, exclusive: withWollet,
       ownSpk: ()=>seqLeg.ownDestSpk(), feeRateOf: feeRateFor, feeRate: DEFAULT_FEERATE, policy: ()=>POLICY_HEX,
       onSent: (tx)=> withWollet(()=>{ try{ keepChange(tx, wollet.applyTransaction(tx)); }catch{} noteOwnTx(tx); }) }),
     store: browserStore(), exclusive: exclusively, log: (...a)=>console.warn('[paylock]', ...a),
-    host: ()=>$('plSwaps'), el, fmtAtoms, assetMeta, modalRows, toast, logTrade,
+    host: ()=>$('plSwaps'), el, fmtAtoms, assetMeta, modalRows, toast, logTrade, changed: ()=>{ sync(); },
+    started: ()=>{ for(const id of ['swPayAmt','swRecvAmt']){ const f=$(id); if(f){ f.value=''; f.dispatchEvent(new Event('input',{bubbles:true})); } } },
   });
 }
 // A purchase confirmed and not yet paid needs this page: the browser asks before it closes.
@@ -12792,7 +12793,7 @@ async function confirmReveal(){
 $('btnRevealConfirm').onclick=confirmReveal;
 $('revealPass').addEventListener('keydown', (e)=>{ if(e.key==='Enter') confirmReveal(); });
 $('btnRevealCancel').onclick=()=>{ $('revealPass').value=''; $('revealErr').textContent=''; show('revealPassBox', false); $('btnReveal').classList.remove('hide'); };
-$('btnLock').onclick=()=>{ if(confirm('Remove this wallet from the browser? Make sure you have your recovery phrase.')){
+$('btnLock').onclick=()=>{ if(confirm((payLock && payLock.engine.active().length ? 'You have a BTC swap under way. It needs this wallet in this browser: without it, bitcoin or assets of that swap can be lost. Wait for it to finish, or import the same phrase here again soon.\n\n' : '')+'Remove this wallet from the browser? Make sure you have your recovery phrase.')){
   // What the staking steps noted for this wallet's key goes with it (stake-records.js forgetStakeNotes).
   try{ stakeRecords.forgetStakeNotes(localStorage, signer.stakerPublicKey()); }catch{}
   vault.remove(); location.reload(); } };

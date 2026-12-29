@@ -535,7 +535,7 @@ async function runForwardCourier(q){
     market: { btc_asset: q.market.btc_asset, seq_asset: q.market.seq_asset, name: q.market.name },
     offer_id: offer.offer_id || offer.offerId,
     maker_pubkey: offer.maker_pubkey || offer.makerPubkey,
-    seq_amount: q.seq_amount, btc_amount: q.btc_amount, fee_btc: 0n, hash_hex: '',
+    seq_amount: q.seq_amount, btc_amount: q.btc_amount, fee_btc: 0n, hash_hex: '', asking: !!C.paylock,
   };
   renderStepper();
   setStepStatus('terms', 'Contacting the maker over the order-book relay…', true);
@@ -581,7 +581,9 @@ async function runForwardCourier(q){
         // and a wait for the CLTV refund. Generated here (not inside the courier) so it can be recorded.
         const sessPriv = (secp256k1.utils && secp256k1.utils.randomSecretKey)
           ? secp256k1.utils.randomSecretKey() : crypto.getRandomValues(new Uint8Array(32));
-        s = await (C.openCourierSession || xc.openCourierSession)(atOffer, atSeq, '', { sessPriv });
+        const open = () => (C.openCourierSession || xc.openCourierSession)(atOffer, atSeq, '', { sessPriv });
+        // Another offer may still be tried: only the last one is worth waiting for.
+        s = i < attempts.length - 1 ? await open() : await xc.openWhenFree(open);
         if (SWAP){
           SWAP.sess_priv = bytesToHexLocal(sessPriv);
           SWAP.session_id = s.sessionId;
@@ -605,6 +607,7 @@ async function runForwardCourier(q){
           }
           hashTerms = r.reply;
         }
+        if (SWAP.asking){ delete SWAP.asking; renderStepper(); }
         if (!hashTerms) await s.send({ type: xc.XcType.TermsRequest });
         setStepStatus('terms', i > 0 ? 'Waiting for the next maker’s terms…' : 'Waiting for the maker’s terms…', true);
         const terms = hashTerms || await s.recv(xc.XcType.Terms, PRELOCK_TERMS_MS);
@@ -701,11 +704,14 @@ async function runForwardCourier(q){
         break;
       } catch (e){
         lastErr = e; try { s && s.close(); } catch {}   // pre-lock only — nothing spent; fall to the next offer
+        if (e && e.noFunds) break;                      // no other offer changes what this wallet holds
       }
     }
     if (!fq){
       const tried = attempts.length > 1 ? ` (tried ${attempts.length} resting offers)` : '';
-      const _m = 'No maker completed the handshake' + tried + ': ' + ((lastErr && lastErr.message) || 'no response') + ' Nothing was spent - try again in a moment.';
+      const _m = lastErr && lastErr.noFunds ? lastErr.message : /lift in progress|another lift is in flight/i.test(String(lastErr && lastErr.message))
+        ? 'This offer is taken by another trade until it settles, usually after one Bitcoin block. Nothing was spent - try again then.'
+        : 'No maker completed the handshake' + tried + ': ' + ((lastErr && lastErr.message) || 'no response') + ' Nothing was spent - try again in a moment.';
       if ($('xswapErr')) $('xswapErr').textContent = _m;
       bounceToComposer(_m);
       return;
@@ -1981,6 +1987,8 @@ function renderStepper(){
   if (form) form.classList.add('hide');
   wrap.classList.remove('hide');
   wrap.innerHTML = '';
+  // Which way this trade settles is not known until the maker answers: no steps to show yet.
+  if (SWAP.asking){ const c = el('div', 'card'); c.appendChild(el('div', 'status', 'Contacting the seller…')); wrap.appendChild(c); return; }
 
   const sm = C.assetMeta(SWAP.market.seq_asset);
   const [blabel, bcls] = badge(SWAP.state);
