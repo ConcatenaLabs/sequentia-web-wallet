@@ -36,6 +36,8 @@ export const LS_KEY = 'swk.sequentia.paylock';
 // Bitcoin blocks before D: later than PAY_MARGIN the wallet no longer pays (a payment that
 // confirms after D buys nothing); from CANCEL_MARGIN it takes an unconfirmed payment back.
 export const PAY_MARGIN = 3;
+// How long the review waits for an answer. The maker keeps the slice for this taker three minutes.
+export const CONFIRM_MS = 150_000;
 export const CANCEL_MARGIN = 2;
 // How far above Bitcoin's tip a maker's deadline may be: it bounds how long a lock can hold.
 export const MAX_DEADLINE = 24;
@@ -224,7 +226,8 @@ export function createPayLock(ctx){
     const index = freshIndex();
     const k = C.signer().payLockKeys(index);
     const mine = role === 'buyer' ? { buyer: k.buyer } : { seller: k.seller, receive_key: k.receiveKey };
-    await session.send({ type: XcType.TermsRequest, pay_lock: mine, seq_amount: Number(atoms) });
+    await session.send({ type: XcType.TermsRequest, pay_lock: mine,
+      seq_amount: Number(atoms), btc_amount: Number(sats) });    // the price this offer makes, for a maker that has signed it again since
     let m;
     try { m = await session.recv([XcType.PayLockTerms, XcType.Terms, XcType.BtcLegLocked], termsMs); }
     catch (e){
@@ -238,7 +241,10 @@ export function createPayLock(ctx){
     if (bad){ await session.fail('bad_terms', bad); throw new Error('Terms didn\'t match the offer: ' + bad); }
     const T = JSON.stringify(terms);
     C.wasm.payLockScripts(T, C.btcNetwork);          // throws on terms that make no lock
-    if (confirm && !(await confirm(terms))){ await session.fail('cancelled', 'taker cancelled before committing'); return null; }
+    const said = confirm ? await confirm(terms, CONFIRM_MS) : true;
+    if (said !== true) await session.fail('cancelled', said === 'late' ? 'the taker took too long' : 'taker cancelled before committing');
+    if (said === 'late') throw new Error('The swap was not confirmed in time.');
+    if (!said) return null;
     // Asking the user took time: the deadline must still leave room.
     if (terms.deadline <= (await C.btc.tipHeight()) + PAY_MARGIN){
       await session.fail('bad_terms', 'the deadline is too close'); throw new Error('The offer\'s deadline passed while you were deciding - nothing was spent.');

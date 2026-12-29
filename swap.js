@@ -736,6 +736,8 @@ function wireAmount(input, side){
     LAST_QUOTE = null;
     setReviewEnabled(false);
     paintGuideSoon();
+    // An amount that cannot be read prices nothing: the other side does not keep the last one's.
+    if (S.mode !== 'post' && amountProblem()) clearOpposite();
     // Instant auto-fill: derive the other leg NOW from the last-known book price (no network), so it
     // fills as you type instead of after the debounce + fetch. TAKE only (LIMIT's two sides are the
     // user's own independent price). The debounced requote below then refreshes the book and finalizes
@@ -1044,6 +1046,7 @@ export async function renderSwap(){
   if (!C.wollet) return;
   startLiveData();
   stopLiveBook();   // drop any prior pair's live stream; requoteSame re-subscribes for the selected pair
+  _ubookCache.ts = 0;   // back from a trade, or from one another person was quicker to: the book as it is now
   // Prune stale dismissals: once a kind's trade has ended, its flag must not suppress a future one.
   if (!hasMixedInFlight()) _dismissed.delete('mixed');
   if (!(X && X.hasInFlight && X.hasInFlight())) _dismissed.delete('cross');
@@ -1478,7 +1481,8 @@ function lnDeployed(){ return !!(L && L.deployed ? L.deployed() : (L && L.availa
 // only VALIDATE the current state (e.g. after markets reload) and drop stale picks.
 function ensureDefaults(){
   const startable = startableAssets();
-  if (S.payAsset && !startable.includes(S.payAsset)) S.payAsset = null;
+  // BTC pairs with every asset of the transparent book, also while its markets do not answer or are empty.
+  if (S.payAsset && !startable.includes(S.payAsset) && (S.payAsset !== 'BTC' || isConfBook())) S.payAsset = null;
   if (S.receiveAsset && (S.receiveAsset === S.payAsset ||
       (S.payAsset && !counterpartsOf(S.payAsset).includes(S.receiveAsset)))){
     S.receiveAsset = null;
@@ -2457,6 +2461,23 @@ function amountEntered(){
     return Number.isFinite(v) && v > 0;
   });
 }
+// What is wrong with the amount being typed, or '' when it reads as one.
+function amountProblem(){
+  const pay = S.edited === 'pay', f = C.$(pay ? 'swPayAmt' : 'swRecvAmt'), hex = pay ? S.payAsset : S.receiveAsset;
+  const raw = String((f || {}).value || '').trim();
+  if (!raw || !hex) return '';
+  const m = C.assetMeta(hex), example = (1.5).toLocaleString();
+  if (/^\d+[.,]$/.test(raw)) return 'Finish typing the amount.';
+  try {
+    const v = C.parseAtoms(raw, f._refMode ? 15 : (m.precision || 0));
+    return v > 0n ? '' : 'Enter an amount above zero.';
+  } catch (e){
+    const said = String((e && e.message) || e);
+    if (/decimals/.test(said)) return m.precision ? `${m.ticker} has at most ${m.precision} decimal places.` : `${m.ticker} is counted in whole units: enter no decimals.`;
+    if (/ambiguous/.test(said)) return 'This amount can be read in two ways. Write 1000 for one thousand, or use a comma for decimals.';
+    return `This is not an amount. Write a number, like ${example}.`;
+  }
+}
 function guideStep(){
   if (!(S.payAsset && S.receiveAsset)) return 1;
   if (!amountEntered()) return 2;
@@ -2498,14 +2519,17 @@ function paintGuide(){
   _guideStepWas = step;
   const why = $('swWhy'), cta = $('swReview'); if (!why || !cta) return;
   let text = '';
+  const problem = step === 2 || (step === 4 && cta.disabled) ? amountProblem() : '';
   if (step === 1) text = 'Choose what you pay and what you receive.';
+  else if (problem) text = problem;
   else if (step === 2) text = S.mode === 'post'
     ? 'Enter both amounts: what you pay and what you want to receive. Their ratio is your price, and the order rests until someone takes it.'
     : 'Enter how much you pay, or how much you want to receive; the other side fills in at the best price.';
   else if (step === 3) text = 'Choose how you pay and how you receive: on-chain, or over Lightning.';
   else if (cta.disabled){
     const err = ($('swErr') || {}).textContent || '', status = ($('swStatus') || {}).textContent || '';
-    text = (err || status) ? '' : 'Getting a price for this amount…';
+    const small = /^The smallest amount/.test(($('swRate') || {}).textContent || '');   // said beside the price, with its button
+    text = (err || status) ? '' : small ? 'Enter a larger amount: the smallest one is shown above.' : 'Getting a price for this amount…';
   }
   why.textContent = text;
 }

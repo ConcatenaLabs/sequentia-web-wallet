@@ -19,7 +19,7 @@ function ctx(paylock){
   const did = [], node = () => ({ textContent: '', style: {}, classList: { toggle(){}, add(){}, remove(){} }, appendChild(){}, querySelector: () => null });
   const session = { sessionId: 's', send: async (m) => did.push('send ' + m.type), recv: async (t) => { did.push('wait ' + t); throw new Error('no answer'); },
     fail: async (c) => did.push('fail ' + c), close: () => did.push('close') };
-  const C = { $: () => null, el: node, toast: () => {}, notice: (m) => did.push('notice ' + m), onExit: () => did.push('exit'), prettyErr: (e) => String(e.message || e),
+  const C = { $: () => null, el: node, toast: () => {}, notice: (m) => did.push('notice ' + m), onExit: () => did.push('exit'), prettyErr: (e) => String(e.message || e), noteErr: (m) => m,
     assetMeta: () => ({ ticker: 'GOLD', precision: 8 }), fmtAtoms: String, feeRateFor: () => 100000000n, EXCHANGE_RATE_SCALE: 100000000,
     btcLeg: { claimKey: () => ({}) }, seqLeg: { refundKey: () => ({}) }, openCourierSession: async (o, atoms) => { did.push('open ' + atoms); return session; },
     modalRows: (r) => { did.push('review ' + r.title); return { m: { remove(){}, querySelector: () => null }, ok: {}, st: {} }; }, paylock };
@@ -78,7 +78,7 @@ test('without a service that answers, and without the payment lock at all, trade
 });
 
 test('a payment-lock sale that cannot start never turns into a hash-locked one', async () => {
-  const { did } = await sell(new Error('the explorer answered 502'));
+  const { did } = await sell(new Error('the kit is missing'));
   assert.ok(!did.some((d) => /^(send|wait|review)/.test(d)), did.join());
   assert.ok(did.includes('exit') && did.some((d) => /^notice .*did not start.*Nothing was sold/.test(d)), did.join());
 });

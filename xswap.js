@@ -57,6 +57,7 @@
 // identically. The browser path uses C.btcLeg (wired from btc.js in index.html).
 // ---------------------------------------------------------------------------
 
+import { tradeRefusal } from './trade-refusal.js';
 import * as xc from './xcourier.js';       // cross-chain courier transport (order book)
 import { secp256k1 } from './btc.js';      // session key for the swap's reattach credential
 import * as seqob from './seqob.js';        // order-book relay client (fetchBook, base, Crypter)
@@ -708,10 +709,10 @@ async function runForwardCourier(q){
       }
     }
     if (!fq){
-      const tried = attempts.length > 1 ? ` (tried ${attempts.length} resting offers)` : '';
-      const _m = lastErr && lastErr.noFunds ? lastErr.message : /lift in progress|another lift is in flight/i.test(String(lastErr && lastErr.message))
-        ? 'This offer is taken by another trade until it settles, usually after one Bitcoin block. Nothing was spent - try again then.'
-        : 'No maker completed the handshake' + tried + ': ' + ((lastErr && lastErr.message) || 'no response') + ' Nothing was spent - try again in a moment.';
+      const tried = attempts.length > 1 ? ` (${attempts.length} offers tried)` : '';
+      const known = tradeRefusal(lastErr);
+      const _m = lastErr && lastErr.noFunds ? lastErr.message
+        : C.noteErr((known ? known.text : 'The trade did not start' + tried + ': ' + C.prettyErr(lastErr || 'no response')) + ' Nothing was spent.', lastErr || new Error('no response')).replace(/( Nothing was spent\.)\1$/, '$1');
       if ($('xswapErr')) $('xswapErr').textContent = _m;
       bounceToComposer(_m);
       return;

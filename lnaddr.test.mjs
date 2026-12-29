@@ -287,7 +287,7 @@ test('the page commits a name pin when the payment is confirmed', () => {
   assert.match(modal, /NAME_WORDS\.firstPay\(p\.address, namePinMark\(p\.key\)\)/);
   assert.match(modal, /namePinClick\(\{ pins: rows\.pins, store: rows\.store \}/);
   assert.match(modal, /\}, true\)/);
-  const review = page.slice(page.indexOf("$('btnReview').onclick"), page.indexOf("$('btnReview').onclick") + 12000);
+  const review = page.slice(page.indexOf("$('btnReview').onclick"), page.indexOf("$('btnReview').onclick") + 13000);
   assert.match(review, /const pinStore=namePins\(\)/);
   assert.match(review, /pins: pinStore/);
   assert.match(review, /store: pinStore/);

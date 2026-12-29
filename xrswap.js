@@ -37,6 +37,7 @@
 // reference-currency hints, and anchor-aware finality copy (never "instant").
 // ---------------------------------------------------------------------------
 
+import { tradeRefusal } from './trade-refusal.js';
 import * as seqob from './seqob.js';
 import * as xcourier from './xcourier.js';
 import { T4_WAIT, testnet4BlockAgeNow, blockAgeText } from './btc-wait.js';
@@ -666,7 +667,7 @@ async function sellWithPayLock(q){
   } catch (e){
     try { s && s.close(); } catch {}
     askingCard('');
-    return { retry: C.prettyErr(e) };
+    return { retry: e };
   }
 }
 
@@ -693,9 +694,8 @@ async function onOpen(){
       if (i < attempts.length - 1) continue;
       LAST_RQUOTE = null;
       if (C.onExit) C.onExit();
-      if (C.notice) C.notice(/lift in progress|another lift is in flight/i.test(pl.retry)
-        ? 'This offer is taken by another trade until it settles, usually after one Bitcoin block. Nothing was sold - try again then.'
-        : 'The sale did not start: ' + pl.retry + ' Nothing was sold - try again in a moment.');
+      const known = tradeRefusal(pl.retry);
+      if (C.notice) C.notice(C.noteErr((known ? known.text : 'The sale did not start: ' + C.prettyErr(pl.retry)) + ' Nothing was sold.', pl.retry));
       return;
     }
     // REVIEW == EXECUTION: for a courier lift, driveReverse pays (and we CLAIM) the FLOOR-proportional BTC for

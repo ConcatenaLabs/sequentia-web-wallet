@@ -75,13 +75,21 @@ export function mountPayLock(ctx){
     }
   }
 
-  const confirm = (role) => (terms) => new Promise((resolve) => {
+  // true, false, or 'late' when nobody answered while the price was held.
+  const confirm = (role) => (terms, ms) => new Promise((resolve) => {
     const r = reviewRows(role, terms, ctx);
     const { m, ok } = ctx.modalRows({ title: r.title, kv: r.kv });
     ok.textContent = r.button;
     for (const n of r.notes) ok.parentNode.parentNode.insertBefore(ctx.el('p', 'sub', n), ok.parentNode);
-    const end = (v) => { try { m.remove(); } catch {} resolve(v); };
-    ok.onclick = () => end(true);
+    const left = ctx.el('p', 'sub pl-left'), till = Date.now() + ms;
+    const tick = () => { const s = Math.max(0, Math.ceil((till - Date.now()) / 1000)); left.textContent = `This price is held for you for ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}.`; if (!s || !m.isConnected) end(s ? false : 'late'); };
+    ok.parentNode.parentNode.insertBefore(left, ok.parentNode);
+    const timer = setInterval(tick, 1000);
+    const end = (v) => { clearInterval(timer); try { m.remove(); } catch {} resolve(v); };
+    tick();
+    // The second click of a double click lands on what the review covered: for half a second it
+    // stays over the page, already answered.
+    ok.onclick = () => { ok.disabled = true; m.style.opacity = '0'; clearInterval(timer); setTimeout(() => m.remove(), 500); resolve(true); };
     const no = m.querySelector && m.querySelector('button.ghost'); if (no) no.onclick = () => end(false);
   });
 

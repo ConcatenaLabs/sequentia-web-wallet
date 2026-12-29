@@ -419,6 +419,7 @@
          border-radius:10px;padding:12px 16px;font-size:13.5px;max-width:92vw;box-shadow:0 8px 30px #0008;z-index:60}
   .toast-stack{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;width:max-content;max-width:92vw;z-index:61}
   .toast-stack .toast{position:static;transform:none;max-width:none}
+  .err-more{margin-top:6px;flex:1 0 100%;font-size:12px;color:var(--dim)} .err-more summary{cursor:pointer} .err-more .mono{word-break:break-word;margin:4px 0;user-select:text} .err-more button{padding:2px 10px;font-size:12px;margin:0}
   .toast-stack .toast button{margin-left:12px;padding:3px 12px;font-size:12px}
 
   /* ===== SeqDEX swap composer (the symmetric Pay -> Receive signature) ===== */
@@ -2056,6 +2057,9 @@ import { signMessage, verifyAddress } from './signmessage.js';
 import { accountDescriptors } from './descriptor.js';
 import * as stakeRecords from './stake-records.js';
 import * as idleStake from './idle-stake.js';
+import { createErrorDetails } from './error-details.js';
+import { tradeRefusal } from './trade-refusal.js';
+import { inputText, addressProblem, btcDustOf, INPUT_WORDS } from './input-help.js';
 import { STAKE_WORDS, poolName, formatDate, poolPayout } from './stake-words.js';
 import { mountLeaves, devModeOn, frozenSentence, servedPairs } from './leaves.js';
 import { REPORT_WORDS, REPORT_URL, createErrorLog, buildReport, refusal, sendReport, sentWords } from './problem-report.js';
@@ -2075,7 +2079,7 @@ import { mountArkRail } from './ark-rail.js';
 import { isStaleTipError } from './reorg.js';
 import { makeSiteOrders } from './site-orders.js';
 import { mountUserComposer } from './user-composer.js';
-import { attachChooser, PICKER_WORDS } from './asset-picker.js';
+import { attachChooser, closePicker, PICKER_WORDS } from './asset-picker.js';
 import { mountBtcArk, arkConfig, BTC_WORDS, splitPay, heldBesideBoard, boardSeen, arkRefused } from './btc-ark.js';
 import { dueNow, markRaised, raiseRate, btcChildPlan, SPEED_WORDS } from './speed-up.js';
 import { createEngine as createUserTrade, tradeStateWord, USER_WORDS } from './user-trade.js';
@@ -4554,7 +4558,7 @@ function renderRoomStepper(host){
   next.onclick=()=>{ if(i<S.length-1){ i++; paint(); } };
   paint();
 }
-function tab(name){
+function tab(name){ closePicker();
   // Receive's Confidential switch is a choice for one payment: it is off again once Receive is left.
   if(name!=='receive'){ _codeConf=false; _showFull=false; _recvMore=false; _recvOamp=false; }
   // The open tab is kept for the browser tab's session: a reload opens on it again.
@@ -8493,7 +8497,7 @@ function initSwapTab(){
     get POLICY(){ return POLICY; }, get POLICY_HEX(){ return POLICY_HEX; },
     get addrIndex(){ return addrIndex; },
     el, $, assetMeta, balObj, fmtAtoms, parseAtoms,
-    refValueStr, attachRefHint, prettyErr, modalRows, toast, sync,
+    refValueStr, attachRefHint, prettyErr, noteErr: errDetails.note, modalRows, toast, sync,
     logTrade,                                 // shared completed-trade history log (W6)
     feeRateFor, DEFAULT_FEERATE, EXCHANGE_RATE_SCALE,   // open-fee-market SEQ-leg claim fee
     btcLeg,                                   // the BTC-leg bridge (testnet4)
@@ -8517,7 +8521,7 @@ function initSwapTab(){
     get wollet(){ return wollet; }, get signer(){ return signer; },
     get network(){ return network; }, get client(){ return client; },
     get addrIndex(){ return addrIndex; },
-    el, $, assetMeta, fmtAtoms, refValueStr, prettyErr, modalRows, toast, sync,
+    el, $, assetMeta, fmtAtoms, refValueStr, prettyErr, noteErr: errDetails.note, modalRows, toast, sync,
     logTrade,                                 // shared completed-trade history log (W6)
     feeRateFor, DEFAULT_FEERATE, EXCHANGE_RATE_SCALE, get POLICY_HEX(){ return POLICY_HEX; }, // open-fee-market refund fee
     btcLeg, seqLeg,                            // the BTC-leg + SEQ-leg bridges
@@ -8787,14 +8791,17 @@ function swapNotice(msg){
   const err=$('swErr'); if(!err) return;
   let n=$('swNotice');
   if(!n){
-    n=el('div','status err'); n.id='swNotice'; n.style.cssText='display:flex;gap:10px;align-items:flex-start';
+    n=el('div','status err'); n.id='swNotice'; n.style.cssText='display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start';
     err.parentNode.insertBefore(n, err);
     for(const id of ['swPayAmt','swRecvAmt']){ const i=$(id); if(i) i.addEventListener('input', ()=>{ const x=$('swNotice'); if(x) x.remove(); }); }
   }
   n.innerHTML='';
-  n.appendChild(el('span','grow', msg));
+  const text=el('span','grow', msg); text.style.cssText='flex:1 1 0;min-width:0'; n.appendChild(text);
   const x=el('button','ghost','×'); x.setAttribute('aria-label','Close'); x.style.cssText='padding:0 8px;line-height:1.4'; x.onclick=()=>n.remove();
   n.appendChild(x);
+  // Said where the order is placed, below the fold on most screens: shown, or it reads as nothing happened.
+  // After the composer has repainted, which moves it.
+  setTimeout(()=>{ if(!n.isConnected || !n.getClientRects().length) return; const r=n.getBoundingClientRect(); if(r.top<0 || r.bottom>innerHeight) n.scrollIntoView({ block:'center' }); }, 600);
 }
 
 // ---------- sync + balance ----------
@@ -10259,8 +10266,13 @@ function balanceShortText(m, spend){
 }
 // The sentence for an error shown where the wallet used to print the raw message (Send, issuance,
 // staking): a shortfall or a node's refusal in words, anything else as it was.
-function plainErr(e){ const m=(e?.message??String(e)); return balanceShortText(m) || nodeRejectText(m) || m; }
-function prettyErr(e, spend){
+function plainErr(e){ const m=(e?.message??String(e)); return errDetails.note(balanceShortText(m) || nodeRejectText(m) || inputText(m) || m, e); }
+// The words for an error, wherever one is shown. What the code said stays behind them, under
+// "Technical details" (error-details.js). Every message is listed in docs/MESSAGES.md.
+const errDetails = createErrorDetails({ version: ()=>pageVersion() });
+errDetails.install(document);
+function prettyErr(e, spend){ return errDetails.note(prettyErrWords(e, spend), e); }
+function prettyErrWords(e, spend){
   const m=(e?.message??String(e));
   { const short=balanceShortText(m, spend); if(short) return short; }
   { const lim=lnLimitRefusal(m, lnLimitReference(seqlnPaymentLimits())); if(lim) return lim; }   // over the device's daily Lightning limit
@@ -10312,6 +10324,9 @@ function prettyErr(e, spend){
     return 'Your hosted Lightning node did not complete that request, so nothing was created. It may still be starting up — try again shortly, or with a smaller amount.';
   if(/lightning-rpc|connection refused|ECONNREFUSED/i.test(m))
     return 'Your Lightning node is not reachable right now, so nothing was sent. Reopen the wallet to reconnect it, then try again.';
+  { const typed=inputText(m); if(typed) return typed; }
+  // An offer that others took, replaced or are taking (trade-refusal.js).
+  { const r=/peer failed|active_amount|lift in progress/i.test(m) && tradeRefusal(m); if(r) return r.text+' Nothing was spent.'; }
   // A maker that refuses says why in plain words of its own (seqdex SealSwapFail).
   { const r=/maker refused: (the maker cannot fund this lift right now|the request does not match the offer|the maker could not co-sign this lift)/.exec(m);
     if(r) return 'The other side declined: '+r[1]+'. This wallet signed nothing, so nothing was traded.'; }
@@ -12530,6 +12545,8 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
     btn.textContent='Preparing…';
     await new Promise(r=>setTimeout(r,16));   // one frame, so 'Preparing…' is painted before the build runs
     const rows=collectRows();
+    // Before the address is read by anything: whose network it is on, in words.
+    for(const r of rows) if(!isOampAsset(r.asset)){ const problem = addressProblem(r.addr); if(problem) throw new Error(problem); }
     // A payment name (lnaddr.js): one of SEQ_LNADDR_DOMAIN is paid at the receive code its wallet
     // gives now, any asset; another service's is paid in BTC at the invoice it makes for the amount.
     // The store is this wallet's, taken before the lookups, and goes only to the review they open.
@@ -12582,7 +12599,7 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       });
       return;
     }
-    for(const r of rows){ const p=recipientProblem(r.addr, r.asset); if(p) throw new Error(p); }
+    for(const r of rows){ const p=recipientProblem(r.addr, r.asset); if(p) throw new Error(p); if(!r.amtS) throw new Error(INPUT_WORDS.noAmount); }
     if(rows.some(r=>isConfidentialAddress(r.addr))){
       const sup = rows.find(r=>assetSupervised(r.asset));
       if(sup) throw new Error(DEFAULT_WORDS.supervisedConfidential(assetMeta(sup.asset).ticker));
@@ -12655,6 +12672,7 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       }
       const outputs=rows.map(r=>{ const amount=parseAtoms(r.amtS, 8);
         if(amount<=0n) throw new Error('amount must be greater than zero');
+        const least=btcDustOf(r.addr); if(amount<least) throw new Error(INPUT_WORDS.dust(fmtAtoms(least, 8)));
         return {address:r.addr, amount}; });
       await btcReviewBroadcast(outputs, reset, sendFee ? sendFee.perKvb/1000 : 0, byAddressNote(true), nameHold);
     } else {

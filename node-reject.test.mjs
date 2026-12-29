@@ -61,7 +61,7 @@ test('a message without a reject code is left to the caller', () => {
 test('the page asks here before anything else', () => {
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   assert.match(html, /import \{ nodeRejectText, shortfallText \} from '\.\/node-reject\.js';/);
-  const body = html.slice(html.indexOf('function prettyErr(e, spend){'));
+  const body = html.slice(html.indexOf('function prettyErrWords(e, spend){'));
   const first = body.indexOf('nodeRejectText(m)'), other = body.indexOf('if(/');
   assert.ok(first > 0 && first < other, 'prettyErr must consult nodeRejectText before its own rules');
 });

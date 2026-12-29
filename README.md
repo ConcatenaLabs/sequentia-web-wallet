@@ -276,6 +276,8 @@ Sequentia wallet:
 - **Developer mode**: Leaves as a rail you can choose, and the developer tools (the Leaves and
   Contracts tabs).
 
+Every message the wallet shows, when and why, is in [docs/MESSAGES.md](docs/MESSAGES.md), which every change to one keeps
+up to date ([AGENTS.md](AGENTS.md)).
 User mode's words, and what it never shows, are in [docs/DEFAULT_MODE.md](docs/DEFAULT_MODE.md),
 the same for every Concatena wallet. The headline total counts every rail of every asset
 (on-chain, Lightning and leaves) and the staked tSEQ in the reference currency, in both modes,

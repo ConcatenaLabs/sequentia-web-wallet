@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.environ["PAYLOCK_SEQDEX_TEST"])
 import paylock_seqdex  # noqa: E402
-from paylock_seqdex import COIN, PayLockSeqdex  # noqa: E402
+from paylock_seqdex import COIN, PAYLOCK, PayLockSeqdex  # noqa: E402
 from test_framework.util import get_auth_cookie, rpc_port  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
