@@ -7,10 +7,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeLnaddr, OFFLINE } from './lnaddr.mjs';
-import { readStoreNames, sqlitePathOf, sqliteAvailable } from './lnaddr-store.mjs';
+import { makeLnaddr, OFFLINE, NEW_DAY_BUSY, MIN_ENV_IDLE_NAME_S, parseLnaddrEnv, bucket, regLimiter, clientIp, clientSource, clientNet } from './lnaddr.mjs';
+import { openNameStore, readStoreNames, sqlitePathOf, sqliteAvailable } from './lnaddr-store.mjs';
 import { nameKey, signedDigest, signWith, mountLnAddress, resolveLnAddress, commitNamePin, metadataHash, lnurlMetadata } from '../../lnaddr.js';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { schnorr } from '../../btc.js';
+import { forbiddenIn } from '../../user-trade.js';
 import { decodeBolt11 } from '../../bolt11.js';
 import { buildPayCode, readPayCode } from '../../pay-code.js';
 
@@ -1014,4 +1017,463 @@ test('stop() halts an in-flight ensure retry loop immediately so a failed test e
     await new Promise((ok) => setTimeout(ok, 120));
     assert.equal(calls, after, 'no further retries after stop()');
   } finally { w.stop(); await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+function fastKey (seed) {
+  const priv = createHash('sha256').update(`lnaddr-test-key:${seed}`).digest();
+  return { priv, pub: Buffer.from(schnorr.getPublicKey(priv)).toString('hex') };
+}
+const postFullFrom = async (url, body, headers = {}) => {
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  return { status: r.status, retryAfter: r.headers.get('retry-after'), body: await r.json() };
+};
+
+test('#505: per-source daily registration limit returns 429 + Retry-After, isolates distinct source IPs, resets after window rollover, and never blocks same-key re-registration', async () => {
+  assert.deepEqual(forbiddenIn(NEW_DAY_BUSY), []);
+  let clock = 1_900_000_000_000;
+  const nowS = () => Math.floor(clock / 1000);
+  const s = await serveAt({ cfg: { now: () => clock, regPerDay: 2, regDayMs: 86_400_000, newBurst: 10, newEveryMs: 60_000 } });
+  const k0 = fastKey(0), k1 = fastKey(1), k2 = fastKey(2), k3 = fastKey(3), k4 = fastKey(4), k5 = fastKey(5), k6 = fastKey(6);
+  const srcA = { 'x-forwarded-for': '203.0.113.7' };
+  const srcASameNet = { 'x-forwarded-for': '203.0.113.8' };
+  const srcAMappedV6 = { 'x-forwarded-for': '::ffff:203.0.113.7' };
+  const srcB = { 'x-forwarded-for': '198.51.100.42' };
+  const v6A1 = { 'x-forwarded-for': '2001:db8:1:2::1' };
+  const v6A2 = { 'x-forwarded-for': '2001:db8:1:2::99' };
+  const v6B = { 'x-forwarded-for': '2001:db8:1:3::1' };
+  try {
+    // Invalid, unsigned, and conflicting requests must not consume daily quota or allocate map entries.
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, { name: 'ab', pubkey: k0.pub, ts: nowS(), sig: '0'.repeat(128) }, srcA)).status, 400);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, { name: 'badclock', pubkey: k0.pub, ts: nowS() - 3600, sig: '0'.repeat(128) }, srcA)).status, 400);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, { ...reg(k0, 'forged', nowS()), sig: '1'.repeat(128) }, srcA)).status, 403);
+    assert.equal(s.svc.__test__.regTake.size(), 0, 'failed requests allocate no registration rate-limit entry');
+
+    // First two registrations from 203.0.113.7 succeed (staggered 10 min apart).
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k0, 'alpha0', nowS()), srcA)).status, 200);
+    clock += 10 * 60_000;
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k1, 'alpha1', nowS()), srcA)).status, 200);
+
+    // Third new registration from 203.0.113.7 hits daily limit with 429 + Retry-After, even after network burst refills.
+    clock += 20 * 60_000;
+    const blocked = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k2, 'alpha2', nowS()), srcA);
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.body.ok, false);
+    assert.equal(blocked.body.code, 'busy');
+    assert.equal(blocked.body.error, NEW_DAY_BUSY);
+    const expectedRetryS = Math.ceil((86_400_000 - 30 * 60_000) / 1000);
+    assert.equal(blocked.retryAfter, String(expectedRetryS));
+    assert.equal(blocked.body.retry_after, expectedRetryS);
+
+    // IPv4-mapped IPv6 for the same IPv4 address shares the exact same daily quota.
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k2, 'alpha2', nowS()), srcAMappedV6)).status, 429);
+
+    // Rotating to a new name with an already-registered key is still a new name and is blocked at the daily cap.
+    const rotate = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k0, 'alpha0-new', nowS()), srcA);
+    assert.equal(rotate.status, 429);
+
+    // Same-key idempotent re-registration / renewal of the SAME name is NOT blocked by the daily cap.
+    const renew = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k0, 'alpha0', nowS()), srcA);
+    assert.equal(renew.status, 200);
+    assert.equal(renew.body.name, 'alpha0');
+
+    // Different source IPs are not blocked (both on the same /24 and on another network).
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k2, 'neighbor', nowS()), srcASameNet)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k3, 'other0', nowS()), srcB)).status, 200);
+
+    // IPv6 addresses in the same /64 share a source quota; a distinct /64 is independent.
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k4, 'v6name0', nowS()), v6A1)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k5, 'v6name1', nowS()), v6A2)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k6, 'v6name2', nowS()), v6A1)).status, 429);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(k6, 'v6name2', nowS()), v6B)).status, 200);
+
+    // Advance just past the first registration's 24h expiry (currently at +30m, need +23h30m + 1s):
+    // exactly one slot frees up, then the second slot remains until +10m later.
+    clock += (86_400_000 - 30 * 60_000) + 1_000;
+    const afterRollover = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(fastKey(20), 'alpha3', nowS()), srcA);
+    assert.equal(afterRollover.status, 200);
+    const blockedAgain = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(fastKey(21), 'alpha4', nowS()), srcA);
+    assert.equal(blockedAgain.status, 429);
+    assert.equal(Number(blockedAgain.retryAfter), 10 * 60 - 1);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('#505: spoofed X-Forwarded-For is ignored unless socket peer is a configured trusted proxy', async () => {
+  // Direct unit verification across socket peers and trustProxy modes.
+  const mkReq = (remoteAddress, xff) => ({
+    socket: { remoteAddress },
+    headers: xff !== undefined ? { 'x-forwarded-for': xff } : {},
+  });
+  // Default ('loopback'): non-loopback socket ignores spoofed X-Forwarded-For completely.
+  assert.equal(clientIp(mkReq('203.0.113.42', '198.51.100.1')), '203.0.113.42');
+  assert.equal(clientSource(mkReq('203.0.113.42', '198.51.100.1')), '203.0.113.42');
+  assert.equal(clientNet(mkReq('203.0.113.42', '198.51.100.1')), '203.0.113.0/24');
+  assert.equal(clientSource(mkReq('2001:db8:9:8::7', '198.51.100.1')), '2001:db8:9:8::/64');
+
+  // Loopback trusts only the rightmost untrusted hop; forged leading entries and malformed tails are ignored.
+  assert.equal(clientIp(mkReq('::FFFF:127.0.0.1', '198.51.100.1, 203.0.113.9')), '203.0.113.9');
+  assert.equal(clientIp(mkReq('127.0.0.1', 'not-an-ip')), '127.0.0.1');
+
+  // Explicit trusted proxy list: only listed proxy peers may forward, and chained trusted proxies peel right-to-left.
+  const proxies = ['127.0.0.1', '10.0.0.1'];
+  assert.equal(clientIp(mkReq('127.0.0.1', '1.2.3.4, 203.0.113.55, 10.0.0.1'), proxies), '203.0.113.55');
+  assert.equal(clientIp(mkReq('198.51.100.99', '203.0.113.55, 10.0.0.1'), proxies), '198.51.100.99');
+  assert.equal(clientIp(mkReq('127.0.0.1', '203.0.113.55'), false), '127.0.0.1');
+
+  // End-to-end HTTP verification: when the socket peer (127.0.0.1) is NOT in trustProxy, rotating
+  // spoofed X-Forwarded-For values on every request cannot bypass the per-source daily limit.
+  const s = await serveAt({ cfg: { trustProxy: ['10.0.0.1'], regPerDay: 2, newBurst: 10 } });
+  try {
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(fastKey(101), 'spoof1'), { 'x-forwarded-for': '198.51.100.1' })).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(fastKey(102), 'spoof2'), { 'x-forwarded-for': '198.51.100.2' })).status, 200);
+    const r = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(fastKey(103), 'spoof3'), { 'x-forwarded-for': '203.0.113.99' });
+    assert.equal(r.status, 429, 'spoofed X-Forwarded-For from untrusted peer does not evade per-source limit');
+    assert.ok(Number(r.retryAfter) >= 1);
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('#505: rate-limit tables prune expired entries and bound memory under many distinct source IPs', () => {
+  let clock = 1_900_000_000_000;
+  const lim = regLimiter({ limit: 3, windowMs: 60_000, now: () => clock, max: 50 });
+  const bkt = bucket({ burst: 3, everyMs: 20_000, now: () => clock, max: 50 });
+
+  // Preflight checks across 5,000 distinct IPs must not allocate entries.
+  for (let i = 0; i < 5_000; i++) {
+    const ip = `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
+    assert.equal(lim.check(ip).ok, true);
+    assert.equal(bkt.check(ip), true);
+  }
+  assert.equal(lim.size(), 0);
+  assert.equal(bkt.size(), 0);
+
+  // Active flood from 2,000 distinct source IPs never exceeds max (50).
+  for (let i = 0; i < 2_000; i++) {
+    const ip = `172.16.${(i >> 8) & 255}.${i & 255}`;
+    assert.equal(lim.take(ip).ok, true);
+    assert.equal(bkt(ip), true);
+    assert.ok(lim.size() <= 50, `regLimiter bounded at 50 (got ${lim.size()})`);
+    assert.ok(bkt.size() <= 50, `bucket bounded at 50 (got ${bkt.size()})`);
+  }
+  assert.equal(lim.size(), 50);
+  assert.equal(bkt.size(), 50);
+
+  // Once the window rolls over, expired entries are pruned automatically on next access.
+  clock += 61_000;
+  assert.equal(lim.check('192.0.2.1').ok, true);
+  assert.equal(lim.size(), 0, 'all expired registration rate-limit entries pruned');
+  assert.equal(bkt.check('192.0.2.1'), true);
+  assert.equal(bkt.size(), 0, 'all refilled token-bucket entries pruned');
+});
+
+test('#505: stale inactive names expire and free both the name and maxNames slot while active waiting wallets keep theirs', async () => {
+  let clock = 1_900_000_000_000;
+  const nowS = () => Math.floor(clock / 1000);
+  const ttlS = 120;
+  const cfg = { now: () => clock, idleNameS: ttlS, maxNames: 2, pruneEveryMs: 0, holdMs: 20, regPerDay: 50, newBurst: 50 };
+  let s = await serveAt({ cfg });
+  const dir = s.dir;
+  const activeKey = fastKey(201), staleKey = fastKey(202), tombKey = fastKey(203), claimerKey = fastKey(204), extraKey = fastKey(205);
+  try {
+    // Register and explicitly release a tombstoned name first (takes no maxNames slot, stays protected).
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(tombKey, 'retired', nowS()))).status, 200);
+    assert.equal((await post(`${s.base}/lnaddr/-/release`, rel(tombKey, 'retired', nowS()))).status, 200);
+
+    // Fill maxNames = 2 with `active` and `abandoned`.
+    const t0 = nowS();
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(activeKey, 'active', t0))).status, 200);
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(staleKey, 'abandoned', t0))).status, 200);
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(extraKey, 'overflow', t0))).status, 503);
+
+    // At +80s (< 120s TTL), `active`'s wallet polls /wait (refreshing its seen timestamp) while `abandoned` stays silent.
+    clock += 80_000;
+    const w = await post(`${s.base}/lnaddr/-/wait`, {
+      name: 'active', ts: nowS(), min_sat: 1, max_sat: 1000,
+      sig: signWith(activeKey.priv, signedDigest('wait', DOMAIN, 'active', nowS(), 1, 1000)),
+    });
+    assert.equal(w.status, 200);
+
+    // Restart the service to prove persisted `seen` survives across restarts.
+    await s.close();
+    s = await serveAt({ dir, cfg });
+
+    // Advance another 60s (total +140s from registration: `abandoned` is 140s idle >= 120s TTL;
+    // `active` waited 60s ago < 120s TTL).
+    clock += 60_000;
+
+    // `active` remains protected: another key gets 409, and /mine still returns `active`.
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(claimerKey, 'active', nowS()))).status, 409);
+    assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${activeKey.pub}`)).body.name, 'active');
+
+    // Explicitly released tombstone `retired` also remains protected against takeover.
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(claimerKey, 'retired', nowS()))).status, 409);
+
+    // Even before any lookup of `abandoned`, registering a brand-new name `freshslot` at maxNames = 2
+    // reaps expired `abandoned` and succeeds instead of returning 503 full.
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(extraKey, 'freshslot', nowS()))).status, 200);
+    assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${staleKey.pub}`)).body.name, null);
+    assert.equal((await get(`${s.base}/lnaddr/abandoned`)).status, 404);
+
+    // Now let `freshslot` also go stale past TTL, and verify another key can claim the expired name directly
+    // with a fresh `registered_at` timestamp.
+    clock += (ttlS + 10) * 1000;
+    // Keep `active` alive via idempotent same-key re-registration.
+    assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(activeKey, 'active', nowS()))).status, 200);
+
+    const claimTs = nowS();
+    const claimed = await post(`${s.base}/lnaddr/-/register`, reg(claimerKey, 'freshslot', claimTs));
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.body.address, `freshslot@${DOMAIN}`);
+    assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${claimerKey.pub}`)).body.name, 'freshslot');
+    assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${extraKey.pub}`)).body.name, null);
+
+    const signed = signCode(claimerKey.priv, DOMAIN, 'freshslot', buildPayCode({ address: ADDRESS }));
+    assert.equal((await post(`${s.base}/lnaddr/-/stock`, stockMsg(claimerKey, 'freshslot', [signed], [], claimTs))).status, 200);
+    const lookup = await get(`${s.base}/lnaddr/freshslot`);
+    assert.equal(lookup.status, 200);
+    assert.equal(lookup.body.pubkey, claimerKey.pub);
+    assert.equal(lookup.body.registered_at, claimTs);
+  } finally { await s.close().catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#505: legacy persisted records without seen/lastSeenAt get a fallback timestamp on startup instead of being wiped on upgrade', async () => {
+  let clock = 1_900_000_000_000;
+  const nowS = () => Math.floor(clock / 1000);
+  const ttlS = 300;
+  const legacyKey = fastKey(301), sqlLegacyKey = fastKey(302), takerKey = fastKey(303);
+
+  // 1. Legacy JSON store (both SQLite-import path and JSON-only fallback path) with ancient `at` and no `seen`.
+  for (const useSqlite of [true, false]) {
+    if (useSqlite && !sqliteAvailable()) continue;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lnaddr-legacy-'));
+    const file = path.join(dir, 'lnaddr-names.json');
+    fs.writeFileSync(file, JSON.stringify({
+      names: { legacyjson: { pubkey: legacyKey.pub, at: 1_700_000_000 } },
+    }), { mode: 0o600 });
+    if (!useSqlite) {
+      const st = openNameStore({ storePath: file, sqlite: null, now: () => clock, flushMs: 10 });
+      assert.equal(st.get('legacyjson').seen, nowS(), 'JSON fallback seeds missing seen with current startup time');
+      st.close();
+    }
+    const s = await serveAt({ dir, cfg: { now: () => clock, idleNameS: ttlS, pruneEveryMs: 0 } });
+    try {
+      s.svc.__test__.pruneAll();
+      assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${legacyKey.pub}`)).body.name, 'legacyjson', 'legacy JSON record survives upgrade');
+      assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(takerKey, 'legacyjson', nowS()))).status, 409);
+
+      // Halfway through TTL from upgrade: still alive.
+      clock += 150_000;
+      assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${legacyKey.pub}`)).body.name, 'legacyjson');
+
+      // Past full TTL from upgrade without renewal: expires cleanly and can be claimed.
+      clock += 160_000;
+      assert.equal((await post(`${s.base}/lnaddr/-/register`, reg(takerKey, 'legacyjson', nowS()))).status, 200);
+    } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+
+  // 2. Existing SQLite store rows with missing or corrupt/non-positive `seen` (`null`, `0`, `-5`, `"corrupt"`).
+  if (sqliteAvailable()) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lnaddr-sql-legacy-'));
+    const file = path.join(dir, 'lnaddr-names.json');
+    openNameStore({ storePath: file, now: () => clock }).close();
+    const lib = createRequire(import.meta.url)('node:sqlite');
+    const db = new lib.DatabaseSync(sqlitePathOf(file));
+    const ins = db.prepare('INSERT INTO names (name, pubkey, rec, seen, stocked, live) VALUES (?, ?, ?, ?, 0, 1)');
+    ins.run('legacysql', sqlLegacyKey.pub, JSON.stringify({ pubkey: sqlLegacyKey.pub, at: 1_700_000_000 }), 1_700_000_000);
+    const kZero = fastKey(304), kNeg = fastKey(305), kNan = fastKey(306);
+    ins.run('seenzero', kZero.pub, JSON.stringify({ pubkey: kZero.pub, at: 1_700_000_000, seen: 0 }), 0);
+    ins.run('seenneg', kNeg.pub, JSON.stringify({ pubkey: kNeg.pub, at: 1_700_000_000, seen: -5 }), -5);
+    ins.run('seennan', kNan.pub, JSON.stringify({ pubkey: kNan.pub, at: 1_700_000_000, seen: 'corrupt' }), 0);
+    db.close();
+
+    const s = await serveAt({ dir, cfg: { now: () => clock, idleNameS: ttlS, pruneEveryMs: 0 } });
+    try {
+      s.svc.__test__.pruneAll();
+      for (const [nm, k] of [['legacysql', sqlLegacyKey], ['seenzero', kZero], ['seenneg', kNeg], ['seennan', kNan]]) {
+        assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${k.pub}`)).body.name, nm, `${nm} survives restart`);
+        assert.equal(s.svc.store.get(nm).seen, nowS(), `${nm} repaired to current startup time`);
+      }
+    } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('#505: returning owner authenticated wait, signed /mine, register, or stock renews an expired-but-unclaimed name without spending daily quota, and locked lookup returns 404 safely', async () => {
+  let clock = 1_900_000_000_000;
+  const nowS = () => Math.floor(clock / 1000);
+  const ttlS = 120;
+  const s = await serveAt({ cfg: { now: () => clock, idleNameS: ttlS, regPerDay: 2, newBurst: 10, pruneEveryMs: 0, holdMs: 15 } });
+  const ownerA = fastKey(401), ownerB = fastKey(402), filler1 = fastKey(403), filler2 = fastKey(404), stranger = fastKey(405), lockedOwner = fastKey(406);
+  const home = { 'x-forwarded-for': '203.0.113.77' };
+  const otherIp = { 'x-forwarded-for': '198.51.100.88' };
+  try {
+    // Register `owner-wait` and `owner-mine` from another IP, plus `lockedname`.
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(ownerA, 'owner-wait', nowS()), otherIp)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(ownerB, 'owner-mine', nowS()), otherIp)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(lockedOwner, 'lockedname', nowS()), { 'x-forwarded-for': '192.0.2.99' })).status, 200);
+
+    // Advance past idleNameS (150s > 120s) without periodic prune running yet.
+    clock += 150_000;
+
+    // Exhaust `home`'s daily new-name registration cap (regPerDay = 2) completely.
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(filler1, 'filler1', nowS()), home)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(filler2, 'filler2', nowS()), home)).status, 200);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(stranger, 'filler3', nowS()), home)).status, 429);
+
+    // Forged signatures on `wait`, `/mine`, and `register` for expired names return 403 and neither reap nor renew.
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/wait`, {
+      name: 'owner-wait', ts: nowS(), min_sat: 1, max_sat: 100, sig: '1'.repeat(128),
+    }, home)).status, 403);
+    assert.equal((await fetch(`${s.base}/lnaddr/-/mine?pubkey=${ownerB.pub}&ts=${nowS()}&sig=${'1'.repeat(128)}`, { headers: home })).status, 403);
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, {
+      name: 'owner-wait', pubkey: ownerA.pub, ts: nowS(), sig: '1'.repeat(128),
+    }, home)).status, 403);
+
+    // 1. Returning ownerA sends signed `/wait` from the rate-limited IP: verifies signature first, renews `seen`, and keeps `owner-wait`!
+    const wRes = await postFullFrom(`${s.base}/lnaddr/-/wait`, {
+      name: 'owner-wait', ts: nowS(), min_sat: 1, max_sat: 1000,
+      sig: signWith(ownerA.priv, signedDigest('wait', DOMAIN, 'owner-wait', nowS(), 1, 1000)),
+    }, home);
+    assert.equal(wRes.status, 200);
+    assert.equal(s.svc.store.get('owner-wait').seen, nowS());
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(stranger, 'owner-wait', nowS()), otherIp)).status, 409);
+
+    // 2. Returning ownerB sends signed `/mine` from the rate-limited IP: verifies signature first, renews `seen`, and keeps `owner-mine`!
+    const mRes = await fetch(`${s.base}/lnaddr/-/mine?${signedMine(ownerB, nowS())}`, { headers: home });
+    assert.equal(mRes.status, 200);
+    assert.equal((await mRes.json()).name, 'owner-mine');
+    assert.equal(s.svc.store.get('owner-mine').seen, nowS());
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(stranger, 'owner-mine', nowS()), otherIp)).status, 409);
+
+    // 3. Let both expire again (+150s, still inside the same 24h daily window so `home` is still at 429 daily cap);
+    // verify returning ownerA renews via same-key `/register` (bypassing daily cap) and ownerB renews via `/stock`.
+    clock += 150_000;
+    assert.equal((await postFullFrom(`${s.base}/lnaddr/-/register`, reg(stranger, 'blockednew', nowS()), home)).status, 429);
+
+    const regRenew = await postFullFrom(`${s.base}/lnaddr/-/register`, reg(ownerA, 'owner-wait', nowS()), home);
+    assert.equal(regRenew.status, 200);
+    assert.equal(s.svc.store.get('owner-wait').seen, nowS());
+
+    const stockRenew = await postFullFrom(`${s.base}/lnaddr/-/stock`, stockMsg(ownerB, 'owner-mine', [], [], nowS()), home);
+    assert.equal(stockRenew.status, 200);
+    assert.equal(s.svc.store.get('owner-mine').seen, nowS());
+
+    // Signed `/mine` before expiry also refreshes `seen` (not only once already expired).
+    clock += 45_000;
+    const preExpiryMine = await fetch(`${s.base}/lnaddr/-/mine?${signedMine(ownerB, nowS())}`, { headers: home });
+    assert.equal(preExpiryMine.status, 200);
+    assert.equal(s.svc.store.get('owner-mine').seen, nowS());
+
+    // 4. Unauthenticated lookup on expired `lockedname` while SQLite holds a transient write lock answers 404 (never 500).
+    if (sqliteAvailable()) {
+      const file = path.join(s.dir, 'lnaddr-names.json');
+      const lib = createRequire(import.meta.url)('node:sqlite');
+      const db = new lib.DatabaseSync(sqlitePathOf(file));
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        assert.equal((await get(`${s.base}/lnaddr/lockedname`)).status, 404);
+        assert.equal((await get(`${s.base}/.well-known/lnurlp/lockedname`)).status, 404);
+        assert.equal((await get(`${s.base}/lnaddr/-/mine?pubkey=${lockedOwner.pub}`)).body.name, null);
+      } finally {
+        try { db.exec('ROLLBACK'); } catch {}
+        db.close();
+      }
+    }
+  } finally { await s.close(); fs.rmSync(s.dir, { recursive: true, force: true }); }
+});
+
+test('#505: parseLnaddrEnv enforces LNADDR_IDLE_NAME_S floor, trims whitespace, normalizes case, and warns on invalid proxy/numeric values', () => {
+  const logs = [];
+  const log = (...a) => logs.push(a.join(' '));
+
+  // Whitespace-only values fall back cleanly to defaults (never parsed as 0).
+  assert.deepEqual(parseLnaddrEnv({
+    LNADDR_MIN_SAT: '   ',
+    LNADDR_MAX_SAT: ' \t ',
+    LNADDR_MAX_NAMES: '  ',
+    LNADDR_REG_PER_DAY: ' ',
+    LNADDR_REG_DAY_MS: '   ',
+    LNADDR_IDLE_NAME_S: '  ',
+    LNADDR_TRUST_PROXY: '   ',
+  }, { log }), {});
+  assert.equal(logs.length, 0);
+
+  // Days-vs-seconds typo like LNADDR_IDLE_NAME_S=180 is ignored with a warning so the 180-day default stays intact.
+  const subFloor = parseLnaddrEnv({ LNADDR_IDLE_NAME_S: ' 180 ' }, { log });
+  assert.equal(subFloor.idleNameS, undefined);
+  assert.equal(MIN_ENV_IDLE_NAME_S, 86400);
+  assert.match(logs.pop(), /ignoring LNADDR_IDLE_NAME_S=180 below safe floor 86400s; using default/);
+
+  // Explicit 0 disables expiry; values >= 86400 pass through; negative/NaN warn and fall back.
+  assert.equal(parseLnaddrEnv({ LNADDR_IDLE_NAME_S: ' 0 ' }, { log }).idleNameS, 0);
+  assert.equal(parseLnaddrEnv({ LNADDR_IDLE_NAME_S: ' 2592000 ' }, { log }).idleNameS, 2_592_000);
+  assert.equal(parseLnaddrEnv({ LNADDR_IDLE_NAME_S: '-10' }, { log }).idleNameS, undefined);
+  assert.match(logs.pop(), /ignoring invalid LNADDR_IDLE_NAME_S/);
+
+  // LNADDR_REG_DAY_MS rejects < 1 (including fractional 0.5); LNADDR_REG_PER_DAY and LNADDR_MAX_NAMES accept 0 and reject negative/float.
+  assert.equal(parseLnaddrEnv({ LNADDR_REG_DAY_MS: '0' }, { log }).regDayMs, undefined);
+  assert.match(logs.pop(), /ignoring invalid LNADDR_REG_DAY_MS/);
+  assert.equal(parseLnaddrEnv({ LNADDR_REG_DAY_MS: '0.5' }, { log }).regDayMs, undefined);
+  assert.match(logs.pop(), /ignoring invalid LNADDR_REG_DAY_MS/);
+  assert.equal(parseLnaddrEnv({ LNADDR_REG_DAY_MS: '-500' }, { log }).regDayMs, undefined);
+  assert.match(logs.pop(), /ignoring invalid LNADDR_REG_DAY_MS/);
+  assert.deepEqual(parseLnaddrEnv({ LNADDR_REG_PER_DAY: ' 0 ', LNADDR_MAX_NAMES: ' 0 ' }, { log }), { regPerDay: 0, maxNames: 0 });
+  assert.equal(parseLnaddrEnv({ LNADDR_REG_PER_DAY: '2.5' }, { log }).regPerDay, undefined);
+  assert.match(logs.pop(), /ignoring invalid LNADDR_REG_PER_DAY/);
+
+  // LNADDR_TRUST_PROXY handles case/whitespace and warns on unparseable custom entries (failing closed if none parse).
+  assert.equal(parseLnaddrEnv({ LNADDR_TRUST_PROXY: ' TRUE ' }, { log }).trustProxy, 'loopback');
+  assert.equal(parseLnaddrEnv({ LNADDR_TRUST_PROXY: ' LoopBack ' }, { log }).trustProxy, 'loopback');
+  assert.equal(parseLnaddrEnv({ LNADDR_TRUST_PROXY: ' FALSE ' }, { log }).trustProxy, false);
+  assert.equal(parseLnaddrEnv({ LNADDR_TRUST_PROXY: ' 0 ' }, { log }).trustProxy, false);
+
+  const mixed = parseLnaddrEnv({ LNADDR_TRUST_PROXY: ' 10.0.0.1 , not-an-ip , ::ffff:192.0.2.5 ' }, { log });
+  assert.deepEqual(mixed.trustProxy, ['10.0.0.1', '192.0.2.5']);
+  assert.match(logs.pop(), /ignoring invalid LNADDR_TRUST_PROXY entry "not-an-ip"/);
+
+  const allBad = parseLnaddrEnv({ LNADDR_TRUST_PROXY: 'bad-host, 999.999.999.999' }, { log });
+  assert.equal(allBad.trustProxy, false, 'fails closed when every custom proxy entry is invalid');
+  assert.match(logs.join('\n'), /has no valid entries; disabling forwarded header trust/);
+});
+
+test('#505: startup idle-name prune waits 2 * onlineMs so reconnecting wallets mark themselves online before any sweep', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lnaddr-startup-grace-'));
+  const file = path.join(dir, 'lnaddr-names.json');
+  const reconnectKey = fastKey(501), goneKey = fastKey(502);
+  const staleSeen = ts() - 300;
+  const st = openNameStore({ storePath: file });
+  const stockCode = signCode(reconnectKey.priv, DOMAIN, 'stock0', buildPayCode({ address: ADDRESS }));
+  const oldStockSeen = ts() - 100 * 86400;
+  // Seed multiple batches of idle stock so boot stock pruning is still active when startupPruner fires.
+  for (let i = 0; i < 8; i++) {
+    st.put(`stocked${i}`, { pubkey: fastKey(600 + i).pub, at: ts(), seen: ts(), stock: [{ ...stockCode, until: null }] });
+  }
+  for (let i = 0; i < 8; i++) {
+    st.put(`oldstock${i}`, { pubkey: fastKey(700 + i).pub, at: oldStockSeen, seen: ts() - 30, stock: [{ ...stockCode, until: null }] });
+  }
+  st.put('reconnecting', { pubkey: reconnectKey.pub, at: staleSeen, seen: staleSeen });
+  st.put('gonewallet', { pubkey: goneKey.pub, at: staleSeen, seen: staleSeen });
+  st.close();
+
+  // onlineMs = 50 -> default startupPruneDelayMs = 2 * 50 = 100 ms; pruneBatch = 2 & pruneGapMs = 35
+  // keeps initial stock check multi-tick so startupPruner queues cleanly if pruning is mid-flight.
+  const s = await serveAt({ dir, cfg: { onlineMs: 50, holdMs: 20, idleNameS: 60, idleStockS: 10, pruneBatch: 2, pruneGapMs: 35, pruneEveryMs: 0 } });
+  try {
+    // After initial setTimeout(0) tick (20 ms < 100 ms grace window), neither name has been pruned yet.
+    await new Promise((ok) => setTimeout(ok, 20));
+    assert.ok(s.svc.store.get('reconnecting'), 'reconnecting name preserved during startup grace window');
+    assert.ok(s.svc.store.get('gonewallet'), 'idle-name sweep has not run before 2 * onlineMs');
+
+    // Reconnecting wallet re-enters `/wait` during the grace window and refreshes its state.
+    const tNow = ts();
+    const w = await post(`${s.base}/lnaddr/-/wait`, {
+      name: 'reconnecting', ts: tNow, min_sat: 1, max_sat: 1000,
+      sig: signWith(reconnectKey.priv, signedDigest('wait', DOMAIN, 'reconnecting', tNow, 1, 1000)),
+    });
+    assert.equal(w.status, 200);
+
+    // Once the 2 * onlineMs startup delay elapses (even while boot stock pruning was mid-flight),
+    // the queued sweep runs promptly without waiting 6h: `gonewallet` is reaped while `reconnecting` stays live.
+    const t0 = Date.now();
+    while (s.svc.store.get('gonewallet') && Date.now() - t0 < 2_000) await new Promise((ok) => setTimeout(ok, 20));
+    assert.equal(s.svc.store.get('gonewallet'), null, 'offline stale name reaped after startup grace window');
+    assert.equal(s.svc.store.get('reconnecting')?.pubkey, reconnectKey.pub, 'reconnected wallet kept its name');
+  } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -533,8 +533,9 @@ test('idle stock: dropped a batch at a time, the service answering between batch
   const dir = tmp(), file = path.join(dir, 'lnaddr-names.json');
   const st = openNameStore({ storePath: file });
   const code = signCode(KEYS.a.priv, DOMAIN, 'n0', buildPayCode({ address: ADDRESS }));
-  for (let i = 0; i < 1_200; i++) st.put('n' + i, { pubkey: i.toString(16).padStart(64, '0'), at: 1, seen: 1, stock: [{ ...code, until: null }], served: ['x'] });
-  assert.equal(st.dropIdleStock(1_000, 500), 500, 'one batch');
+  const seen = ts() - 100 * 86400;
+  for (let i = 0; i < 1_200; i++) st.put('n' + i, { pubkey: i.toString(16).padStart(64, '0'), at: seen, seen, stock: [{ ...code, until: null }], served: ['x'] });
+  assert.equal(st.dropIdleStock(ts() - 90 * 86400, 500), 500, 'one batch');
   st.close();
   const logs = [];
   const s = await serve(file, { pruneBatch: 300, pruneGapMs: 20, pruneEveryMs: 0, log: (...a) => logs.push(a.join(' ')) });
@@ -548,8 +549,29 @@ test('idle stock: dropped a batch at a time, the service answering between batch
     while (Object.values(readStoreNames(file)).some((r) => r.stock) && Date.now() - t0 < 5_000) await new Promise((ok) => setTimeout(ok, 20));
     const after = readStoreNames(file);
     assert.equal(Object.values(after).filter((r) => r.stock || r.served).length, 0);
-    assert.equal(Object.keys(after).length, 1_200, 'every name kept');
+    assert.equal(Object.keys(after).length, 1_200, 'every name kept while under idleNameS');
     assert.match(logs.join('\n'), /dropped the stock of 700 names idle for 90 days/);
+  } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('stale inactive names past idleNameS: released a batch at a time, freeing names and capacity while keeping tombstones', SQLITE, async () => {
+  const dir = tmp(), file = path.join(dir, 'lnaddr-names.json');
+  const st = openNameStore({ storePath: file });
+  const stale = ts() - 200 * 86400, fresh = ts() - 30 * 86400;
+  for (let i = 0; i < 650; i++) st.put('stale' + i, { pubkey: (i + 1).toString(16).padStart(64, '0'), at: stale, seen: stale });
+  st.put('active', { pubkey: 'aa'.repeat(32), at: fresh, seen: fresh });
+  st.put('tomb', { pubkey: 'bb'.repeat(32), at: stale, seen: stale, released: stale });
+  st.close();
+  const logs = [];
+  const s = await serve(file, { startupPruneDelayMs: 0, pruneBatch: 250, pruneGapMs: 15, pruneEveryMs: 0, log: (...a) => logs.push(a.join(' ')) });
+  try {
+    const t0 = Date.now();
+    while (s.svc.store.count() > 1 && Date.now() - t0 < 5_000) await new Promise((ok) => setTimeout(ok, 20));
+    const after = readStoreNames(file);
+    assert.equal(s.svc.store.count(), 1, 'only the active name remains in maxNames count');
+    assert.deepEqual(Object.keys(after).sort(), ['active', 'tomb']);
+    assert.equal(after.tomb.released, stale, 'explicitly released tombstone is preserved');
+    assert.match(logs.join('\n'), /released 650 inactive names idle for 180 days/);
   } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
