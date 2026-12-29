@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HDKey } from './btc.js';
 import { createPayLock, termsRefusal, PayLockUnsupported, describe } from './paylock.js';
-import { exclusively, browserStore } from './paylock-host.js';
+import { exclusively, browserStore, bitcoinSide } from './paylock-host.js';
 import { reviewRows } from './paylock-view.js';
 
 const ASSET = 'aa'.repeat(32), LOCK = 'bb'.repeat(32), PAY = 'cc'.repeat(32), CANCEL = 'dd'.repeat(32), CLAIM = 'ee'.repeat(32);
@@ -75,6 +75,21 @@ test('a purchase: the lock is checked twice before the payment is written down, 
   assert.equal(w.posted.payment_hex, 'pay');
   assert.ok(!('cancel' in w.posted) && !('cancels' in w.posted), 'the cancel stays in the wallet');
   assert.ok(w.session.sent.every((m) => !JSON.stringify(m).includes('"pay"')), 'the maker is never handed the payment');
+});
+
+test('an asset the network takes no fee in is not traded this way, and the seller is asked for nothing', async () => {
+  const w = world();
+  w.ctx.seq.feeAtoms = () => { throw new Error('no rate'); };
+  await assert.rejects(w.buy(), PayLockUnsupported);
+  assert.deepEqual(w.did, []);
+});
+
+test('BTC split into too many small coins is refused before the seller is asked', async () => {
+  const coins = (n, value) => Array.from({ length: n }, (_, i) => ({ txid: String(i % 10).repeat(64), vout: i, value, confirmed: true }));
+  const side = (list) => bitcoinSide('http://x', { gather: async () => list, feeRate: () => 1 });
+  await side(coins(7, 10000n)).ensure(60000n);
+  await assert.rejects(side(coins(9, 10000n)).ensure(75000n), (e) => e.noFunds && /too many small coins/.test(e.message));
+  await assert.rejects(side(coins(9, 10000n)).ensure(200000n), (e) => e.noFunds && /does not cover/.test(e.message));
 });
 
 test('a user who says no commits nothing', async () => {

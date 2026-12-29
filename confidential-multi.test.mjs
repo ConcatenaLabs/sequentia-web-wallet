@@ -799,7 +799,7 @@ test('real lwk_wasm: confidentialVbytes + buildConfidentialPset succeed with dis
     })
     await new Promise((r) => srv.listen(0, '127.0.0.1', r))
     try {
-      const client = new lwk.EsploraClient(net, `http://127.0.0.1:${srv.address().port}`)
+      const client = new lwk.EsploraClient(net, `http://127.0.0.1:${srv.address().port}`, false, 1, false)
       const upd = await client.fullScan(wollet)
       if (upd) wollet.applyUpdate(upd)
     } finally { srv.close() }

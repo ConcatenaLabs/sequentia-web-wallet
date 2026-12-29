@@ -2147,6 +2147,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Text | Kind |
 |---|---|
 | The coins you received in the last hour or so cannot back this sale yet: try again a little later. | error, text |
+| Your BTC is split into too many small coins for one swap. Swap a smaller amount, or first send your BTC to yourself to join them. | text |
 | Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation. | text |
 | no coins a buyer would accept | error |
 | not enough confirmed BTC for the amount and the network fee | error |

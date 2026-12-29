@@ -70,6 +70,10 @@ export function feeEstimate(base, fetchFn){
 //   gather()        [{ txid, vout, value, script, priv, confirmed }], the wallet's coins
 //   changeAddress() a fresh address of its own; usedChange() once it is used
 //   feeRate()       sat/vB for the next block, or a promise of it
+// A payment heavier than SWK's MAX_OWN_PAYMENT_BYTES (400 without its witness) is refused: with change,
+// one of more than seven of the wallet's coins.
+const MOST_COINS = 7;
+const tooMany = () => Object.assign(new Error('Your BTC is split into too many small coins for one swap. Swap a smaller amount, or first send your BTC to yourself to join them.'), { noFunds: true });
 export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
   const x = esplora(base, fetchFn);
   const held = new Set();             // coins of a payment signed and not yet sent
@@ -102,7 +106,7 @@ export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
       const coins = (await wallet.gather()).filter((u) => u.confirmed && !held.has(u.txid + ':' + u.vout)).sort((a, b) => (a.value < b.value ? 1 : a.value > b.value ? -1 : 0));
       const rate = await this.feeRate(); let sum = 0n, n = 0;
       // One P2WSH output (43 vB) and the wallet's inputs: what the payment weighs without change.
-      for (const u of coins){ sum += u.value; n++; if (sum >= sats + BigInt(Math.ceil((10.75 + 68 * n + 43) * rate))) return; }
+      for (const u of coins){ sum += u.value; n++; if (sum >= sats + BigInt(Math.ceil((10.75 + 68 * n + 43) * rate))){ if (n > MOST_COINS) throw tooMany(); return; } }
       throw Object.assign(new Error('Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.'), { noFunds: true });
     },
     // Builds and signs the buyer's payment and hands back what signs its cancel. The payment
@@ -115,6 +119,7 @@ export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
       const sel = []; let sum = 0n;
       for (const u of coins){ sel.push(u); sum += u.value; if (sum >= sats + fee(sel.length, true)) break; }
       if (sum < sats + fee(sel.length, false)) throw new Error('not enough confirmed BTC for the amount and the network fee');
+      if (sel.length > MOST_COINS) throw tooMany();
       let left = sum - sats - fee(sel.length, true);
       if (left < 294n) left = 0n;                      // dust is not worth an output
       const opts = { lockTime, allowUnknownOutputs: true };

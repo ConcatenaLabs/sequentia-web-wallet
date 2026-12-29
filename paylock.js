@@ -225,7 +225,9 @@ export function createPayLock(ctx){
   // The courier's half: asks for the payment lock, checks the maker's terms, lets the user
   // confirm. Returns the record, or null when the user said no.
   async function agree({ role, session, asset, atoms, sats, meta, confirm, termsMs = 30000 }){
-    // Before the seller is asked for anything: once it locks, it has nothing back for two hours.
+    // Before the seller is asked for anything: once it locks, it has nothing back for two hours. The
+    // claim and the refund pay their fee in the asset itself: one no producer takes trades another way.
+    try { await C.seq.feeAtoms(asset, CLAIM_VSIZE); } catch (e){ C.log('paylock: no fee in this asset:', e && e.message); throw new PayLockUnsupported(); }
     if (role === 'buyer') await C.btc.ensure(BigInt(sats));
     const index = freshIndex();
     const k = C.signer().payLockKeys(index);
