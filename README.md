@@ -920,6 +920,7 @@ server does not answer eligibility, the Trade tab trades as it does without rest
 | `xcourier.js` | Cross-chain swap message transport: end-to-end-sealed courier sessions over the relay WebSocket. |
 | `xswap.js` / `xrswap.js` | Cross-chain HTLC taker, forward (pay BTC, receive asset) and reverse (pay asset, receive BTC). |
 | `paylock.js` | An asset for on-chain BTC with the payment lock, the taker's side of both directions: the maker's terms checked, the buyer's checks before it pays, the seller's refund, and every swap resumed from its record. No DOM, no wasm at import time. |
+| `paylock-recover.js` | A payment-lock sale found again from the recovery phrase alone: from the buyer's claim on the chain, or from the note the wallet left with the completion services beside its signed refund. No DOM. |
 | `paylock-host.js` | What `paylock.js` needs of a wallet over two Esplora servers: chain reads, the payment and its cancel, the seller's lock, the records in the browser's storage, and one driver per swap across tabs. No DOM. |
 | `paylock-view.js` | The payment lock in the page: its review, the swaps under way, and the call `xswap.js` and `xrswap.js` make before their hash-locked handshake. |
 | `xmaker.js` | In-browser cross-chain maker: builds, signs, rests, and serves offers in both directions. |

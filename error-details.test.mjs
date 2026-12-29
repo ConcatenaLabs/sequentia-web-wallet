@@ -35,6 +35,7 @@ test('every refusal of the relay and the maker has its words', () => {
     ['peer failed the lift: below_min_fill take 1 is below this offer\'s min_fill 5', 'small'],
     ['The swap was not confirmed in time.', 'late'],
     ['peer failed the lift: lock_failed the seller could not lock the asset', 'lock'],
+    ['no completion service took the refund: no answer', 'service'],
     ['could not reach the order-book relay', 'relay'],
     ['the Bitcoin explorer answered 502', 'explorer'],
     ['timed out waiting for pay_lock_terms', 'silent'],

@@ -217,6 +217,15 @@ offer can be taken, and several trades run at once.
 - **What is trusted.** The services hold no key and cannot redirect either side, but the page takes
   their word for the checks that take a node, and a buyer whose page stays closed needs one of them
   to act before the refund opens. So name services of more than one operator.
+- **A sale survives this browser** (`paylock-recover.js`). Before it sends a lock, the page hands every
+  service the signed refund (`POST /refunds`) and a note of the terms sealed to a key of the phrase
+  (`m/1017'/10'/0'`); without one service that takes them nothing is locked. An unpaid asset then comes
+  home by itself. A wallet opened from its phrase reads its own history after the first sync, and every
+  ten minutes: a lock the buyer claimed gives its terms back from the claim, so the bitcoin is found with
+  no service at all; one not spent yet is read from the note. Nothing is written on the chain for this. A
+  lock's key index is the second it was agreed in, which is how the claim's keys are found again.
+  What rests on the services: an unpaid lock, until its refund is sent. If every service that took it is
+  gone for good, and so is this browser, that asset cannot be taken back.
 - **Records** are in `localStorage['swk.sequentia.paylock']`, tagged with the wallet, written before
   each step they name. One tab drives a swap (Web Locks). They are not derived from the phrase: a
   seller who loses the browser's data before the payment or the refund loses what refunds the lock,

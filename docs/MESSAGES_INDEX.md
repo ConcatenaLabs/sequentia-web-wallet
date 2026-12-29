@@ -818,6 +818,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | Fee-bump (RBF replacement) | text |
 | Finished moving … | text |
 | Finished moving … to Lightning | notice, text |
+| Found a sale under way. It goes on by itself. | notice, text |
+| Found … sales under way. They go on by themselves. | notice, text |
 | Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your coins. | text |
 | Getting the price… | `line.textContent`, `quote.textContent`, text |
 | Getting your hosted node deposit address… | text |
@@ -1365,6 +1367,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Working on your Lightning channel ( | text |
 | Working on your Lightning channel (… | text |
 | Working on your Lightning channel (…)… | text |
+| You are buying with BTC right now. Wait for the swap to finish: if the payment is slow to confirm, only this browser can take it back. | text |
 | You buy 100 USDX of room to receive, for 6 months | text |
 | You can already receive this much | text |
 | You can already receive this much … | text |
@@ -1404,8 +1407,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | You cannot receive | text |
 | You cannot receive … | text |
 | You cannot receive … over Lightning now. Receive it on-chain with your address above. | text |
-| You have a BTC swap under way. It needs this wallet in this browser: without it, bitcoin or assets of that swap can be lost. Wait for it to finish, or import the same phrase here again soon. | text |
-| You have a BTC swap under way. It needs this wallet in this browser: without it, bitcoin or assets of that swap can be lost. Wait for it to finish, or import the same phrase here again soon. Remove this wallet from the browser? Make sure you have your recovery phrase. | browser question, text |
+| You have a sale under way. It goes on without this browser: import the same phrase again to follow it. | text |
 | You have no | text |
 | You have no … | text |
 | You have no … on Lightning to pay this from. | text |
@@ -1612,6 +1614,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | …, in an asset no producer prices: a fee in that asset buys nothing. | `stuckLine()` |
 | …: … per denomination · … | `o.textContent` |
 | …; refusing to sign | error |
+| …Remove this wallet from the browser? Make sure you have your recovery phrase. | browser question |
 | ⇄ enter in … | `node.textContent` |
 | ⇄ no … price - switch to … | `node.textContent` |
 | ▸ … fills · one market order | text |
@@ -2153,6 +2156,12 @@ the page may show other words for it, and keeps this under "Technical details".
 | the tip height is unreadable | error |
 | this browser did not store the swap | error |
 
+## paylock-recover.js
+
+| Text | Kind |
+|---|---|
+| the note key needs the private key tree | error |
+
 ## paylock-view.js
 
 | Text | Kind |
@@ -2163,6 +2172,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Buying … for … | text |
 | Confirm: pay … | text |
 | Confirm: sell … | text |
+| Found again from your recovery phrase. | text |
 | If the buyer doesn't pay, your asset comes back in about two hours. Open the wallet then. | text |
 | Keep this page open for a minute or two, until your payment is sent. If it closes before that, nothing was paid: open the wallet again within half an hour and the swap goes on by itself. | text |
 | Keep this page open until your payment is sent. | text |
@@ -2222,6 +2232,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | The swap was not confirmed in time. | error, text |
 | Too close to the deadline to pay - nothing was spent. | error, text |
 | Waiting for the seller to lock the asset | status, text |
+| no completion service took the refund: no answer | error |
 | no terms | `termsRefusal()` |
 | taker cancelled before committing | told to the other side |
 | the buyer did not pay | told to the other side |
@@ -3534,6 +3545,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | The order book cannot be reached just now. Check your connection and try again. | text |
 | The other side did not answer. Try again in a moment, or choose another offer. | text |
 | The seller could not set the asset aside just now. Try again in a minute. | text |
+| The service that keeps your asset safe did not answer, so the sale did not start. Try again in a minute. | text |
 | The time to confirm ran out. Try again to get a fresh price. | text |
 | The wallet cannot read the network just now. Check your connection and try again in a minute. | text |
 | This amount is smaller than the offer accepts. Enter a larger one. | text |

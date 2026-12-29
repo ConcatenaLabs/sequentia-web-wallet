@@ -76,6 +76,7 @@ These appear without anybody pressing a button.
 | “… … was not sent: nothing left your wallet.” | The same, and the wallet knows it did not leave | Notice at the next opening | No |
 | “Your payment of … … to … did not arrive. Report a problem, so it can be put right.” | A payment was made and then undone before reaching the address | Long notice, and its row in History | OK |
 | “The service that holds your coins for instant payments is not answering. Your coins are still yours: wait for it to come back, or take them home to your own address now.” | The Ark operator has been silent past the wallet's patience | Balance, while it lasts | Take my coins home prices it first and asks again |
+| “Found a sale under way. It goes on by itself.” · “Found … sales under way. They go on by themselves.” | The wallet was opened from its phrase, or on another device, while a sale of BTC on the chain was open. It was rebuilt from the chain and from a sealed note left with the completion services | Short notice after the first sync, once per sale; its card on Swap says “Found again from your recovery phrase.” | No |
 | Leave page? (the browser's own words) | Closing the page between confirming a BTC purchase and its payment being sent | Browser question | Stay: the swap needs the page for a minute or two |
 
 ### The idle stake question
@@ -137,7 +138,8 @@ Error lines under the form, until the next try, unless noted.
 | “Wallet encrypted. Your recovery phrase is no longer stored in plain text.” | Done. Green line |
 | “Password updated.” | Done. Green line |
 | “Remove this encrypted wallet from the browser? Make sure you have your recovery phrase backed up.” | Browser question. Without the phrase, the money is lost |
-| “You have a BTC swap under way. It needs this wallet in this browser: without it, bitcoin or assets of that swap can be lost. Wait for it to finish, or import the same phrase here again soon.” | Browser question, removing a wallet during a swap: the swap's own record is only in this browser |
+| “You are buying with BTC right now. Wait for the swap to finish: if the payment is slow to confirm, only this browser can take it back.” | Browser question, removing a wallet during a purchase |
+| “You have a sale under way. It goes on without this browser: import the same phrase again to follow it.” | Browser question, removing a wallet during a sale |
 
 ## Balance and sync
 
@@ -263,6 +265,7 @@ Red line under it (`swErr`), until the amount is edited:
 | “This offer is taken by another trade until it settles, usually after one Bitcoin block. Try again then.” | An older maker serves one trade at a time |
 | “This amount is smaller than the offer accepts. Enter a larger one.” | Under the offer's minimum |
 | “The time to confirm ran out. Try again to get a fresh price.” | The review stayed open past two and a half minutes |
+| “The service that keeps your asset safe did not answer, so the sale did not start. Try again in a minute.” | Selling: the wallet leaves its way back with that service before it locks anything |
 | “The seller could not set the asset aside just now. Try again in a minute.” | The maker's coins were busy |
 | “The order book cannot be reached just now. Check your connection and try again.” | The relay does not answer |
 | “The wallet cannot read the network just now. Check your connection and try again in a minute.” | An explorer does not answer |

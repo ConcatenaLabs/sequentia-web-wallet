@@ -5,7 +5,7 @@
 //
 //   PLT='{"cmd":"run","side":"buy",...}' LWK_PKG=<a nodejs build of lwk_wasm> node tooling/paylock-regtest-taker.mjs
 //
-// PLT: cmd (spk | balance | run | resume), side, base, offer, atoms, relay, services, seq and btc
+// PLT: cmd (spk | balance | run | resume | restore: finds the wallet's sales with no record), side, base, offer, atoms, relay, services, seq and btc
 // ({url, auth}), policy, rates, store (a file), mnemonic, stopAt (a status, or "locked": the
 // process ends there, as a closed page).
 import { createRequire } from 'node:module';
@@ -15,7 +15,8 @@ import { HDKey, mnemonicToSeedSync, btc } from '../btc.js';
 import * as seqob from '../seqob.js';
 import * as xc from '../xcourier.js';
 import { createPayLock, PayLockUnsupported, describe } from '../paylock.js';
-import { bitcoinSide, sequentiaSide, browserStore, exclusively } from '../paylock-host.js';
+import { bitcoinSide, sequentiaSide, browserStore, exclusively, ownSpends } from '../paylock-host.js';
+import { createRecovery } from '../paylock-recover.js';
 
 const P = JSON.parse(process.env.PLT);
 const lwk = createRequire(import.meta.url)(process.env.LWK_PKG);
@@ -55,11 +56,12 @@ if (P.cmd === 'balance'){
 
 const file = { getItem: () => (existsSync(P.store) ? readFileSync(P.store, 'utf8') : null), setItem: (_k, v) => writeFileSync(P.store, v) };
 let last = '';
+const services = P.services.map((url) => ({ url }));
+const btcSide = bitcoinSide(btcShim.url, { gather, feeRate: () => 2, changeAddress: () => pay(1, nextChange).address, usedChange: () => { nextChange++; } }),
+  seqSide = sequentiaSide(seqShim.url, { lwk, network: () => network, wollet: () => wollet, signer: () => signer, exclusive: (f) => f(), ownSpk,
+    feeRateOf: (a) => { if (!P.rates[a]) throw new Error('no fee rate for ' + a); return P.rates[a]; }, feeRate: 2000, policy: () => P.policy });
 const engine = createPayLock({
-  wasm: lwk, signer: () => signer, btcNetwork: 'testnet', services: P.services.map((url) => ({ url })), pollMs: 1000,
-  btc: bitcoinSide(btcShim.url, { gather, feeRate: () => 2, changeAddress: () => pay(1, nextChange).address, usedChange: () => { nextChange++; } }),
-  seq: sequentiaSide(seqShim.url, { lwk, network: () => network, wollet: () => wollet, signer: () => signer, exclusive: (f) => f(), ownSpk,
-    feeRateOf: (a) => { if (!P.rates[a]) throw new Error('no fee rate for ' + a); return P.rates[a]; }, feeRate: 2000, policy: () => P.policy }),
+  wasm: lwk, signer: () => signer, btcNetwork: 'testnet', services, pollMs: 1000, btc: btcSide, seq: seqSide, root: () => root,
   store: browserStore(file), exclusive: (id, f) => exclusively(id, f, null), walletId: () => 'w', log: (...a) => say('  log', ...a),
   onChange: (s) => {
     const line = `${s.status}: ${describe(s).text}`;
@@ -69,7 +71,16 @@ const engine = createPayLock({
 });
 
 const finish = (s) => { say('END', s ? s.status : 'none', JSON.stringify({ claim: s && s.claim_txid, refund: s && s.refund_txid, paid_by: s && s.paid_by })); process.exit(0); };
-if (P.cmd === 'resume'){
+if (P.cmd === 'restore'){
+  await sync();
+  const checked = new Set();
+  const found = await createRecovery({ wasm: lwk, btcNetwork: 'testnet', signer: () => signer, btc: btcSide, seq: seqSide, root: () => root, services,
+    ask: engine.ask, ownSpends: () => ownSpends(wollet), known: () => new Set(), checked, log: (...a) => say('  log', ...a) }).find();
+  say('FOUND', found.length, 'CHECKED', checked.size);
+  for (const r of found) engine.adopt(r);
+  if (!found.length) process.exit(0);
+}
+if (P.cmd === 'resume' || P.cmd === 'restore'){
   engine.resume();
   for (;;){
     const s = engine.list().at(-1);

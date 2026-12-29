@@ -14,7 +14,14 @@ with their own --tmpdir and --portseed:
   late     the payment does not confirm in time: the wallet takes it back;
   sell     sells the asset; the bitcoin ends at an ordinary address of the wallet;
   refund   sells to a maker that disappears: the asset comes home;
-  older    a maker without the payment lock: said so, and nothing committed.
+  older    a maker without the payment lock: said so, and nothing committed;
+  lost     sells, and every record is gone: the wallet restored from its phrase finds the sale
+           with the service's note, and is paid;
+  lostpaid the same, once the buyer has claimed and with no service left: the bitcoin is found
+           from the chain alone;
+  lostback the same, and nobody pays: the service sends the refund with every wallet closed, and
+           a restored wallet holds the asset;
+  noservice no service takes the refund: nothing is locked.
 
 Run from anywhere:
   NODE=<node 22> LWK_PKG=<nodejs build of lwk_wasm> PAYLOCK_SEQDEX_TEST=<seqdex>/daemon/test/paylock \\
@@ -33,7 +40,7 @@ from paylock_seqdex import COIN, SATS, WHOLE, PayLockSeqdex  # noqa: E402
 from test_framework.util import assert_equal, get_auth_cookie, rpc_port  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CASES = os.environ.get("PAYLOCK_WEB_CASES", "buy,closed,resumed,alone,late,sell,refund,older").split(",")
+CASES = os.environ.get("PAYLOCK_WEB_CASES", "buy,closed,resumed,alone,late,sell,refund,older,lost,lostpaid,lostback,noservice").split(",")
 MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
 
@@ -195,6 +202,88 @@ class PayLockWebWallet(PayLockSeqdex):
         b = self.ask("balance")
         assert 0 < self.start["seq"][self.gold] - b["seq"][self.gold] < WHOLE * 0.001, b
         assert_equal(b["btc"], self.start["btc"])
+
+    def lose(self):
+        """A sale whose lock is mined, and then a browser that forgets everything."""
+        self.start_maker("maker", "buy")
+        t = self.web("web", cmd="run", side="sell", offer=self.offer)
+        self.wait_until(lambda: os.path.exists(self.store()) and self.swap().get("lock") and self.mined(self.swap()["lock"]["txid"]), timeout=90)
+        t.kill()
+        t.wait(timeout=30)
+        s = self.swap()
+        os.remove(self.store())
+        return s
+
+    def store(self):
+        return os.path.join(self.options.tmpdir, "web-store.json")
+
+    def paid_for(self):
+        b = self.ask("balance")
+        assert SATS - 1000 < b["btc"] - self.start["btc"] < SATS, b
+
+    def case_lost(self):
+        s = self.lose()
+        t = self.web("restored", cmd="restore")
+        self.wait_said(t, "FOUND 1")
+        self.wait_until(lambda: os.path.exists(self.store()), timeout=30)
+        assert_equal(self.swap()["terms"], s["terms"])
+        self.payment("maker")
+        self.advance(1)
+        self.wait_until(lambda: self.swap().get("collected"), timeout=90)
+        self.advance(6)
+        self.ended(t, "done")
+        self.paid_for()
+
+    def case_lostpaid(self):
+        s = self.lose()
+        self.payment("maker")
+        self.advance(1)
+        self.wait_until(lambda: self.balance("maker") > Decimal("719.9"), timeout=90)   # claimed
+        self.svc.kill()
+        self.svc.wait(timeout=30)
+        t = self.web("restored", cmd="restore")
+        self.wait_said(t, "FOUND 1")
+        self.wait_until(lambda: os.path.exists(self.store()) and self.swap().get("collected"), timeout=90)
+        assert_equal(self.swap()["terms"], s["terms"])
+        self.advance(6)
+        self.ended(t, "done")
+        self.paid_for()
+        os.remove(self.store())
+        code, out = self.end(self.web("again", cmd="restore"))
+        assert code == 0 and "FOUND 0" in out, out[-1500:]       # not found twice
+
+    def case_lostback(self):
+        self.start_maker("maker", "buy")
+        code, out = self.end(self.web("web", cmd="run", side="sell", offer=self.offer, stopAt="locking"))
+        assert code == 0 and "PAGE CLOSED" in out, out[-2500:]
+        self.maker.kill()                       # the buyer vanishes
+        self.maker.wait(timeout=30)
+        s = self.swap()
+        self.node.sendrawtransaction(s["lock"]["hex"])
+        self.wait_until(lambda: self.mined(s["lock"]["txid"]), timeout=60)
+        os.remove(self.store())
+        self.svc.kill()                         # and the service is restarted meanwhile
+        self.svc.wait(timeout=30)
+        self.start_service()
+        d = s["terms"]["deadline"]
+        self.advance(d - self.btc().getblockcount())
+        first = self.first_anchored(d)
+        self.wait_until(lambda: any(self.mined(r) for r in s["refund_ids"]), timeout=480)
+        at = [self.height_of(r) for r in s["refund_ids"] if self.mined(r)]
+        assert len(at) == 1 and at[0] >= first + 60, (at, first)
+        b = self.ask("balance")
+        assert 0 < self.start["seq"][self.gold] - b["seq"][self.gold] < WHOLE * 0.001, b
+        code, out = self.end(self.web("restored", cmd="restore"))
+        assert code == 0 and "FOUND 0" in out, out[-1500:]
+
+    def case_noservice(self):
+        self.start_maker("maker", "buy")
+        self.svc.kill()
+        self.svc.wait(timeout=30)
+        code, out = self.end(self.web("web", cmd="run", side="sell", offer=self.offer))
+        assert code == 1 and "FAILED" in out, out[-1500:]
+        assert not os.path.exists(self.store())
+        assert_equal(self.ask("balance"), self.start)
 
     def case_older(self):
         for side, mine, reply in (("sell", "buy", "terms"), ("buy", "sell", "refused")):

@@ -8,6 +8,7 @@ const RULES = [
   ['changed', /stale_offer|draining|offer not found|not open|terms didn't match/i, 'This offer is no longer there: someone else took it, or its price has changed. Look at what is on offer now and try again.'],
   ['small', /below_min_fill|amount_too_small/i, 'This amount is smaller than the offer accepts. Enter a larger one.'],
   ['late', /confirmed in time|the lift: expired\b/i, 'The time to confirm ran out. Try again to get a fresh price.'],
+  ['service', /took the refund/i, 'The service that keeps your asset safe did not answer, so the sale did not start. Try again in a minute.'],
   ['lock', /lock_failed|could not lock the asset/i, 'The seller could not set the asset aside just now. Try again in a minute.'],
   ['relay', /order-book relay|relay connection|courier (?:socket|connection)/i, 'The order book cannot be reached just now. Check your connection and try again.'],
   ['explorer', /explorer (?:answered|did not answer)|failed to fetch|networkerror|load failed/i, 'The wallet cannot read the network just now. Check your connection and try again in a minute.'],

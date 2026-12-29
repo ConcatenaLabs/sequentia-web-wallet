@@ -60,6 +60,7 @@ export function mountPayLock(ctx){
       const asset = ctx.fmtAtoms(big(s.terms.atoms), m.precision) + ' ' + m.ticker, sats = ctx.fmtAtoms(big(s.terms.price_sat), 8) + ' BTC';
       card.appendChild(el('label', 'lbl', buyer ? `Buying ${asset} for ${sats}` : `Selling ${asset} for ${sats}`));
       card.appendChild(el('div', 'status', d.text));
+      if (s.found && !d.end) card.appendChild(el('p', 'sub', 'Found again from your recovery phrase.'));
       if (!d.end) card.appendChild(el('p', 'sub', d.keepOpen
         ? 'Keep this page open until your payment is sent.'
         : buyer ? (s.claim_txid ? 'You can close the wallet.' : 'You can close the wallet. For extra safety, open it again within an hour to check that the asset arrived.')
@@ -122,7 +123,9 @@ export function mountPayLock(ctx){
   return {
     ready: () => (engine.available() ? engine.ready() : Promise.resolve(false)),
     takeBuy: (o) => take('buyer', o), takeSell: (o) => take('seller', o),
+    // Sales of this wallet with no record here: from the phrase, on this device or another.
+    async recover(finder, still = () => true){ let n = 0; const list = await finder.find(); if (still()) for (const r of list) if (engine.adopt(r)) n++; if (n) draw(); return n; },
     mustStayOpen: () => engine.active().some((s) => describe(s).keepOpen),
-    stop: engine.stop, engine, draw,
+    stop: engine.stop, engine, draw, sides: { btc: ctx.btc, seq: ctx.seq },
   };
 }

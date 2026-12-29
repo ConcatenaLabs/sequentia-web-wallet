@@ -174,6 +174,7 @@ export function sequentiaSide(base, wallet, fetchFn){
       const st = t.status || {};
       return { known: true, confirmed: !!st.confirmed, anchor_height: st.confirmed ? await anchorIn(st) : null };
     },
+    async blockTime(txid){ const t = await x.tx(txid); return (t && t.status && t.status.block_time) || Math.floor(Date.now() / 1000); },
     async tipAnchor(){
       const hash = await x.text('/blocks/tip/hash'), b = await x.json('/block/' + hash);
       return anchorIn({ ...b, block_hash: hash });
@@ -234,6 +235,16 @@ export function sequentiaSide(base, wallet, fetchFn){
       } catch (e){ if (already(e)) return null; throw e; }
     },
   };
+}
+
+// The wallet's transactions that spent its coins, with their bytes: where its locks are found.
+export function ownSpends(wollet){
+  const out = [];
+  for (const t of wollet.transactions()){
+    let spends = false; try { spends = Object.values(t.balance().toJSON()).some((v) => BigInt(v) < 0n); } catch {}
+    if (spends) out.push({ txid: t.txid().toString(), hex: () => t.tx().toString() });
+  }
+  return out;
 }
 
 // The records, in the browser's storage. A write that does not read back throws.

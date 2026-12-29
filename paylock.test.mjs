@@ -5,6 +5,7 @@
 // Run: node --test paylock.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { HDKey } from './btc.js';
 import { createPayLock, termsRefusal, PayLockUnsupported, describe } from './paylock.js';
 import { exclusively, browserStore } from './paylock-host.js';
 import { reviewRows } from './paylock-view.js';
@@ -184,4 +185,60 @@ test('the review says the swap is final, and when the page may close', () => {
   assert.match(reviewRows('buyer', TERMS, fmt).notes.join(' '), /Keep this page open/);
   assert.equal(describe({ role: 'buyer', status: 'agreed' }).keepOpen, true);
   assert.equal(describe({ role: 'buyer', status: 'paid' }).keepOpen, false);
+});
+
+// ---- selling -----------------------------------------------------------------
+// The same world, with this wallet on the other side.
+function selling(over = {}){
+  const w = world({ terms: { ...TERMS, buyer: 'M'.repeat(16) }, ...over });
+  w.reply = { type: 'pay_lock_terms', pay_lock: { terms: w.terms } };
+  w.ctx.root = () => HDKey.fromMasterSeed(new Uint8Array(32).fill(7));
+  w.ctx.signer = () => ({ payLockKeys: () => ({ buyer: 'mine'.repeat(4), seller: 'S', receiveKey: 'R' }), payLockSignRefund: (_i, _t, _l, _v, _to, fee) => { w.did.push('sign refund ' + fee); return 'refund' + fee; } });
+  w.ctx.wasm.Transaction = class { constructor(h){ this.h = h; } txid(){ return { toString: () => 'id-' + this.h }; } };
+  Object.assign(w.ctx.seq, { buildLock: async () => { w.did.push('build lock'); return { hex: 'lock', txid: LOCK, vout: 0, inputs: [] }; },
+    broadcast: async (h) => { w.did.push('broadcast ' + h); if (h.startsWith('refund')){ if (w.refuseFirst && h === 'refund10') throw new Error('min relay fee not met'); w.spentBy = 'id-' + h; } },
+    outspend: async () => (w.spentBy ? { known: true, spent: true, confirmed: true, txid: w.spentBy } : { known: true, spent: false }) });
+  w.ctx.btc.paymentsTo = async () => [];
+  const answer = w.ctx.fetch;
+  w.ctx.fetch = async (url, o) => { if (!url.endsWith('/refunds')) return answer(url, o); w.did.push('post /refunds'); if (w.noRefunds) throw new Error('connection refused'); w.kept = JSON.parse(o.body); return { ok: true, json: async () => ({ id: 'r' }) }; };
+  w.engine = createPayLock(w.ctx);
+  w.sell = () => w.engine.sell({ session: w.session, asset: ASSET, atoms: 1000n, sats: 50000n, confirm: async () => true });
+  return w;
+}
+
+test('a sale: the refund is with a service, and the record written, before the lock is sent', async () => {
+  const w = selling({ tip: 100 });
+  setTimeout(() => { w.tip = 106; }, 20);         // nobody pays
+  const s = await w.sell();
+  assert.equal(s.status, 'refunded');
+  assert.ok(at(w, 'post /refunds') > at(w, 'build lock') && at(w, 'post /refunds') < at(w, 'save locking') && at(w, 'save locking') < at(w, 'broadcast lock'), w.did.join());
+  assert.deepEqual(w.kept.refunds, ['refund10', 'refund50'], 'at the going fee doubled, and at one that still passes later');
+  assert.ok(!w.kept.note.includes('price') && w.kept.note.length > 100, 'the note is sealed');
+  assert.equal(s.refund_txid, 'id-refund10', 'the page sends the refund the service holds: one refund, whoever is first');
+  assert.ok(!('refunds' in w.saved.at(-1)), 'an ended sale keeps no signed transaction');
+});
+
+test('a refund refused for its fee goes at the next one, and a service\'s refund ends the sale too', async () => {
+  const w = selling({ refuseFirst: true, tip: 106 });
+  w.terms.deadline = w.terms.refund_at = 112; setTimeout(() => { w.tip = 112; }, 20);
+  assert.equal((await w.sell()).refund_txid, 'id-refund50');
+  const v = selling({ tip: 100 });
+  setTimeout(() => { v.spentBy = 'id-refund50'; v.tip = 106; }, 20);
+  assert.equal((await v.sell()).status, 'refunded');
+  assert.equal(at(v, 'broadcast refund'), -1);
+});
+
+test('without a service for its refund, nothing is locked', async () => {
+  const w = selling({ noRefunds: true });
+  await assert.rejects(w.sell(), /took the refund/);
+  assert.deepEqual([w.saved, at(w, 'broadcast'), w.session.failed], [[], -1, ['lock_failed']]);
+});
+
+test('a sale found again goes on once, under the wallet that is open', async () => {
+  const w = selling({ tip: 106 });
+  const rec = { id: 'x1', role: 'seller', index: 1, terms: w.terms, lock: { txid: LOCK, vout: 0, hex: 'lock' }, status: 'locking', found: true, refund_ids: ['id-far'] };
+  assert.equal(w.engine.adopt(rec), true);
+  assert.equal(w.engine.adopt(rec), false);
+  for (let i = 0; i < 200 && w.saved.at(-1).status !== 'refunded'; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.deepEqual([w.saved.length, w.saved[0].status, w.saved[0].wallet], [1, 'refunded', 'w1']);
 });

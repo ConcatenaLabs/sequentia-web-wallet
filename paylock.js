@@ -30,6 +30,7 @@
 // ---------------------------------------------------------------------------
 
 import { XcType } from './xcourier.js';
+import { saleKey, sealSale } from './paylock-recover.js';
 
 export const LS_KEY = 'swk.sequentia.paylock';
 
@@ -46,6 +47,8 @@ export const PAID_CONFS = 6;
 // A claim's virtual size with the heaviest proof the fees are priced for, and a collect's.
 const CLAIM_VSIZE = 750, COLLECT_VSIZE = 125;
 const CLAIM_FEE_HEADROOM = 2;
+// A refund's fees, as multiples of the going one: it is signed hours before it is sent.
+const REFUND_FEES = [2n, 10n];
 
 // Where a swap stands. Each is written before the step it names.
 export const PL = Object.freeze({
@@ -108,6 +111,7 @@ export function termsRefusal(t, want, tip){
 //               txHex(txid), outspend(txid, vout) -> { known, spent, confirmed, txid }, genesis(),
 //               ownSpk(), feeAtoms(asset, vsize), buildLock({ spk, asset, atoms, refused }) -> { hex, txid, vout, inputs: [txid] },
 //               broadcast(hex) }
+//   root()    the wallet's key tree: the note a sale leaves with the services is sealed to a key of it
 //   store     { load() -> [records], save(records) }  save must throw when it did not write
 //   exclusive(id, fn) runs fn unless another tab drives this swap, and then answers undefined
 //   walletId() the open wallet: a swap is driven only while its own wallet is open
@@ -486,8 +490,28 @@ export function createPayLock(ctx){
     };
     const l = await C.seq.buildLock({ spk: scriptPubkey, asset: s.terms.asset, atoms: BigInt(s.terms.atoms), refused });
     s.lock = { txid: l.txid, vout: l.vout, hex: l.hex };
+    await protect(s);
     save(s, PL.LOCKING);      // before it is sent: with the record alone the wallet refunds it
     note(s, 'Locking your asset');
+  }
+
+  // Hands the services the signed refund and a note only this wallet reads, before the lock is sent:
+  // with them the asset comes home, and the sale is found again, from the recovery phrase alone
+  // (paylock-recover.js). One service is enough; without any, nothing is locked.
+  async function protect(s){
+    const T = JSON.stringify(s.terms), signer = C.signer(), genesis = await C.seq.genesis(), to = C.seq.ownSpk();
+    const cap = BigInt(s.terms.atoms) / 2n, going = BigInt(C.seq.feeAtoms(s.terms.asset, CLAIM_VSIZE));
+    const fees = [...new Set(REFUND_FEES.map((n) => { const f = going * n; return f > cap ? cap : f < 1n ? 1n : f; }))];
+    const refunds = fees.map((fee) => signer.payLockSignRefund(s.index, T, s.lock.hex, s.lock.vout, to, fee, false, genesis));
+    const sealed = await sealSale(await saleKey(C.root()), lockName(s), { index: s.index, terms: s.terms });
+    const got = await Promise.allSettled(C.services.map((v) => ask(v, 'POST', '/refunds',
+      { terms: s.terms, lock: lockName(s), lock_tx: s.lock.hex, refunds, note: sealed })));
+    if (!got.some((g) => g.status === 'fulfilled' && g.value.id)){
+      const e = got.find((g) => g.status === 'rejected');
+      throw new Error('no completion service took the refund: ' + ((e && e.reason && e.reason.message) || 'no answer'));
+    }
+    s.refund_ids = refunds.map((h) => new C.wasm.Transaction(h).txid().toString());
+    s.refunds = refunds;
   }
 
   async function watchUntilEnd(s){
@@ -524,9 +548,15 @@ export function createPayLock(ctx){
       return;
     }
     const spent = await C.seq.outspend(s.lock.txid, s.lock.vout);
-    if (spent.known && spent.spent && spent.confirmed && spent.txid === s.refund_txid) return save(s, PL.REFUNDED);
+    // Sent by this page, by a service, or by this wallet on another device.
+    if (spent.known && spent.spent && spent.confirmed && (spent.txid === s.refund_txid || (s.refund_ids || []).includes(spent.txid))){
+      s.refund_txid = spent.txid; delete s.refunds; return save(s, PL.REFUNDED);
+    }
     if (spent.known && spent.spent) return;
     note(s, 'Nobody paid. Your asset comes back about an hour after the deadline');
+    for (const hex of s.refunds || []){
+      try { await C.seq.broadcast(hex); return; } catch (e){ C.log('paylock: the refund is not due yet:', e && e.message); }
+    }
     const cap = BigInt(s.terms.atoms) / 2n;
     let fee = BigInt(C.seq.feeAtoms(s.terms.asset, CLAIM_VSIZE)); if (fee > cap) fee = cap; if (fee < 1n) fee = 1n;
     const hex = C.signer().payLockSignRefund(s.index, T, s.lock.hex, s.lock.vout, C.seq.ownSpk(), fee, false, await C.seq.genesis());
@@ -563,11 +593,19 @@ export function createPayLock(ctx){
     }
   }
 
+  // A sale found again from the phrase (paylock-recover.js) goes on like any other.
+  function adopt(rec){
+    if (all().some((r) => r.id === rec.id)) return false;
+    save({ ...rec, wallet: C.walletId() });
+    resume();
+    return true;
+  }
+
   // An ended swap stays on the page until the user has read it.
   const mine = () => all().filter((s) => s.wallet === C.walletId());
   function dismiss(id){ const s = mine().find((r) => r.id === id); if (s && ended(s)){ s.read = true; try { save(s); } catch {} } }
 
-  return { buy, sell, resume, ready, dismiss, shown: () => mine().filter((s) => !(ended(s) && s.read)).sort((a, b) => b.created - a.created), list: all, active: () => all().filter((s) => !ended(s) && s.wallet === C.walletId()), stop: () => { stopped = true; },
+  return { buy, sell, resume, ready, dismiss, adopt, ask, shown: () => mine().filter((s) => !(ended(s) && s.read)).sort((a, b) => b.created - a.created), list: all, active: () => all().filter((s) => !ended(s) && s.wallet === C.walletId()), stop: () => { stopped = true; },
     available: () => !!(C.services.length && C.wasm.payLockScripts && C.wasm.payLockComplete),
     _test: { lockReasons, findLock, watchSale, watchPurchase, handOver, pay, save } };
 }
