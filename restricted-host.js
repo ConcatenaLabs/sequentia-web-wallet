@@ -73,7 +73,7 @@ export function makeRestrictedHost (ctx) {
   async function coinAt ({ txid, vout }) {
     const tx = await ctx.esplora(`/tx/${txid}`)
     const o = tx && tx.vout && tx.vout[vout]
-    if (!o || o.value == null || !o.asset) throw new Error(`${txid}:${vout} is not an explicit coin`)
+    if (!o || o.value == null || !o.asset) throw new Error(`${txid}:${vout} is not an explicit UTXO`)
     const sp = await ctx.esplora(`/tx/${txid}/outspend/${vout}`)
     if (sp && sp.spent) throw new Error(`${txid}:${vout} is spent`)
     return { txid, vout: Number(vout), asset: String(o.asset).toLowerCase(), value: big(o.value), script: String(o.scriptpubkey).toLowerCase() }

@@ -398,7 +398,7 @@ test('a release that never frees its coins gives up in plain words, having paid 
   const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: () => ({}), now: () => clock,
     sleep: async (ms) => { clock += ms }, tickMs: 3_600_000 }, null, null)
   await api.start()
-  await assert.rejects(api.pay('send', { request: 'r' }), /did not free the coins this payment needs in time; nothing was paid/)
+  await assert.rejects(api.pay('send', { request: 'r' }), /did not free the VTXOs this payment needs in time; nothing was paid/)
   assert.equal(sends, 1)
   api.stop()
 })

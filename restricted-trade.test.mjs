@@ -61,7 +61,7 @@ test('the check refuses every way a trade can take from us', () => {
   // A coin of our wallet that we did not offer (the PV8 B1 shape).
   const extra = coin(9, B, 1000, CH)
   const s2 = { ...side, walletOwns: new Set([...side.walletOwns, `${extra.txid}:0`]) }
-  assert.match(m.checkTrade(t([...lay.inputs, extra], lay.outputs), [...lay.inputs, extra], s2), /a coin of ours not offered/)
+  assert.match(m.checkTrade(t([...lay.inputs, extra], lay.outputs), [...lay.inputs, extra], s2), /a UTXO of ours not offered/)
   // A coin at our enclave we did not offer.
   const encCoin = coin(8, A, 50, ENC)
   assert.match(m.checkTrade(t([...lay.inputs, encCoin], lay.outputs), [...lay.inputs, encCoin], side), /at a script of ours, not offered/)
@@ -79,7 +79,7 @@ test('the check refuses every way a trade can take from us', () => {
   // A confidential output.
   assert.match(m.checkTrade(t(lay.inputs, lay.outputs, (x) => { x.outputs[1].nonce = '02' + '00'.repeat(32) }), lay.inputs, side), /confidential/)
   // A coin we offered left out.
-  assert.match(m.checkTrade(t(lay.inputs.slice(0, 2), lay.outputs), lay.inputs.slice(0, 2), side), /leaves out coins we offered/)
+  assert.match(m.checkTrade(t(lay.inputs.slice(0, 2), lay.outputs), lay.inputs.slice(0, 2), side), /leaves out UTXOs we offered/)
 })
 
 test('a wallet that signed an input it did not offer is caught', () => {
@@ -254,7 +254,7 @@ function dvpRig (maker) {
 
 test('the taker refuses a maker that names a coin of ours, before signing anything', async () => {
   const { host, entry, seen, mine } = dvpRig((msg) => (msg.type === 'dvp_request' ? [{ type: 'dvp_coins', dvp_coins: [{ Txid: mine[0].txid, Vout: 0 }] }] : []))
-  await assert.rejects(m.takeDvP(host, entry, { feeAsset: F }), /a coin of ours/)
+  await assert.rejects(m.takeDvP(host, entry, { feeAsset: F }), /a UTXO of ours/)
   assert.equal(seen.signed, 0)
   assert.equal(seen.cosigned, 0)
 })

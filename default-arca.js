@@ -83,15 +83,15 @@ export const DEFAULT_WORDS = Object.freeze({
   // The same, once it has run a few minutes (a wallet with a long history), and once it has run
   // far longer than any history should take.
   findingSlow: 'Syncing… this wallet has a long history, so finding everything it holds takes a few minutes. Nothing has moved, and it opens by itself once it has.',
-  findingLong: 'Syncing… finding everything this wallet holds is taking far longer than it should. Nothing has moved, and your coins are still yours. Reload the page to start again.',
+  findingLong: 'Syncing… finding everything this wallet holds is taking far longer than it should. Nothing has moved, and your funds are still yours. Reload the page to start again.',
   // A payment asked then.
-  findingLongPay: 'Your wallet is taking far longer than it should to find everything it holds, so nothing has moved. Reload the page to start again; your coins are still yours.',
+  findingLongPay: 'Your wallet is taking far longer than it should to find everything it holds, so nothing has moved. Reload the page to start again; your funds are still yours.',
   findingTip: 'Scan or share to get paid in BTC or any asset. Your wallet is still finding everything it holds.',
   // The same, while the service that holds the wallet's coins for instant payments does not answer:
   // the wallet asks again by itself every half minute.
-  findingStalled: 'Syncing… the service that holds your coins for instant payments is not answering, so this wallet has not found them yet. They are still yours, and show here once it answers.',
+  findingStalled: 'Syncing… the service that holds your funds for instant payments is not answering, so this wallet has not found them yet. They are still yours, and show here once it answers.',
   // A payment asked then, that what the wallet holds elsewhere does not cover.
-  findingStalledPay: 'The service that holds your coins for instant payments is not answering, so this wallet has not found them yet. Nothing has moved. They are still yours: they show in your balance once it answers, and can be sent from then.',
+  findingStalledPay: 'The service that holds your funds for instant payments is not answering, so this wallet has not found them yet. Nothing has moved. They are still yours: they show in your balance once it answers, and can be sent from then.',
   // Receive's Confidential switch: the code is then the wallet's confidential address alone. A
   // payment that arrives in seconds is never confidential (the operator publishes every leaf of
   // a round, its asset and value), so the code carries none of those ways; BTC never is either.
@@ -280,18 +280,18 @@ export const DEFAULT_WORDS = Object.freeze({
   // The service that holds the wallet's coins for instant payments does not answer: the coins are
   // still the wallet's, and go home to its own address from what the wallet holds and the chain
   // alone (leaves.js homeOffer, homeQuote, takeHome).
-  homeLine: 'The service that holds your coins for instant payments is not answering. Your coins are still yours: wait for it to come back, or take them home to your own address now.',
-  homeButton: 'Take my coins home',
+  homeLine: 'The service that holds your funds for instant payments is not answering. Your funds are still yours: wait for it to come back, or take them home to your own address now.',
+  homeButton: 'Take my funds home',
   homeQuoting: 'Working out what it costs\u2026',
-  homeTitle: 'Take your coins home?',
+  homeTitle: 'Take your funds home?',
   homeAsset: (amount, ticker, fees) => `${amount} ${ticker}` + (fees ? `, network fees about ${fees}` : ''),
   homeWhen: (hours) => hours > 0
     ? `They reach your own address in about ${hours} hours, and cannot be sent until then. Open this wallet again after that to finish.`
     : 'They reach your own address shortly, and cannot be sent until then.',
   homeConfirm: 'Take them home',
-  homeWorking: 'Taking your coins home\u2026',
+  homeWorking: 'Taking your funds home\u2026',
   homeNotNow: (amount, ticker) => `${amount} ${ticker} cannot be taken home right now. Nothing of it was sent: try again later.`,
-  homeNothing: 'None of your coins can be taken home right now. Nothing was sent: try again later.',
+  homeNothing: 'None of your funds can be taken home right now. Nothing was sent: try again later.',
   homeOnWay: (amount, ticker, hours) => hours > 0
     ? `${amount} ${ticker} on its way to your own address: it arrives in about ${hours} hours, once this wallet is open.`
     : `${amount} ${ticker} on its way to your own address.`,

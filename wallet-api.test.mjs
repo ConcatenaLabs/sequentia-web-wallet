@@ -63,7 +63,7 @@ test('a board shows the library\'s quote and goes ahead only on the fee shown', 
   await assert.rejects(p.request({ method: 'boardLeaves', params: { asset: X, amount: '0' } }), /positive/)
   const v = await p.request({ method: 'boardLeaves', params: { asset: X, amount: '1000' } })
   assert.equal(v.leaf_id, 'l1')
-  assert.equal(shown[0].title, 'Board a coin into your leaves?')
+  assert.equal(shown[0].title, 'Board a UTXO into your leaves?')
   assert.ok(shown[0].rows.some(([k, val]) => k === 'Fee' && /30 X \(30 atoms\)/.test(val)), JSON.stringify(shown[0].rows))
   assert.deepEqual(L.calls, [['board_quote', { asset: X, amount: '1000' }], ['board', { asset: X, amount: '1000', shown: { asset: X, amount: '30' } }]])
 })
@@ -195,7 +195,7 @@ test('a site over the channel: signMessage behind its own dialog, and only a rea
   a = await sign(3, 'Emissio 0123456789')
   assert.equal(a.error, 'the user rejected the request'); assert.deepEqual(signed, [])
   assert.equal(shown[0].title, 'Sign a message for Emissio?')
-  assert.equal(shown[0].text, 'This proves the wallet is yours. It moves no coins.')
+  assert.equal(shown[0].text, 'This proves the wallet is yours. It moves no funds.')
   assert.deepEqual(shown[0].rows, [['Site', page], ['Message', 'Emissio 0123456789'], ['Signed by', 'tb1qx']])
   approve = true
   a = await sign(4, 'Emissio 0123456789')
@@ -352,7 +352,7 @@ test('a site over the channel: a transaction it built, signed behind this pageâ€
   a = await req(15, 'prepareCoins', { coins: [{ asset: B, amount: '1000000007' }] })
   assert.equal(a.error, 'the user rejected the request')
   const m = shown.pop()
-  assert.equal(m.title, 'Get coins ready for Pignus?')
+  assert.equal(m.title, 'Get funds ready for Pignus?')
   assert.deepEqual(m.rows, [['Moves', '10 GOLD'], ['Fee for the move', '0.0003 GOLD'], ['Asked by', key]])
   approve = true
   a = await req(16, 'prepareCoins', { coins: [{ asset: B, amount: '1000000007' }] })

@@ -288,7 +288,7 @@ In user mode the wallet holds its Sequentia assets in the tree of the operator t
 once the operator's server shows the pinned key (a restored phrase finds the coins it holds
 there, and the page says it is finding them until it has), and one that cannot (the server unreachable, or showing another key) works as it would
 without and tries again every two minutes. If the operator stops answering, the coins are still
-the wallet's: Balance says so in plain words and offers **Take my coins home**, which sends every
+the wallet's: Balance says so in plain words and offers **Take my funds home**, which sends every
 coin to the wallet's own address from what the wallet holds and the chain alone, its fees shown
 first (docs/DEFAULT_MODE.md, "When the service does not answer"). **Receive** is one card: a QR code, one line ("Scan or share to get paid in BTC or any asset."),
 **Copy**, and a payment coming in said under them as it arrives (`receive-watch.js`); the rest is

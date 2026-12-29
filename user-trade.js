@@ -2348,7 +2348,7 @@ export function createEngine (deps) {
         const got = now2.reduce((n, x) => n + big(x.value), 0n)
         if (was > got) cur.cancelFees = String(big(cur.cancelFees) + was - got)
       }
-      log('[user trade] the maker\'s offer is gone (' + (gone.whose ? `the ${gone.whose}'s coin` : String(gone.code || '')) + '); pricing again:', cur.id)
+      log('[user trade] the maker\'s offer is gone (' + (gone.whose ? `the ${gone.whose}'s VTXO` : String(gone.code || '')) + '); pricing again:', cur.id)
       cur.gave = [...(cur.gave || []), { swap: cur.swap, why: String(gone.error || '').slice(0, 300), whose: gone.whose || null }]
       // Offers gone GONE_MOST times over: the trade comes back with words rather than ask again.
       if (cur.gave.length >= GONE_MOST) {
@@ -2762,7 +2762,7 @@ export function createEngine (deps) {
           const gone = all.find((x) => !used.has(x) && x.asset === t.asset && String(x.value) === String(t.value) && movedOn(x))
           if (gone) { used.add(gone); continue }
         }
-        const why = t.leaf_id ? `coin ${t.leaf_id} is not live yet` : `no live coin of ${t.value} of ${t.asset} yet`
+        const why = t.leaf_id ? `VTXO ${t.leaf_id} is not live yet` : `no live VTXO of ${t.value} of ${t.asset} yet`
         if (rec.settleWhy !== why) { rec.settleWhy = why; put(rec); log('[user trade] settle waits:', why) }
         return 'waiting'
       }

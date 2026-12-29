@@ -117,9 +117,9 @@ test('one open at a time per node: the button shows it running until it ends', (
   const g = makeOpenGuard();
   assert.equal(g.start(LABEL, 'Opening…'), true);
   assert.equal(g.start(LABEL, 'Opening…'), false, 'a second click starts nothing');
-  g.progress(LABEL, 'Moving the coins on your Lightning node to its own address first…');
+  g.progress(LABEL, 'Moving the funds on your Lightning node to its own address first…');
   const n = noteFor({ label: LABEL, ticker: 'GOLD', node: nodeWith([], 5), amountText: '1', opening: g.text(LABEL) });
-  assert.equal(n.opening, 'Moving the coins on your Lightning node to its own address first…');
+  assert.equal(n.opening, 'Moving the funds on your Lightning node to its own address first…');
   g.end(LABEL);
   assert.equal(g.text(LABEL), null);
   assert.equal(g.start(LABEL), true);

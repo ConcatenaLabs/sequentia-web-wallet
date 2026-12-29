@@ -887,7 +887,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
     // that cannot be priced is not treated as one inside the ceiling.
     let listed
     try { listed = await run('coins') } catch (e) { return unreadable(e && e.message) }
-    if (!listed || !Array.isArray(listed.coins)) return unreadable('the coins could not be read')
+    if (!listed || !Array.isArray(listed.coins)) return unreadable('the VTXOs could not be read')
     // A refusal whose post-call record could not be read still names the watermark from before that
     // call. The first record that can be read moves the watermark forward to it, and does not end
     // the hold: only a renewal strictly newer than that record can.
@@ -1132,7 +1132,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         const f = await run('pay_fee', { sats: String(q.sats) })
         hold = arkPayHold(info, f)
       } catch (e) { log('[btc ark] payment lock:', e && e.message) }
-      if (hold == null) throw new Error(`refused: a payment from the ark could hold the wallet's coins longer than the ${ARK_HTLC_SEND_MOST_BLOCKS} blocks and the exit delay it allows`)
+      if (hold == null) throw new Error(`refused: a payment from the ark could hold the wallet's VTXOs longer than the ${ARK_HTLC_SEND_MOST_BLOCKS} blocks and the exit delay it allows`)
       try {
         r = await run('pay', { invoice: dest, max_fee_sats: String(q.fee), sats: String(q.sats), max_send_expiry: ARK_HTLC_SEND_MOST_BLOCKS, max_delay: hold, wait: true }, PAY_TIMEOUT_MS)
       } catch (e) {
@@ -1383,7 +1383,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         if (hold == null || sendCap <= 0 || (hasMax && hold > bound)) {
           const why = hold == null ? 'longer than it allows' : hold + ' blocks'
           const allowed = hasMax ? bound : ARK_HTLC_SEND_MOST_BLOCKS
-          return { state: 'failed', reason: `refused: a payment from the ark may now hold the wallet's coins ${why}, more than the ${allowed} the trade allowed` }
+          return { state: 'failed', reason: `refused: a payment from the ark may now hold the wallet's VTXOs ${why}, more than the ${allowed} the trade allowed` }
         }
         const waitFlag = wait !== false
         let r
@@ -1398,7 +1398,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         if (r.state === 'failed') return { state: 'failed', reason: r.reason }
         // Bark keeps a payment from before its first HTLC until it is paid or revoked, so 'none'
         // means the payment was failed back and revoked for certain.
-        if (r.state === 'none') return { state: 'failed', reason: 'the payment did not go through, and its coins came back' }
+        if (r.state === 'none') return { state: 'failed', reason: 'the payment did not go through, and its VTXOs came back' }
         return { state: 'pending' }
       },
       async payStatus (hash) {
@@ -1414,7 +1414,7 @@ export function mountBtcArk ({ makeWorker, mnemonic, config, decode, onChange = 
         const d = read(inv)
         const f = await run('pay_fee', { sats: String(d.sats) })
         const hold = arkPayHold(info, f)
-        if (hold == null) throw new Error(`refused: a payment from the ark could hold the wallet's coins longer than the ${ARK_HTLC_SEND_MOST_BLOCKS} blocks and the exit delay it allows`)
+        if (hold == null) throw new Error(`refused: a payment from the ark could hold the wallet's VTXOs longer than the ${ARK_HTLC_SEND_MOST_BLOCKS} blocks and the exit delay it allows`)
         return { fee: big(f.fee), delay: hold }
       },
       async payFee (inv) { return (await this.payRoute(inv)).fee },

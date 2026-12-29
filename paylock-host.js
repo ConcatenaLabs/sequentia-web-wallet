@@ -73,7 +73,7 @@ export function feeEstimate(base, fetchFn){
 // A payment heavier than SWK's MAX_OWN_PAYMENT_BYTES (400 without its witness) is refused: with change,
 // one of more than seven of the wallet's coins.
 const MOST_COINS = 7;
-const tooMany = () => Object.assign(new Error('Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation.'), { noFunds: true });
+const tooMany = () => Object.assign(new Error('Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or join them first: open Settings, Your UTXOs, and press Consolidate UTXOs. You can swap after one Bitcoin confirmation.'), { noFunds: true });
 export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
   const x = esplora(base, fetchFn);
   const held = new Set();             // coins of a payment signed and not yet sent

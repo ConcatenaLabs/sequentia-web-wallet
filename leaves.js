@@ -138,7 +138,7 @@ export const BALANCE_KEY = 'swk.leaves.balance'      // + '.' + tag: the library
 export const PLACES_KEY = 'swk.leaves.places'        // + '.' + tag: the library's last coin_places, with that balance
 export const VESTING_KEY = 'swk.leaves.vesting'      // + '.' + tag: what vests later, as `claims` last listed it
 export const HOME_KEY = 'swk.leaves.home'            // + '.' + tag: the coins a person sent home, and when
-export const CATCH_UP_KEY = 'swk.leaves.catchUp'     // + '.' + tag: the wait for another wallet's coins, and the library's catch-up time
+export const CATCH_UP_KEY = 'swk.leaves.catchUp'     // + '.' + tag: the wait for another wallet's VTXOs, and the library's catch-up time
 // A receive code is shown again while it has at least this long before it lapses.
 export const CODE_MARGIN_S = 86_400
 
@@ -2831,7 +2831,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       try { cs = await runAt(prio, 'coins'); S.coins = cs || [] } catch {}
       if (cs && releaseDone(cs, coins)) return
       if (now() >= until) {
-        throw new LeafError({ kind: 'refused', message: 'the next round did not free the coins this payment needs in time; nothing was paid, and the payment can be asked again' })
+        throw new LeafError({ kind: 'refused', message: 'the next round did not free the VTXOs this payment needs in time; nothing was paid, and the payment can be asked again' })
       }
       await sleep(RELEASE_POLL_MS)
     }
@@ -2953,7 +2953,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
       t.appendChild(tr)
     }
     c.appendChild(t)
-    c.appendChild(el('p', 'sub', 'On-chain is what the leaf wallet reads from its node. A coin received out of round and not yet refreshed is operator-confirmed: it relies on the operator and its sender not colluding until a round settles it. A round is final once its block is certified and its Bitcoin anchor buried as deep as the operator asks, which may be no Bitcoin block at all. Final is not beyond Bitcoin: if Bitcoin reorganises below it, so does Sequentia, and the round is undone until it is mined again.'))
+    c.appendChild(el('p', 'sub', 'On-chain is what the leaf wallet reads from its node. A VTXO received out of round and not yet refreshed is operator-confirmed: it relies on the operator and its sender not colluding until a round settles it. A round is final once its block is certified and its Bitcoin anchor buried as deep as the operator asks, which may be no Bitcoin block at all. Final is not beyond Bitcoin: if Bitcoin reorganises below it, so does Sequentia, and the round is undone until it is mined again.'))
     root.appendChild(c)
   }
 
@@ -2976,7 +2976,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   function renderBoard () {
     const c = card('Board')
     c.id = 'leafBoard'
-    c.appendChild(el('p', 'sub', 'Brings an on-chain coin into the operator\'s tree. The operator registers the board before it is broadcast, so a refused board spends nothing; the coin is spendable once the board is final. The fee is paid in the asset boarded unless another is named.'))
+    c.appendChild(el('p', 'sub', 'Brings an on-chain UTXO into the operator\'s tree. The operator registers the board before it is broadcast, so a refused board spends nothing; the funds are spendable once the board is final. The fee is paid in the asset boarded unless another is named.'))
     const onchain = [...leafBalances(S.balance).entries()].filter(([, v]) => v.onchain > 0n).map(([a]) => a)
     const all = [...new Set([...onchain, ...leafBalances(S.balance).keys()])]
     field(c, 'Asset', assetSelect('leafBoardAsset', onchain))
@@ -2996,13 +2996,13 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (S.last && S.last.what === 'address') {
       const a2 = el('div', 'mono'); a2.id = 'leafAddress'; a2.textContent = S.last.value.address || ''
       a2.dataset.script = S.last.value.script_pubkey || ''
-      c.appendChild(el('div', 'sub', 'An address of this wallet on the leaf wallet\'s chain, the same key as the wallet\'s own addresses: pay it to have a coin to board, or a fee coin for an exit.'))
+      c.appendChild(el('div', 'sub', 'An address of this wallet on the leaf wallet\'s chain, the same key as the wallet\'s own addresses: pay it to have a UTXO to board, or a fee UTXO for an exit.'))
       c.appendChild(a2)
     }
     if (S.boardQuote) {
       const { args, q } = S.boardQuote
       const box = el('div', 'warn leaf-quote'); box.id = 'leafBoardQuote'
-      box.appendChild(el('div', null, `Board ${amt(args.asset, args.amount)}: fee ${amt(q.fee.asset, q.fee.amount)}, the node's floor now; ${q.vsize} vB, spending ${q.inputs} coin(s). The board goes ahead only on this fee.`))
+      box.appendChild(el('div', null, `Board ${amt(args.asset, args.amount)}: fee ${amt(q.fee.asset, q.fee.amount)}, the node's floor now; ${q.vsize} vB, spending ${q.inputs} UTXO(s). The board goes ahead only on this fee.`))
       const r2 = el('div', 'row'); r2.style.marginTop = '8px'
       const ok = button('Sign and board', async () => {
         S.boardQuote = null
@@ -3073,7 +3073,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   function renderSend () {
     const c = card('Send to a receive request')
     c.id = 'leafSend'
-    c.appendChild(el('p', 'sub', 'Pays a receive request or a payment code. By a channel: when the text names the receiver\'s channel in the asset and this wallet\'s channel there can pay it, at once and with no round. By a leaf: out of round, coins of the asset, those furthest from their exit date first, each into a checkpoint, then the reassignment into the receiver\'s leaf and the change. Either way, when the route is left to the wallet. No asset is a default.'))
+    c.appendChild(el('p', 'sub', 'Pays a receive request or a payment code. By a channel: when the text names the receiver\'s channel in the asset and this wallet\'s channel there can pay it, at once and with no round. By a leaf: out of round, VTXOs of the asset, those furthest from their exit date first, each into a checkpoint, then the reassignment into the receiver\'s leaf and the change. Either way, when the route is left to the wallet. No asset is a default.'))
     const t = el('textarea', 'mono'); t.id = 'leafSendRequest'; t.rows = 3; field(c, 'Receive request or payment code', bind(t))
     const assets = [...leafBalances(S.balance).entries()].filter(([, v]) => v.leaves > 0n).map(([a]) => a)
     field(c, 'Asset', assetSelect('leafSendAsset', assets, 'the request\'s'))
@@ -3256,7 +3256,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
   function renderBond () {
     const c = card('The operator\'s bond')
     c.id = 'leafBond'
-    c.appendChild(el('p', 'sub', 'The operator\'s equivocation bond: two messages its key signed under one coin\'s salt burn it whole. The wallet reads it at care\'s pace and, once it has seen it bonded, takes no payment out of round while it is missing or in notice, nor more than it is worth. It also watches its evidence against the chain and sends the slash itself should the operator key sign twice.'))
+    c.appendChild(el('p', 'sub', 'The operator\'s equivocation bond: two messages its key signed under one VTXO\'s salt burn it whole. The wallet reads it at care\'s pace and, once it has seen it bonded, takes no payment out of round while it is missing or in notice, nor more than it is worth. It also watches its evidence against the chain and sends the slash itself should the operator key sign twice.'))
     const b = S.bond
     if (!b) c.appendChild(el('div', 'muted', 'Not read yet in this page.'))
     else if (b.error) c.appendChild(errBox(b.error))
@@ -3391,7 +3391,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     for (const [k, label] of [['sync_daily_from', 'Synced daily from'], ['refresh_from', 'Refreshed from (the free window)'], ['home_from', 'Taken home from'], ['exit_by', 'Exit by']]) {
       if (co[k] != null) d.appendChild(kv(label, when(co[k], s.now)))
     }
-    if (co.exit_fee) d.appendChild(kv('Exit fee coin', [co.exit_fee.fee_coin, co.exit_fee.note].filter(Boolean).join(': ')))
+    if (co.exit_fee) d.appendChild(kv('Exit fee UTXO', [co.exit_fee.fee_coin, co.exit_fee.note].filter(Boolean).join(': ')))
     if (co.batch_profile) { d.dataset.batchProfile = co.batch_profile; d.appendChild(kv('Batch', co.batch_profile === 'issuer-operated' ? 'issuer-operated: its sweep can only burn' : co.batch_profile + ': its sweep pays the operator')) }
     if (co.landing) {
       d.dataset.landing = co.landing
@@ -3432,7 +3432,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     if (S.quote) {
       const q = el('div', 'warn leaf-quote')
       q.id = 'leafQuote'
-      q.appendChild(el('div', null, 'Settle now: each coin is given up for one new leaf in the next round, under a fresh key. The operator\'s fee, coin by coin, before anything is signed:'))
+      q.appendChild(el('div', null, 'Settle now: each VTXO is given up for one new leaf in the next round, under a fresh key. The operator\'s fee, VTXO by VTXO, before anything is signed:'))
       for (const qc of S.quote.coins || []) q.appendChild(el('div', 'sub', `${short(qc.leaf_id)}: fee ${amt(qc.asset, qc.fee)}, ${qc.ppm} ppm of ${qc.value} (the wallet's bound ${qc.bound_ppm} ppm)`))
       const r = el('div', 'row'); r.style.marginTop = '8px'
       const ok = button('Sign and hand over', () => confirmSettle(), 'primary'); ok.id = 'btnLeafSettleConfirm'
@@ -3442,7 +3442,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     }
     const others = (S.coins || []).filter((x) => !HELD.has(x.state))
     if (others.length) {
-      const d = el('details'); d.appendChild(el('summary', 'sub', `${others.length} coin(s) no longer held (spent, exited, lost)`))
+      const d = el('details'); d.appendChild(el('summary', 'sub', `${others.length} VTXO(s) no longer held (spent, exited, lost)`))
       for (const co of others) d.appendChild(coinCard(co, s))
       c.appendChild(d)
     }
@@ -3457,7 +3457,7 @@ export function mountLeaves (ctx, root, settingsRoot) {
     c.appendChild(el('p', 'sub', 'The leaf is taken on-chain from its record alone, without the operator: each node of its path, then, once the exit delay has run, the claim to one of this wallet\'s addresses. Each run goes as far as the chain allows; run it again, or let sync move it on, until the claim is final.'))
     c.appendChild(kv('Leaf', S.drill.leaf))
     c.appendChild(kv('Its state now', coin ? coin.state : 'unknown'))
-    if (coin && coin.state === 'exited') c.appendChild(el('div', 'status ok leaf-final', 'The claim is final: the coin is on-chain, in this wallet.'))
+    if (coin && coin.state === 'exited') c.appendChild(el('div', 'status ok leaf-final', 'The claim is final: the funds are on-chain, in this wallet.'))
     S.drill.runs.forEach((r, i) => {
       const d = el('div', 'leaf-drill-run'); d.dataset.run = String(i)
       if (r.error) { d.appendChild(el('div', null, `Run ${i + 1}: refused`)); d.appendChild(errBox(r.error)) } else {

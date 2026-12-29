@@ -101,7 +101,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | You can send up to … BTC this way now. | `BTC_WORDS.upTo`, text |
 | Your Bitcoin address does not hold all of it, so the rest comes from what you hold for instant payments. | `BTC_WORDS.inTwo`, text |
 | a description hash is 64 hex characters | error |
-| refused: a payment from the ark could hold the wallet's coins longer than the … blocks and the exit delay it allows | error |
+| refused: a payment from the ark could hold the wallet's VTXOs longer than the … blocks and the exit delay it allows | error |
 | refused: the ark's server … … fee to board … sat, more than the … sat the wallet pays by itself | error |
 | the ark does not pay this destination | error |
 | the ark made an invoice that does not commit to the description asked for | error |
@@ -154,7 +154,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | my change output is missing from the round; refusing to sign | error |
 | need at least … atoms to mix one denomination; have … | error |
 | no open round is mixing that asset right now | error |
-| no transparent coins of that asset to mix | error |
+| no transparent UTXOs of that asset to mix | error |
 | one of my mixed outputs is missing from the round; refusing to sign | error |
 | round failed: no reason given | error |
 | round … is no longer available: … | error |
@@ -168,7 +168,7 @@ the page may show other words for it, and keeps this under "Technical details".
 
 | Text | Kind |
 |---|---|
-| a coin I registered is missing from the round; refusing to sign | error |
+| a UTXO I registered is missing from the round; refusing to sign | error |
 | coinjoin is not initialised | error |
 | coordinator HTTP … | error |
 | no open round is mixing SBTC right now | error |
@@ -192,10 +192,9 @@ the page may show other words for it, and keeps this under "Technical details".
 | Broadcast … | `done.textContent` |
 | Check it and add it to this wallet's list | text |
 | Checked before signing | text |
-| Coin and path | text |
 | Fee rate (atoms of the dripped asset per 1,000 vB) | text |
-| Find the coins it holds | text |
-| Fund it from this wallet: add this wallet's coins for what the inputs do not cover, and the change | text |
+| Find the UTXOs it holds | text |
+| Fund it from this wallet: add this wallet's UTXOs for what the inputs do not cover, and the change | text |
 | Input …, as the request calls it | text |
 | Input …, checked against the chain | text |
 | It names itself | text |
@@ -214,6 +213,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | This wallet's contract key (… | text |
 | This wallet's contract key (…): | text |
 | This wallet's contract key (…): … | text |
+| UTXO and path | text |
 | Use this template | text |
 | Values the spender chose | text |
 | What it does | text |
@@ -221,21 +221,21 @@ the page may show other words for it, and keeps this under "Technical details".
 | What it spends | text |
 | What this spend | text |
 | What this spend does | text |
-| Where the coins go | text |
+| Where the UTXOs go | text |
 | Who can take it | text |
 | Write the request by hand | text |
 | Your balance change | text |
 | address … | text |
 | choose a template first | error |
-| find the coins and choose one | error |
-| no explicit coin at this address | error |
+| find the UTXOs and choose one | error |
+| no explicit UTXO at this address | error |
 | path … (…): …. … | text |
 | recompute an instance first | error |
 | script … | text |
 | template hash … | text |
 | the drip's size did not settle | error |
 | the node refused the transaction: … | error |
-| this wallet holds too little of … in explicit coins: the spend needs … more atoms and finds … | error |
+| this wallet holds too little of … in explicit UTXOs: the spend needs … more atoms and finds … | error |
 | … (added by hand) | text |
 | … v… (carried by the kit) | text |
 | …:… is not an explicit output on the chain | error |
@@ -245,7 +245,7 @@ the page may show other words for it, and keeps this under "Technical details".
 
 | Text | Kind |
 |---|---|
-| The wallet holds too little … for the fee of taking the coins back. | error, text |
+| The wallet holds too little … for the fee of taking the funds back. | error, text |
 | broadcast failed: … | error |
 | could not fetch genesis hash: … | error |
 | fee/credit asset must not be the covenant sold asset A | error |
@@ -374,7 +374,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Moving … … so it can be sent in seconds. | `DEFAULT_WORDS.moving`, text |
 | New code | `DEFAULT_WORDS.newCode` |
 | No fees | `DEFAULT_WORDS.noFee` |
-| None of your coins can be taken home right now. Nothing was sent: try again later. | `DEFAULT_WORDS.homeNothing`, text |
+| None of your funds can be taken home right now. Nothing was sent: try again later. | `DEFAULT_WORDS.homeNothing`, text |
 | None of your … can be sent this way right now: try again in a moment. | `DEFAULT_WORDS.sendNoneNow`, text |
 | Not enough tSEQ for the stake and its fee: stake a little less, or hold an asset that can pay the fee. | `DEFAULT_WORDS.stakeFeeShort`, text |
 | Not enough tSEQ for the stake and its fee: the fee is paid in … instead, chosen below. Press Review stake again. | `DEFAULT_WORDS.stakeFeeOther`, text |
@@ -405,15 +405,15 @@ the page may show other words for it, and keeps this under "Technical details".
 | Sent … …. … | `DEFAULT_WORDS.sentLater`, text |
 | Show address | `DEFAULT_WORDS.showAddress` |
 | Show receive code | `DEFAULT_WORDS.showCode`, text |
-| Syncing… finding everything this wallet holds is taking far longer than it should. Nothing has moved, and your coins are still yours. Reload the page to start again. | `DEFAULT_WORDS.findingLong`, text |
+| Syncing… finding everything this wallet holds is taking far longer than it should. Nothing has moved, and your funds are still yours. Reload the page to start again. | `DEFAULT_WORDS.findingLong`, text |
 | Syncing… finding everything this wallet holds. | `DEFAULT_WORDS.finding`, text |
-| Syncing… the service that holds your coins for instant payments is not answering, so this wallet has not found them yet. They are still yours, and show here once it answers. | `DEFAULT_WORDS.findingStalled`, text |
+| Syncing… the service that holds your funds for instant payments is not answering, so this wallet has not found them yet. They are still yours, and show here once it answers. | `DEFAULT_WORDS.findingStalled`, text |
 | Syncing… this wallet has a long history, so finding everything it holds takes a few minutes. Nothing has moved, and it opens by itself once it has. | `DEFAULT_WORDS.findingSlow`, text |
-| Take my coins home | `DEFAULT_WORDS.homeButton`, text |
+| Take my funds home | `DEFAULT_WORDS.homeButton`, text |
 | Take them home | `DEFAULT_WORDS.homeConfirm`, text |
-| Take your coins home? | `DEFAULT_WORDS.homeTitle`, text |
+| Take your funds home? | `DEFAULT_WORDS.homeTitle`, text |
 | Taking longer than usual: this goes ahead by itself, or nothing is sent | `DEFAULT_WORDS.goesThroughLate`, text |
-| Taking your coins home… | `DEFAULT_WORDS.homeWorking`, text |
+| Taking your funds home… | `DEFAULT_WORDS.homeWorking`, text |
 | That's less than the least that can be sent in seconds ( | text |
 | That's less than the least that can be sent in seconds (… | text |
 | That's less than the least that can be sent in seconds (… … | text |
@@ -423,8 +423,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | The fee comes out of your …, so this is the most you can send. | `DEFAULT_WORDS.feeOutOfAll`, text |
 | The fee went up, so nothing was sent. Here it is with the fee now. | `DEFAULT_WORDS.feeRose`, text |
 | The same payment is already on its way: sending this pays it twice. | `DEFAULT_WORDS.sameOnItsWay`, text |
-| The service that holds your coins for instant payments is not answering, so this wallet has not found them yet. Nothing has moved. They are still yours: they show in your balance once it answers, and can be sent from then. | `DEFAULT_WORDS.findingStalledPay`, text |
-| The service that holds your coins for instant payments is not answering. Your coins are still yours: wait for it to come back, or take them home to your own address now. | `DEFAULT_WORDS.homeLine`, text |
+| The service that holds your funds for instant payments is not answering, so this wallet has not found them yet. Nothing has moved. They are still yours: they show in your balance once it answers, and can be sent from then. | `DEFAULT_WORDS.findingStalledPay`, text |
+| The service that holds your funds for instant payments is not answering. Your funds are still yours: wait for it to come back, or take them home to your own address now. | `DEFAULT_WORDS.homeLine`, text |
 | They reach your own address in about … hours, and cannot be sent until then. Open this wallet again after that to finish. | `DEFAULT_WORDS.homeWhen`, text |
 | They reach your own address shortly, and cannot be sent until then. | `DEFAULT_WORDS.homeWhen`, text |
 | This amount can’t be sent to an address right now. Send it to a receive code, or pay an invoice. | `DEFAULT_WORDS.addressShort`, text |
@@ -456,7 +456,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Your payment of … … to … was not made: nothing left your wallet. Send it again. | `DEFAULT_WORDS.notMade`, text |
 | Your wallet has not finished opening, so nothing has moved. If it does not open, reload the page. | `DEFAULT_WORDS.stillOpening`, text |
 | Your wallet is still opening; this goes on by itself once it has. | `DEFAULT_WORDS.waitOpening`, text |
-| Your wallet is taking far longer than it should to find everything it holds, so nothing has moved. Reload the page to start again; your coins are still yours. | `DEFAULT_WORDS.findingLongPay`, text |
+| Your wallet is taking far longer than it should to find everything it holds, so nothing has moved. Reload the page to start again; your funds are still yours. | `DEFAULT_WORDS.findingLongPay`, text |
 | about 10 minutes | `DEFAULT_WORDS.tenMinutes` |
 | about a minute | `DEFAULT_WORDS.aMinute`, `DEFAULT_WORDS.arrivingSoon` |
 | no operator is pinned | error |
@@ -648,13 +648,13 @@ the page may show other words for it, and keeps this under "Technical details".
 | Amount exceeds your on-chain … | text |
 | Amount exceeds your on-chain … balance. | `st.textContent`, text |
 | Another asset (paste its id) | text |
-| Another transaction is spending the coins of | text |
-| Another transaction is spending the coins of … | text |
-| Another transaction is spending the coins of …, on which this payment is built | `parentWords()`, text |
-| Another transaction is spending the coins of …, on which this payment is built: | text |
-| Another transaction is spending the coins of …, on which this payment is built: … | `parentWords()`, text |
-| Another transaction is spending the same coins: | text |
-| Another transaction is spending the same coins: … | `spendingWords()`, text |
+| Another transaction is spending the UTXOs of | text |
+| Another transaction is spending the UTXOs of … | text |
+| Another transaction is spending the UTXOs of …, on which this payment is built | `parentWords()`, text |
+| Another transaction is spending the UTXOs of …, on which this payment is built: | text |
+| Another transaction is spending the UTXOs of …, on which this payment is built: … | `parentWords()`, text |
+| Another transaction is spending the same UTXOs: | text |
+| Another transaction is spending the same UTXOs: … | `spendingWords()`, text |
 | Asking the service to open the channel to you… | status, text |
 | Asking your Lightning node to open the channel… | text |
 | Asking your Lightning node to start the channel… | text |
@@ -712,7 +712,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Connecting your node to the routing peer (your device co-signs the handshake)… | text |
 | Connecting your … | text |
 | Connecting your … Lightning node… | status, text |
-| Connection hiccup — reconnecting (your coins are safe; this will finish)… | text |
+| Connection hiccup — reconnecting (your funds are safe; this will finish)… | text |
 | Continue in background | `no.textContent`, text |
 | Contract spends need a newer wallet build: this pkg/ has no contract engine. | text |
 | Converted … staking reward…. | notice, text |
@@ -774,14 +774,14 @@ the page may show other words for it, and keeps this under "Technical details".
 | Exit from the Bitcoin ark | text |
 | Exit started for | text |
 | Exit started for … | text |
-| Exit started for … coin(s): | text |
-| Exit started for … coin(s): … | text |
-| Exit started for … coin(s): … BTC to | text |
-| Exit started for … coin(s): … BTC to … | text |
-| Exit started for … coin(s): … BTC to …, about | text |
-| Exit started for … coin(s): … BTC to …, about … | text |
-| Exit started for … coin(s): … BTC to …, about … BTC in fees. It moves on by itself every minute while this page is open. | `st.textContent`, text |
-| Exit the coins worth it | text |
+| Exit started for … VTXO(s): | text |
+| Exit started for … VTXO(s): … | text |
+| Exit started for … VTXO(s): … BTC to | text |
+| Exit started for … VTXO(s): … BTC to … | text |
+| Exit started for … VTXO(s): … BTC to …, about | text |
+| Exit started for … VTXO(s): … BTC to …, about … | text |
+| Exit started for … VTXO(s): … BTC to …, about … BTC in fees. It moves on by itself every minute while this page is open. | `st.textContent`, text |
+| Exit the VTXOs worth it | text |
 | Exiting ……: … | text |
 | Exiting ……: …, claimable at block … | text |
 | Failed to load: … | `#boot.innerHTML` |
@@ -820,7 +820,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Finished moving … to Lightning | notice, text |
 | Found a sale under way. It goes on by itself. | notice, text |
 | Found … sales under way. They go on by themselves. | notice, text |
-| Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your coins. | text |
+| Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your funds. | text |
 | Getting the price… | `line.textContent`, `quote.textContent`, text |
 | Getting your hosted node deposit address… | text |
 | Gold (troy ounce) | text |
@@ -913,7 +913,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Move … out of Lightning, on chain | text |
 | Move … to Lightning | text |
 | Moved … to Lightning | notice, text |
-| Moving the coins on your Lightning node to its own address first… | text |
+| Moving the funds on your Lightning node to its own address first… | text |
 | Name (optional) | text |
 | Network minimum: … | text |
 | Network minimum: …. | text |
@@ -928,10 +928,10 @@ the page may show other words for it, and keeps this under "Technical details".
 | No Lightning route to the other side had room for this amount, so nothing was sent. Try a smaller amount or a different offer. | `prettyErrWords()`, text |
 | No Lightning route to the person you are paying could carry this payment, so nothing was sent. Try again in a minute, or ask them for a new invoice. | text |
 | No QR code found in that image. Try another. | `status.textContent`, text |
+| No VTXO in the ark to exit. | `list.textContent`, text |
 | No block producer currently accepts | text |
 | No block producer currently accepts … | text |
 | No block producer currently accepts … for the on-chain funding fee, so it cannot be moved into Lightning yet. It becomes movable once a producer accepts it for fees. | text |
-| No coin in the ark to exit. | `list.textContent`, text |
 | No coordinator configured for this wallet ( | text |
 | No coordinator configured for this wallet (… | text |
 | No coordinator configured for this wallet (…). | `#cjStatus.textContent`, text |
@@ -1019,7 +1019,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Price feed last updated … | text |
 | Price feed last updated … ago; values may be off until it refreshes. | `b.title`, text |
 | Price feed not reached this session; shown values use cached rates of unknown age. | `b.title`, text |
-| Pricing each coin… | `list.textContent`, text |
+| Pricing each VTXO… | `list.textContent`, text |
 | Pricing the room to receive… | status, text |
 | Provisioning your Lightning BTC node… | status, text |
 | Provisioning your asset | text |
@@ -1044,7 +1044,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Recipient AID | `.previousElementSibling.textContent` |
 | Recording your previous payment… | `btn.textContent`, text |
 | Registering mixed address … of … (anonymously)… | text |
-| Registering … coin(s) for … denomination(s)… | text |
+| Registering … UTXO(s) for … denomination(s)… | text |
 | Reissuance token of | text |
 | Reissuance token of … | text |
 | Remove this encrypted wallet from the browser? Make sure you have your recovery phrase backed up. | browser question, text |
@@ -1053,9 +1053,9 @@ the page may show other words for it, and keeps this under "Technical details".
 | Replace transaction (RBF) | text |
 | Replace with a higher fee (RBF) | text |
 | Replaced by … | text |
-| Replaced by … in a block: it spent the coins of | text |
-| Replaced by … in a block: it spent the coins of … | text |
-| Replaced by … in a block: it spent the coins of …, on which this payment is built | `parentWords()`, text |
+| Replaced by … in a block: it spent the UTXOs of | text |
+| Replaced by … in a block: it spent the UTXOs of … | text |
+| Replaced by … in a block: it spent the UTXOs of …, on which this payment is built | `parentWords()`, text |
 | Replaced by …… | text |
 | Replaced by …… in a block | `spendingWords()`, text |
 | Replaces … | text |
@@ -1081,14 +1081,15 @@ the page may show other words for it, and keeps this under "Technical details".
 | Same payment as …, at a higher fee | text |
 | Save label | text |
 | Scan a QR code | text |
+| See your UTXOs and their addresses, and consolidate them | text |
 | Self-custodial subject to disclosed clawback and co-sign powers. | text |
 | Send failed: … | `#oampSignCallbackStatus.textContent`, text |
-| Send mixed coins to the bridge | text |
+| Send mixed funds to the bridge | text |
 | Send one restricted asset at a time | error, text |
 | Send to | text |
 | Sending Bitcoin to be pegged as SBTC… | text |
 | Sending it to the network… | text |
-| Sending the mixed coins back as Bitcoin… | text |
+| Sending the mixed funds back as Bitcoin… | text |
 | Sending… | `#oampSignCallbackStatus.innerHTML` |
 | Sends a small transaction to yourself that spends this one and pays a higher fee, so a producer takes both together. | text |
 | Sends the same payment again at a higher fee. The fee can be paid in any asset you hold that producers accept. | text |
@@ -1123,7 +1124,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Signing &amp; submitting… | `st.innerHTML` |
 | Signing and sending the channel funding… | text |
 | Signing and sending the on-chain deposit… | text |
-| Signing my own coins… | text |
+| Signing my own UTXOs… | text |
 | Signing… | `st.innerHTML` |
 | Silver (troy ounce) | text |
 | Something went wrong - please try again. | `prettyErrWords()`, text |
@@ -1138,8 +1139,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | Starting… | `st.textContent` |
 | Still sending — check History after sync | `st.textContent`, text |
 | Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule. | text |
-| Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule. Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your coins. | text |
-| Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule. Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your coins. This is part of the asset's identity and cannot be added or removed later. | `b.title`, text |
+| Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule. Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your funds. | text |
+| Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule. Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your funds. This is part of the asset's identity and cannot be added or removed later. | `b.title`, text |
 | Swap: … for | text |
 | Swap: … for … | `swapLine()`, text |
 | Swapped … for | text |
@@ -1152,8 +1153,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | Syncing… showing your wallet as of | text |
 | Syncing… showing your wallet as of … | text |
 | Syncing… showing your wallet as of …. | text |
-| Take coins out of the Bitcoin ark to your Bitcoin address without the ark server, paying the Bitcoin fees from that address | text |
-| Takes coins to your Bitcoin address without the ark server: every transaction above each coin is broadcast, a block at a time, and its fee is paid by a child from your Bitcoin address's confirmed BTC. After the exit delay the coin is claimed to your address. Use it when the ark refuses you or is down; while it answers, sending to your Bitcoin address costs far less. | text |
+| Take your VTXOs out of the Bitcoin ark to your Bitcoin address without the ark server, paying the Bitcoin fees from that address | text |
+| Takes your VTXOs to your Bitcoin address without the ark server: every transaction above each VTXO is broadcast, a block at a time, and its fee is paid by a child from your Bitcoin address's confirmed BTC. After the exit delay the VTXO is claimed to your address. Use it when the ark refuses you or is down; while it answers, sending to your Bitcoin address costs far less. | text |
 | That is not an amount. | `#acErr.textContent`, text |
 | That is not enough for the whole walk: receive more BTC there first. | text |
 | That looks like a mainnet address; this is a Sequentia testnet wallet. | error, text |
@@ -1172,16 +1173,16 @@ the page may show other words for it, and keeps this under "Technical details".
 | The amount and the fee for room to receive together exceed your on-chain | text |
 | The amount and the fee for room to receive together exceed your on-chain … | text |
 | The amount and the fee for room to receive together exceed your on-chain … balance. | `st.textContent`, text |
-| The amount changed since you pressed Max, because the wallet’s coins or the fee changed. It is still all of it, less the fee. | text |
+| The amount changed since you pressed Max, because the wallet’s funds or the fee changed. It is still all of it, less the fee. | text |
 | The amount you issue now is all there will ever be: nobody, you included, can issue more. | `#isReissueHint.textContent`, text |
 | The channel was kept open for the whole time; the room in it depended on what you received and spent. The service may now close it, and what is on your side comes back to you on chain. To keep receiving, buy room again. | text |
 | The child pays … sat (… vB, … input…); the two together … sat/vB. | `line.textContent`, text |
-| The coins that would pay for this swap are held at a blinded address, and a swap that pays you at your usual address spends coins held in the clear. Send them to your usual address first, or tick "Receive at a blinded address of this wallet" - nothing was sent. | `prettyErrWords()`, text |
 | The exit could not be priced: | text |
 | The exit could not be priced: … | `list.textContent`, text |
 | The explorer does not show it right now. | text |
 | The faucet sent | text |
 | The fee is too low for the network to accept; raise the fee rate and try again. | `prettyErrWords()`, text |
+| The funds that would pay for this swap are held at a blinded address, and a swap that pays you at your usual address spends funds held in the clear. Send them to your usual address first, or tick "Receive at a blinded address of this wallet" - nothing was sent. | `prettyErrWords()`, text |
 | The network fee is paid in this asset. | `hint.textContent`, text |
 | The network relays nothing below | text |
 | The next block has room for everything waiting. | text |
@@ -1444,7 +1445,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Your fee is paid and kept: the wallet asks again each time it opens, and the room opens once the service has the …. To use it now for a smaller room, choose at most what the service can open. | text |
 | Your fee is paid and kept; the wallet asks again the next time it opens. | text |
 | Your hosted Lightning node did not complete that request, so nothing was created. It may still be starting up — try again shortly, or with a smaller amount. | `prettyErrWords()`, text |
-| Your node and its peer are signing the way back before any coin moves… | text |
+| Your node and its peer are signing the way back before any funds move… | text |
 | Your side: you can send it | text |
 | Your staking key (the site recovers this from the signature) | `#oampSignPubkeyLabel.textContent`, text |
 | Your wallet is locked; unlock it and try again. | text |
@@ -1465,7 +1466,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Your … on Lightning is ready to pay once a Bitcoin block confirms its channel. Pay the invoice then. | text |
 | Your … payment | text |
 | Your … payment … | text |
-| Your … payment … is spending the same coins | `spendingWords()`, text |
+| Your … payment … is spending the same UTXOs | `spendingWords()`, text |
 | Your … reached your Lightning node, but the service matched it to a channel that only receives, so it is not in a channel yet. It is safe on your node’s own address; move it again to put it in a channel. | `st.textContent`, text |
 | about … … | text |
 | add at least one recipient | error |
@@ -1669,11 +1670,11 @@ the page may show other words for it, and keeps this under "Technical details".
 | A trade that gives you a leaf is paid from leaves: choose Leaf to pay from too. | `LEAF_WORDS.payToo`, text |
 | Accept another wallet’s swap offer | text |
 | BTC is never a leaf: it settles over Lightning, on the chain or in the Ark. Choose Ark for BTC to settle the asset in leaves. | `LEAF_WORDS.btc`, text |
-| Cancelled: its coins are free again. | text |
+| Cancelled: its VTXOs are free again. | text |
 | Choose how the other side settles. | text |
 | Complete a swap you offered | text |
 | Complete the swap | text |
-| Completing signs your side of the reassignment the acceptance carries; the wallet checks that it keeps your coins and outputs exactly as offered, and the operator co-signs it. | text |
+| Completing signs your side of the reassignment the acceptance carries; the wallet checks that it keeps your VTXOs and outputs exactly as offered, and the operator co-signs it. | text |
 | Enter both amounts: what you give and what you want. | error, text |
 | Enter how much you receive. | error, text |
 | Fills the best on-chain order the operator’s round can take, selling … for …. Enter what you receive. | text |
@@ -1742,14 +1743,14 @@ the page may show other words for it, and keeps this under "Technical details".
 | After a sync, at most every ten minutes, the wallet takes up every claim named for one of its addresses and signs a refresh plan for a leaf of a round once its refresh could run within ten days, so a closed wallet keeps it across its expiry. A leaf received or boarded out of round is free to pay, and is refreshed into a round once its refresh could run within ten days. A planned leaf is paid out of round by no wallet: a payment the unplanned leaves cannot cover gives the planned leaves it needs up in the next round and is made once that round is final, by itself. Release does that for one plan now. | text |
 | Amount, in atoms | text |
 | Amount, in atoms (optional) | text |
-| An address of this wallet on the leaf wallet's chain, the same key as the wallet's own addresses: pay it to have a coin to board, or a fee coin for an exit. | text |
+| An address of this wallet on the leaf wallet's chain, the same key as the wallet's own addresses: pay it to have a UTXO to board, or a fee UTXO for an exit. | text |
 | Ask the testnet faucet to pay it | text |
 | Asking the faucet… | text |
 | Asset to ask the faucet for | text |
 | At the start of the last command | text |
 | Balances per rail | text |
-| Board …: fee …, the node's floor now; … vB, spending … coin(s). The board goes ahead only on this fee. | text |
-| Brings an on-chain coin into the operator's tree. The operator registers the board before it is broadcast, so a refused board spends nothing; the coin is spendable once the board is final. The fee is paid in the asset boarded unless another is named. | text |
+| Board …: fee …, the node's floor now; … vB, spending … UTXO(s). The board goes ahead only on this fee. | text |
+| Brings an on-chain UTXO into the operator's tree. The operator registers the board before it is broadcast, so a refused board spends nothing; the funds are spendable once the board is final. The fee is paid in the asset boarded unless another is named. | text |
 | Broadcast on these fees | text |
 | By a channel | text |
 | By a leaf | text |
@@ -1766,7 +1767,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Every refusal the leaf wallet made, in its own words. | text |
 | Every way the wallet can move value, side by side, each with its own balance and controls, and the developer tools. | `MODE_WORDS.developerLine`, text |
 | Exit delay asked, in 512-second units (optional) | text |
-| Exit fee coin | text |
+| Exit fee UTXO | text |
 | Finding what your wallet holds… | text |
 | Its state now | text |
 | Join an operator | text |
@@ -1796,14 +1797,14 @@ the page may show other words for it, and keeps this under "Technical details".
 | Not run yet in this page. | text |
 | Not yet: this wallet is settling what it was just paid, and takes a new instant payment once that is done, in a few minutes. Nothing was signed. | `BOND_WORDS.holding`, text |
 | On the testnet, the faucet can pay this request as a leaf. | text |
-| On-chain is what the leaf wallet reads from its node. A coin received out of round and not yet refreshed is operator-confirmed: it relies on the operator and its sender not colluding until a round settles it. A round is final once its block is certified and its Bitcoin anchor buried as deep as the operator asks, which may be no Bitcoin block at all. Final is not beyond Bitcoin: if Bitcoin reorganises below it, so does Sequentia, and the round is undone until it is mined again. | text |
+| On-chain is what the leaf wallet reads from its node. A VTXO received out of round and not yet refreshed is operator-confirmed: it relies on the operator and its sender not colluding until a round settles it. A round is final once its block is certified and its Bitcoin anchor buried as deep as the operator asks, which may be no Bitcoin block at all. Final is not beyond Bitcoin: if Bitcoin reorganises below it, so does Sequentia, and the round is undone until it is mined again. | text |
 | One figure per asset, and the wallet chooses how value moves. | `MODE_WORDS.userLine`, text |
 | Open in the next round | text |
 | Open: the leaves to give up (comma separated; every live leaf of one asset when empty) | text |
 | Operator key (pinned) | text |
 | Operator server URL | text |
 | Paying through the next round | text |
-| Pays a receive request or a payment code. By a channel: when the text names the receiver's channel in the asset and this wallet's channel there can pay it, at once and with no round. By a leaf: out of round, coins of the asset, those furthest from their exit date first, each into a checkpoint, then the reassignment into the receiver's leaf and the change. Either way, when the route is left to the wallet. No asset is a default. | text |
+| Pays a receive request or a payment code. By a channel: when the text names the receiver's channel in the asset and this wallet's channel there can pay it, at once and with no round. By a leaf: out of round, VTXOs of the asset, those furthest from their exit date first, each into a checkpoint, then the reassignment into the receiver's leaf and the change. Either way, when the route is left to the wallet. No asset is a default. | text |
 | Plan … · … · leaf … · … | text |
 | Plans cancelled (their leaf moved) | text |
 | Receive request or payment code | text |
@@ -1814,7 +1815,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Run …: refused | text |
 | Run …: … | text |
 | Send to a receive request | text |
-| Settle now: each coin is given up for one new leaf in the next round, under a fresh key. The operator's fee, coin by coin, before anything is signed: | text |
+| Settle now: each VTXO is given up for one new leaf in the next round, under a fresh key. The operator's fee, VTXO by VTXO, before anything is signed: | text |
 | Show an on-chain address | text |
 | Sign and board | text |
 | Sign and hand over | text |
@@ -1823,7 +1824,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Synced daily from | text |
 | Taken home from | text |
 | That's less than the least that can be sent in seconds. Nothing was sent. | text |
-| The claim is final: the coin is on-chain, in this wallet. | text |
+| The claim is final: the funds are on-chain, in this wallet. | text |
 | The faucet paid … into this request; the wallet reads it from its mailbox. | `d.textContent`, text |
 | The faucet refused: | text |
 | The faucet refused: … | `d.textContent`, text |
@@ -1833,7 +1834,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | The operator could not be reached: … | text |
 | The operator serves these assets issuer-operated: each round's float is minted by the issuer through its mint limiter, and every batch's sweep can only burn. Supply asks the operator for its report and reads each mint and burn it lists again on this wallet's node; it does not prove the list complete. | text |
 | The operator's bond | text |
-| The operator's equivocation bond: two messages its key signed under one coin's salt burn it whole. The wallet reads it at care's pace and, once it has seen it bonded, takes no payment out of round while it is missing or in notice, nor more than it is worth. It also watches its evidence against the chain and sends the slash itself should the operator key sign twice. | text |
+| The operator's equivocation bond: two messages its key signed under one VTXO's salt burn it whole. The wallet reads it at care's pace and, once it has seen it bonded, takes no payment out of round while it is missing or in notice, nor more than it is worth. It also watches its evidence against the chain and sends the slash itself should the operator key sign twice. | text |
 | The operator's side | text |
 | The operator's side, in atoms | text |
 | The payment changed since it was shown, so nothing was sent. | `QUOTE_CHANGED_WORDS`, text |
@@ -1873,8 +1874,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | transaction …: … vB, fee …, paid from … | text |
 | · a state sent, not answered | text |
 | · held as … | text |
+| … VTXO(s) no longer held (spent, exited, lost) | text |
 | … channel … · ……… | text |
-| … coin(s) no longer held (spent, exited, lost) | text |
 | … · … · …… · to … | text |
 | …: fee …, … ppm of … (the wallet's bound … ppm) | text |
 | …: the unplanned leaves fall short, so … planned leaf(s) (…) are given up in the next round for leaves no plan names; the payment is asked again once that round is final. | text |
@@ -2044,8 +2045,8 @@ the page may show other words for it, and keeps this under "Technical details".
 
 | Text | Kind |
 |---|---|
-| A coin this transaction spends has already been spent, most likely by another payment from this wallet that it had not seen yet. Nothing was sent: refresh and try again. | text |
-| A coin this transaction spends is already spent by a transaction still waiting for a block. Nothing was sent: wait for that one to confirm, or speed it up, then try again. | text |
+| A UTXO this transaction spends has already been spent, most likely by another payment from this wallet that it had not seen yet. Nothing was sent: refresh and try again. | text |
+| A UTXO this transaction spends is already spent by a transaction still waiting for a block. Nothing was sent: wait for that one to confirm, or speed it up, then try again. | text |
 | A transaction must pay its fee in exactly one asset. Nothing was sent: choose a single fee asset and try again. | text |
 | An amount in this transaction is too small for the network to relay. Nothing was sent: send a larger amount. | text |
 | An order on the book can only take | text |
@@ -2066,7 +2067,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | The asset’s supervision rules refuse this transfer. Nothing was sent: check the asset’s terms with its issuer. | text |
 | The fee is too low for the network to accept, or the node does not accept that fee asset. Nothing was sent: raise the fee rate, or pay the fee in another asset, and try again. | text |
 | The network is too busy to take this transaction at its fee. Nothing was sent: raise the fee rate and try again. | text |
-| The network refused this because a supervised asset cannot pay the fee of a transaction that spends coins held at a blinded address. Nothing was sent: pay the fee in another asset, or first send those coins to your usual address, paying that fee in another asset. | text |
+| The network refused this because a supervised asset cannot pay the fee of a transaction that spends UTXOs held at a blinded address. Nothing was sent: pay the fee in another asset, or first send those UTXOs to your usual address, paying that fee in another asset. | text |
 | The network refused this transaction, so nothing was sent. Refresh and try again; if it is refused again, the wallet’s log in the browser console has the reason. | `nodeRejectText()`, text |
 | The transaction this one would replace does not allow replacement. Nothing was sent: wait for it to confirm, or speed it up with a child payment instead. | text |
 | This asset is frozen by its supervisor, so it cannot move right now. Nothing was sent. | text |
@@ -2147,7 +2148,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Text | Kind |
 |---|---|
 | What you received in the last hour or so cannot back this sale yet: try again a little later. | error, text |
-| Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation. | text |
+| Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or join them first: open Settings, Your UTXOs, and press Consolidate UTXOs. You can swap after one Bitcoin confirmation. | text |
 | Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation. | text |
 | no UTXOs a buyer would accept | error |
 | not enough confirmed BTC for the amount and the network fee | error |
@@ -2371,7 +2372,7 @@ the page may show other words for it, and keeps this under "Technical details".
 
 | Text | Kind |
 |---|---|
-| …:… is not an explicit coin | error |
+| …:… is not an explicit UTXO | error |
 | …:… is spent | error |
 
 ## restricted-trade.js
@@ -2398,6 +2399,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | This wallet is not yet approved for this asset. | `RESTRICTED_WORDS.reasons.category`, `RESTRICTED_WORDS.reasons.not_whitelisted`, text |
 | This wallet is not yet known to this asset's issuer. | `RESTRICTED_WORDS.reasons.unregistered`, text |
 | This wallet is paused for this asset by its issuer. | `RESTRICTED_WORDS.reasons.frozen`, text |
+| UTXO …:… is not … | error, text |
 | You also get …. | `RESTRICTED_WORDS.viaKeep`, text |
 | Your bitcoin bought …. It buys … by itself as soon as an offer allows; until then the … is yours. | `RESTRICTED_WORDS.viaWaiting`, text |
 | Your bitcoin bought …. It buys … once its issuer approves this wallet; until then the … is yours. | `RESTRICTED_WORDS.viaApproval`, text |
@@ -2405,24 +2407,23 @@ the page may show other words for it, and keeps this under "Technical details".
 | a fill below the order's least lot … | error |
 | a fill of … of … | error |
 | a remainder below the order's least lot … | error |
-| coin …:… is not … | error |
+| the UTXOs hold … of …, … of … | error |
+| the UTXOs hold … of …, … of …, … of the fee … | error |
 | the asset is not one its policy server co-signs | error |
-| the coins hold … of …, … of … | error |
-| the coins hold … of …, … of …, … of the fee … | error |
 | the enclave policy key disagrees with the verified asset | error |
 | the fee is never paid in the restricted asset | error |
 | the fee is paid in an asset other than the one bought | error |
 | the fee is paid in an asset other than the one sold | error |
-| the maker named a coin of ours | error |
+| the maker named a UTXO of ours | error |
 | the maker named no change script | error |
 | the maker signed another transaction | error |
-| the maker's coins are not its enclave's | error |
-| the maker's coins are not the price's asset | error |
-| the maker's coins include ours | told to the other side |
+| the maker's UTXOs are not its enclave's | error |
+| the maker's UTXOs are not the price's asset | error |
+| the maker's UTXOs include ours | told to the other side |
 | the maker's signatures have already expired | error |
 | the offer's policy key is not the one its policy server lists | error |
 | the order holds another asset | error |
-| the order's coin is not at the script its terms build | error |
+| the order's UTXO is not at the script its terms build | error |
 | the order's policy key is not the one its policy server lists | error |
 | the policy server lists no policy key for the asset | error |
 | the policy server named another transaction (…); the trade … is followed | error |
@@ -2571,26 +2572,26 @@ the page may show other words for it, and keeps this under "Technical details".
 | Leave this pool, then join the other one. | text |
 | Moving now would leave too little with this pool to pay for a move after it. | text |
 | Moving now would leave too little with this pool to pay for a move after it. Leave this pool, then join the other one. | text |
-| Nothing moved; your coins are where they were. Open the step again to see today’s figures. | text |
+| Nothing moved; your funds are where they were. Open the step again to see today’s figures. | text |
 | Nothing was sent. | text |
 | Nothing was sent. Here it is again with today’s figures. | text |
 | Pick a pool above, or paste a pool’s key. | text |
-| Something changed since this was shown: the network’s fee, or a coin it uses. | text |
-| Something changed since this was shown: the network’s fee, or a coin it uses. Nothing was sent. Here it is again with today’s figures. | text |
-| The network did not take this step. Nothing moved; your coins are where they were. | text |
-| The network did not take this step. Nothing moved; your coins are where they were. Try again in a few minutes. | text |
+| Something changed since this was shown: the network’s fee, or a UTXO it uses. | text |
+| Something changed since this was shown: the network’s fee, or a UTXO it uses. Nothing was sent. Here it is again with today’s figures. | text |
+| The network did not take this step. Nothing moved; your funds are where they were. | text |
+| The network did not take this step. Nothing moved; your funds are where they were. Try again in a few minutes. | text |
 | The network did not take this step: its fee is less than the network asks for today. | text |
-| The network did not take this step: its fee is less than the network asks for today. Nothing moved; your coins are where they were. Open the step again to see today’s figures. | text |
+| The network did not take this step: its fee is less than the network asks for today. Nothing moved; your funds are where they were. Open the step again to see today’s figures. | text |
 | This wallet’s staking history is too long to read here. | text |
 | Today’s network fees have not been read yet, so nothing was built. Nothing was done. | text |
 | Try again in a few minutes. | text |
 | Your stake is not affected and can still be taken back; the membership can be left once fees are lower. | text |
-| a coin in the explorer’s list has an invalid txid | error |
-| a coin in the explorer’s list has no confirmed status | error |
-| a coin in the explorer’s list has no value | error |
-| a coin in the explorer’s list has no vout | error |
-| a coin in the explorer’s list is not an object | error |
-| a confirmed coin in the explorer’s list has no block height | error |
+| a UTXO in the explorer’s list has an invalid txid | error |
+| a UTXO in the explorer’s list has no confirmed status | error |
+| a UTXO in the explorer’s list has no value | error |
+| a UTXO in the explorer’s list has no vout | error |
+| a UTXO in the explorer’s list is not an object | error |
+| a confirmed UTXO in the explorer’s list has no block height | error |
 | a delegation output has an unreadable value | error |
 | a history page with no transaction in a block | error |
 | a payment to the staking address this wallet has not read yet | error |
@@ -2614,18 +2615,18 @@ the page may show other words for it, and keeps this under "Technical details".
 | history page anchor … moved out of its block | error |
 | history page anchor … vanished | error |
 | invalid transaction id | error |
-| no answer for a coin this join spends | error |
+| no answer for a UTXO this join spends | error |
 | not a transaction | error |
 | that is your own staking key; delegating to yourself is what already happens with no pool at all | error |
+| the UTXO set aside for joining holds more than the record and its fee | error |
 | the chain is crossing the height where staking signatures change; try again in a minute | error |
 | the chain tip changed across history pages | error |
-| the coin set aside for joining holds more than the record and its fee | error |
 | the explorer named spender … for …:… but returned 404 | error |
 | the explorer names no spender of …:… | error |
+| the explorer’s UTXO list and its transaction disagree | error |
+| the explorer’s UTXO list is not a list | error |
 | the explorer’s answer for … is not that transaction | error |
 | the explorer’s answer for …:… says nothing of its spender | error |
-| the explorer’s coin list and its transaction disagree | error |
-| the explorer’s coin list is not a list | error |
 | the explorer’s delegation answer has an invalid signer key | error |
 | the explorer’s delegation answer has an unreadable age | error |
 | the explorer’s delegation answer has no signer field | error |
@@ -2673,7 +2674,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Choose another pool | `STAKE_WORDS.chooseAnother`, text |
 | Comes back to this wallet | `STAKE_WORDS.rowBack`, text |
 | Could not check for joins waiting from another device: if one is waiting, it could still put this wallet in another pool once you leave. | `STAKE_WORDS.leaveWaitingUnchecked`, text |
-| Could not read this wallet’s coins just now, so nothing was opened. Try again in a moment. | `STAKE_WORDS.coinsNotRead`, text |
+| Could not read this wallet’s UTXOs just now, so nothing was opened. Try again in a moment. | `STAKE_WORDS.coinsNotRead`, text |
 | Could not read where this wallet stands. | `STAKE_WORDS.couldNotRead`, text |
 | Has promised to pay nothing: it keeps what its blocks earn. | text |
 | In a pool: your stake makes blocks through the pool below. Your stake has not moved. | `STAKE_WORDS.inPool`, text |
@@ -2708,8 +2709,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | Returning to this wallet · waiting for the network to confirm it | `STAKE_WORDS.returning`, text |
 | Returning to your wallet: | `STAKE_WORDS.returnSent`, text |
 | Send all my tSEQ to myself | `STAKE_WORDS.sendAllToSelf`, text |
-| Some of the tSEQ this join needs is in confidential coins, which a join cannot spend. Send all of your | text |
-| Some of the tSEQ this join needs is in confidential coins, which a join cannot spend. Send all of your tSEQ to yourself, then try again once that payment is in a block. | `STAKE_WORDS.joinCoinsConfidential`, text |
+| Some of the tSEQ this join needs is in confidential UTXOs, which a join cannot spend. Send all of your | text |
+| Some of the tSEQ this join needs is in confidential UTXOs, which a join cannot spend. Send all of your tSEQ to yourself, then try again once that payment is in a block. | `STAKE_WORDS.joinCoinsConfidential`, text |
 | Some of the tSEQ this join needs is not in a block yet: try again once it is, in about a minute. | `STAKE_WORDS.joinCoinsArriving`, text |
 | Something changed since this was shown, and that step cannot be offered now. Nothing was sent. | `STAKE_WORDS.stepGone`, text |
 | Staked from this wallet. Once a stake’s lock has passed, Take back stops it counting as stake at once, | text |
@@ -2725,18 +2726,18 @@ the page may show other words for it, and keeps this under "Technical details".
 | The network did not take this …: …. | `STAKE_WORDS.notTaken`, text |
 | The network has not shown this join. You can join again: only one of the two can go through. | `STAKE_WORDS.joinUnseen`, text |
 | The network has not shown this …. | `STAKE_WORDS.stepUnseen`, text |
-| The network is already holding an earlier step from this wallet that uses these coins. This screen shows | text |
-| The network is already holding an earlier step from this wallet that uses these coins. This screen shows where you stand once it reaches a block. | `STAKE_WORDS.earlierHeld`, text |
+| The network is already holding an earlier step from this wallet that uses these UTXOs. This screen shows | text |
+| The network is already holding an earlier step from this wallet that uses these UTXOs. This screen shows where you stand once it reaches a block. | `STAKE_WORDS.earlierHeld`, text |
 | The payment for this join is in a block, the join itself is not. You can join again: only one of the two can go through. | `STAKE_WORDS.joinPaid`, text |
 | The payment for this join is waiting for a block, and the network has not shown the join itself. You can join again: | text |
 | The payment for this join is waiting for a block, and the network has not shown the join itself. You can join again: only one of the two can go through. | `STAKE_WORDS.joinPayHeld`, text |
 | Then taking it back | `STAKE_WORDS.thenRow`, text |
 | This browser did not let the wallet save what it read about your pool steps. What you see is right; | text |
 | This browser did not let the wallet save what it read about your pool steps. What you see is right; it is saved at the next reading. | `STAKE_WORDS.notSaved`, text |
-| This join did not go through: its coins were used by another payment from this wallet. | `STAKE_WORDS.joinUsed`, text |
+| This join did not go through: its UTXOs were used by another payment from this wallet. | `STAKE_WORDS.joinUsed`, text |
 | This join was not included in time. You can join again. | `STAKE_WORDS.joinLate`, text |
-| This join would not spend the same coins as the earlier one, so the earlier one could still go | text |
-| This join would not spend the same coins as the earlier one, so the earlier one could still go through later. Nothing was sent. | `STAKE_WORDS.joinNotFamily`, text |
+| This join would not spend the same UTXOs as the earlier one, so the earlier one could still go | text |
+| This join would not spend the same UTXOs as the earlier one, so the earlier one could still go through later. Nothing was sent. | `STAKE_WORDS.joinNotFamily`, text |
 | This needs its fee paid in tSEQ, which this wallet cannot do just now. Nothing was sent. | `STAKE_WORDS.sendAllNoFee`, text |
 | This pool has announced a change to what it pays, from about … (in … blocks): | text |
 | This pool has announced a change to what it pays, from about … (in … blocks): … If you do not accept it, leave the pool before then. | `STAKE_WORDS.policyChange`, text |
@@ -2749,8 +2750,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | This step could not be noted in this browser, so nothing was sent. | `STAKE_WORDS.noteFailed`, text |
 | Today’s network fees could not be read, so joining, moving, leaving and taking back wait. Nothing was done. | `STAKE_WORDS.ratesFailed`, text |
 | Try again | `STAKE_WORDS.tryAgain` |
-| Two earlier joins of this wallet are still waiting, and a new join cannot be built from the coins of | text |
-| Two earlier joins of this wallet are still waiting, and a new join cannot be built from the coins of both. Send all of your tSEQ to yourself: once that payment is in a block, neither can go through, and you can join. | `STAKE_WORDS.joinFamiliesApart`, text |
+| Two earlier joins of this wallet are still waiting, and a new join cannot be built from the UTXOs of | text |
+| Two earlier joins of this wallet are still waiting, and a new join cannot be built from the UTXOs of both. Send all of your tSEQ to yourself: once that payment is in a block, neither can go through, and you can join. | `STAKE_WORDS.joinFamiliesApart`, text |
 | Until it can be read again, your balance counts the pool membership as it was read at …. | `STAKE_WORDS.keptReading`, text |
 | What was signed is not what this step was built as, so nothing was sent. | `STAKE_WORDS.signedDiffers`, text |
 | With your stake in it, this pool holds … of all stake: a third or more. | `STAKE_WORDS.poolLargeNow`, text |
@@ -2764,7 +2765,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Your stake makes blocks through this pool. Your stake does not move, and the pool can never spend it. You can leave without asking anyone. What you trust the pool with is paying you what it promised. | `STAKE_WORDS.joinBody`, text |
 | Your stake stops making blocks through this pool. This does not take your stake back: your tSEQ stays | text |
 | Your stake stops making blocks through this pool. This does not take your stake back: your tSEQ stays staked, and you can join another pool. | `STAKE_WORDS.leaveBody`, text |
-| a coin it spends is already spent, or not known to the network yet | `STAKE_WORDS.reasonSpent` |
+| a UTXO it spends is already spent, or not known to the network yet | `STAKE_WORDS.reasonSpent` |
 | about two weeks (2,016 Bitcoin blocks) | `STAKE_WORDS.thenValue` |
 | an amount in it is too small for the network to carry | `STAKE_WORDS.reasonDust` |
 | at least … | `STAKE_WORDS.atLeast` |
@@ -3114,7 +3115,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Market · … (best offer) | text |
 | No Lightning offers for …/… yet · the orders in the book rest on-chain · trade them on-chain. | `lnEmptyWhy()`, text |
 | No Lightning offers for …/… yet · the orders shown in the book rest on-chain · set both sides to On-chain to trade them. | `#swRate.textContent`, text |
-| No asset this wallet holds can pay the network fee for taking …: receive a little of an asset the network accepts for fees, and Reclaim can take them back at once. The coins stay in the order until then. | error, text |
+| No asset this wallet holds can pay the network fee for taking …: receive a little of an asset the network accepts for fees, and Reclaim can take them back at once. The funds stay in the order until then. | error, text |
 | No crossable offers yet · set both amounts to rest an order (their ratio is your price). | `#swRate.textContent`, text |
 | No market between | text |
 | No market between … | text |
@@ -3205,7 +3206,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Re-posting… | `b.textContent` |
 | Re-sending your order to the seller … | text |
 | Re-sending your order to the seller … (attempt …) | status, text |
-| Receive at a blinded address of this wallet Unticked, you receive at your usual address and the amount and asset are public on chain, like any transfer. Ticked, a maker who completes the swap blinds the output that pays you: on chain its amount and asset are hidden. The coins stay in this wallet: they count in your balance, spend like any other and come back with your recovery phrase, and you can bring them to your usual address at any time by sending them to yourself. What a blinded address means | `box.innerHTML` |
+| Receive at a blinded address of this wallet Unticked, you receive at your usual address and the amount and asset are public on chain, like any transfer. Ticked, a maker who completes the swap blinds the output that pays you: on chain its amount and asset are hidden. The funds stay in this wallet: they count in your balance, spend like any other and come back with your recovery phrase, and you can bring them to your usual address at any time by sending them to yourself. What a blinded address means | `box.innerHTML` |
 | Receiving … over Lightning isn’t available yet · for now, receive it on-chain. | text |
 | Receiving … over Lightning while paying Bitcoin on-chain is not settled by this build yet · switch your receive leg to on-chain to take this offer now. | text |
 | Reclaim your funds | text |
@@ -3313,22 +3314,22 @@ the page may show other words for it, and keeps this under "Technical details".
 | The blinded book settles confidentially on-chain · Lightning cannot hide amounts, so switch to the Unblinded book to settle over Lightning. | `b.title`, text |
 | The book holds only this much within reach of the best price now; the rest does not fill and is not rested. | `st.textContent`, text |
 | The book moved since this review opened | text |
-| The coins stay in this wallet: they count in your balance, spend like any other and come back with your recovery phrase, | text |
 | The counterparty’s on-chain lock does not match this trade · not claiming. | error, text |
 | The counterparty’s on-chain lock has the wrong amount · not claiming. | error, text |
 | The counterparty’s on-chain lock is in the wrong asset · not claiming. | error, text |
 | The fee asset is set by how this trade settles. | `#swFeePick.title`, text |
 | The fee for room to receive is still owed: | text |
 | The fee for room to receive is still owed: … | notice, text |
+| The funds stay in this wallet: they count in your balance, spend like any other and come back with your recovery phrase, | text |
 | The offer changed while you reviewed · re-quote and try again. | `OFFER_CHANGED_MSG`, text |
 | The order leaves the order book: nobody can take it any more. | text |
 | The order rests on-chain; when it fills you are credited to a payout address only this wallet controls. Reopen any time to see it. | text |
 | The order was not at a price the market had then. What did you ask for in return? The amount as the order's review showed it; if you are not sure of it, say how far off it may be. | `ask.innerHTML` |
-| The order's coins could not be read just now. Nothing was sent: they stay in the order, and Reclaim reads them afresh each time it is pressed. | error, text |
+| The order's funds could not be read just now. Nothing was sent: they stay in the order, and Reclaim reads them afresh each time it is pressed. | error, text |
 | The other side answered with a different swap from the one you reviewed, so this wallet signed nothing and nothing moved ( | text |
 | The other side answered with a different swap from the one you reviewed, so this wallet signed nothing and nothing moved (… | text |
 | The other side answered with a different swap from the one you reviewed, so this wallet signed nothing and nothing moved (…). | text |
-| The other side of that offer signed with a coin that is already spent, usually because the offer is out of date. Nothing was sent; take another offer. | text |
+| The other side of that offer signed with a UTXO that is already spent, usually because the offer is out of date. Nothing was sent; take another offer. | text |
 | The room to receive this BTC did not open in time. Nothing was traded. | text |
 | The room to receive this BTC opens after the next Bitcoin block. Nothing was traded. | text |
 | The seller isn’t responding · | text |
@@ -3645,6 +3646,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Undone: this trade did not complete. What you paid is coming back to you, within about two days. | `USER_WORDS.undone`, text |
 | Undone: this trade did not complete. What you paid is coming back to you, within about … hour…. | `USER_WORDS.undoneWithin`, text |
 | Up to … can be traded now. | `USER_WORDS.upTo`, text |
+| VTXO … is not live yet | text |
 | View in history | `USER_WORDS.viewHistory`, text |
 | Waiting for the other side to send your … | `USER_WORDS.stepWaitOther`, text |
 | Waiting for your BTC | `USER_WORDS.stepWaitBtc`, text |
@@ -3678,6 +3680,50 @@ the page may show other words for it, and keeps this under "Technical details".
 | … for … is not offered. | `USER_WORDS.notListed` |
 | … is frozen by its issuer and stays where it is until the issuer lifts the freeze. You can trade up to … now. Nothing has moved. | `USER_WORDS.chainFrozen` |
 | … stays in your wallet, to trade or send after this one. | `USER_WORDS.stays` |
+
+## utxos.js
+
+| Text | Kind |
+|---|---|
+| A UTXO is a piece of your balance: each payment you receive adds one, and so does the change of each payment you make. The more of them a payment uses, the higher its network fee, and a BTC swap on the chain can use at most 7. Consolidating joins them into one: your wallet sends them to itself in one transaction. | `UTXO_WORDS.why`, text |
+| A swap is about to pay with your BTC. You can consolidate once its payment is sent. | `UTXO_WORDS.swap`, text |
+| BTC in one UTXO | text |
+| BTC in the Ark, as VTXOs. They are not listed here and need no consolidating. | text |
+| Blinded address | `UTXO_WORDS.blinded` |
+| Change address …… | `UTXO_WORDS.change`, text |
+| Consolidate UTXOs | `UTXO_WORDS.button` |
+| Consolidate … UTXOs into one | `UTXO_WORDS.review`, text |
+| Left out | `UTXO_WORDS.leftOut` |
+| Network fee | `UTXO_WORDS.fee` |
+| None on the chain. | `UTXO_WORDS.none`, text |
+| Not sent: … | `UTXO_WORDS.failed`, text |
+| Nothing to consolidate: these UTXOs are worth less than the network fee to join them. | `UTXO_WORDS.small`, text |
+| Nothing to consolidate: you need at least two confirmed UTXOs. | `UTXO_WORDS.one`, text |
+| On the public Bitcoin chain, these addresses will be seen to belong to the same wallet. | `UTXO_WORDS.linked`, text |
+| Reading your UTXOs… | `UTXO_WORDS.reading`, text |
+| Receiving address …… | `UTXO_WORDS.receiving`, text |
+| Sending… | `UTXO_WORDS.sending` |
+| Sent. Your … | text |
+| Sent. Your … UTXOs become one with the next Bitcoin confirmation. You can close this. | `UTXO_WORDS.sent`, text |
+| Show my UTXOs | `UTXO_WORDS.open`, text |
+| The BTC stays in your wallet: only the network fee is paid. You can use it after one Bitcoin confirmation, usually about ten minutes. | `UTXO_WORDS.stays`, text |
+| To a new address of yours | `UTXO_WORDS.to`, text |
+| UTXOs become one with the next Bitcoin confirmation. You can close this. | text |
+| UTXOs into one | text |
+| You also hold | text |
+| You also hold … | text |
+| You also hold … BTC in the Ark, as VTXOs. They are not listed here and need no consolidating. | `UTXO_WORDS.inArk`, text |
+| You consolidate | `UTXO_WORDS.joined` |
+| You will have | `UTXO_WORDS.after`, text |
+| Your Bitcoin UTXOs could not be read just now. Check your connection and try again in a minute. | `UTXO_WORDS.notRead`, text |
+| Your UTXOs | `UTXO_WORDS.card`, `UTXO_WORDS.title` |
+| Your address | `UTXO_WORDS.own` |
+| Your balance is made of separate pieces, called UTXOs: one for each payment you received, and one for the change of each payment you made. See them all, with their addresses, and join your BTC ones into one. | `UTXO_WORDS.cardText`, text |
+| waiting for confirmation | `UTXO_WORDS.waiting` |
+| … BTC in one UTXO | `UTXO_WORDS.afterOne` |
+| … over the most one transaction joins: consolidate again afterwards | `UTXO_WORDS.leftMore` |
+| … still waiting for confirmation | `UTXO_WORDS.leftWaiting` |
+| … worth less than the network fee to spend | `UTXO_WORDS.leftSmall` |
 
 ## vault.js
 
@@ -3740,7 +3786,7 @@ the page may show other words for it, and keeps this under "Technical details".
 
 | Text | Kind |
 |---|---|
-| A payment of a receive request from your leaves, out of round: no transaction, and nothing paid to the operator. The coins spent keep a margin of the same asset for the fees of taking them on-chain. | text |
+| A payment of a receive request from your leaves, out of round: no transaction, and nothing paid to the operator. The VTXOs spent keep a margin of the same asset for the fees of taking them on-chain. | text |
 | A single-use receive request: a payer pays it out of round, with no transaction. The payment arrives in the wallet’s mailbox, which the wallet reads while it runs. | text |
 | ALREADY_DELEGATED: this wallet is already delegated to pool | text |
 | ALREADY_DELEGATED: this wallet is already delegated to pool … | error, text |
@@ -3749,12 +3795,12 @@ the page may show other words for it, and keeps this under "Technical details".
 | An earlier move or leave has not been shown by the network yet; confirming this leave may replace or abandon it (only one can go through). | text |
 | An earlier move or leave has not been shown by the network yet; only one can go through. | text |
 | Asked by | `PSET_WORDS.askedBy` |
-| Board a coin into your leaves? | text |
+| Board a UTXO into your leaves? | text |
 | Fee for the move | `PSET_WORDS.moveFee`, text |
 | Fees are each asset’s own atoms at the node’s floor now. The path is broadcast only on the fees shown; if they have changed, nothing is broadcast and the page hears why. | text |
-| Get coins ready for | text |
-| Get coins ready for … | text |
-| Get coins ready for …? | `PSET_WORDS.moveTitle`, text |
+| Get funds ready for | text |
+| Get funds ready for … | text |
+| Get funds ready for …? | `PSET_WORDS.moveTitle`, text |
 | Hand out a receive request for leaves? | text |
 | INVALID_PARAMS: signer must be a 66-hex compressed secp256k1 pubkey (02... or 03...) | error, text |
 | Join staking pool for | text |
@@ -3765,7 +3811,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Leave staking pool for …? | text |
 | Leaving a pool forfeits any unclaimed proportional pot rewards (if the pool shares rewards via a split pot). Claim or have your share paid out before leaving. | text |
 | Max network fee | text |
-| One transaction from the leaf wallet’s on-chain coins to the operator’s tree. The coin is a leaf once the transaction is final. | text |
+| One transaction from the leaf wallet’s on-chain UTXOs to the operator’s tree. The UTXO becomes a leaf once the transaction is final. | text |
 | Pay from your leaves? | text |
 | Receiver’s leaf key | text |
 | Returned to wallet | text |
@@ -3784,7 +3830,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Take a leaf home on-chain? | text |
 | The board goes ahead only on the fee shown. If it has changed by the time the wallet signs, nothing is signed and the page hears why. | text |
 | The leaf is taken home by this wallet alone, without the operator: the transactions of its path now, then, once its exit delay has run, the claim to one of this wallet’s addresses. The wallet carries the exit on by itself until the claim is final. | text |
-| This proves the wallet is yours. It moves no coins. | text |
+| This proves the wallet is yours. It moves no funds. | text |
 | You can leave without asking anyone. The delegation record returns to your wallet when you leave, less the network fee. | text |
 | amount must be a positive number of atoms | error |
 | asset must be a 64-hex asset id | error |
@@ -3807,7 +3853,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | unknown method: … | error |
 | … built this transaction. This is what your signature commits you to; approve it only if it is what you asked for there. | `PSET_WORDS.text` |
 | … must be a 64-hex asset id | error |
-| … needs coins on the chain for what you asked there. The wallet moves them to your own address; they stay yours, and only the fee for the move is paid. | `PSET_WORDS.moveText` |
+| … needs funds on the chain for what you asked there. The wallet moves them to your own address; they stay yours, and only the fee for the move is paid. | `PSET_WORDS.moveText` |
 
 ## xcourier.js
 

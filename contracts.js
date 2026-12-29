@@ -161,7 +161,7 @@ export function fundFromWallet (request, coins, changeAddress) {
       inputs.push({ is: 'wallet', txid: c.txid, vout: c.vout, asset, amount: c.amount })
       used.add(key(c)); got += BigInt(c.amount)
     }
-    if (got < short) throw new Error(`this wallet holds too little of ${asset} in explicit coins: the spend needs ${short} more atoms and finds ${got}`)
+    if (got < short) throw new Error(`this wallet holds too little of ${asset} in explicit UTXOs: the spend needs ${short} more atoms and finds ${got}`)
     if (got > short) r.outputs.push({ to: 'wallet', address: changeAddress, asset, amount: Number(got - short) })
   }
   r.inputs = inputs
@@ -288,7 +288,7 @@ export function approvalSections (s) {
       rows: s.inputs.flatMap(i => [
         ['Input ' + i.index, i.shown],
         ...(i.request_says ? [['Input ' + i.index + ', as the request calls it', i.request_says + ' (the request\'s word, not checked)']] : []),
-        ...((i.is === 'foreign' || i.is === 'sibling') ? [['Input ' + i.index + ', checked against the chain', i.checked_against_chain ? 'yes: the chain\'s record of the coin is what the request says' : 'no']] : [])
+        ...((i.is === 'foreign' || i.is === 'sibling') ? [['Input ' + i.index + ', checked against the chain', i.checked_against_chain ? 'yes: the chain\'s record of the UTXO is what the request says' : 'no']] : [])
       ])
     })
   }
@@ -302,7 +302,7 @@ export function approvalSections (s) {
     })
   }
   sections.push({
-    title: 'Where the coins go',
+    title: 'Where the UTXOs go',
     rows: [
       ...s.contract.change.map(c => ['The contract', c.shown]),
       ...s.payments.map(p => ['Pays output ' + p.index, p.shown + ' to script ' + p.script_pubkey]),
@@ -407,9 +407,9 @@ export function mountContracts (ctx, root) {
   i.appendChild(instOut)
 
   // Coin and path
-  const c = box('Coin and path')
+  const c = box('UTXO and path')
   const coinPick = el('select'); coinPick.id = 'contractCoin'
-  c.appendChild(button('contractFindCoins', 'Find the coins it holds', async () => {
+  c.appendChild(button('contractFindCoins', 'Find the UTXOs it holds', async () => {
     if (!state.instance) throw new Error('recompute an instance first')
     state.coins = await contractCoins(ctx.esploraFetch, state.instance.address(ctx.network()), state.instance.scriptPubkey())
     coinPick.textContent = ''
@@ -418,7 +418,7 @@ export function mountContracts (ctx, root) {
       const o = el('option', '', `${k.txid.slice(0, 16)}…:${k.vout} ${k.amount} atoms of ${(m && m.ticker) || k.asset.slice(0, 8)}${confirmed ? '' : ' (unconfirmed)'}`)
       o.value = String(n); coinPick.appendChild(o)
     }
-    if (!state.coins.length) throw new Error('no explicit coin at this address')
+    if (!state.coins.length) throw new Error('no explicit UTXO at this address')
   }))
   field(c, 'Coin', coinPick)
   const pathPick = el('select'); pathPick.id = 'contractPath'
@@ -436,7 +436,7 @@ export function mountContracts (ctx, root) {
   const reqText = area('contractRequest', 8)
   field(reqForm, 'The request: {"path", "coin", "inputs"?: [{"is": "contract"}, {"is": "wallet", ...}, {"is": "foreign", ..., "witness"}, {"is": "sibling", "coin", "instance"}], "outputs": [{"to": "contract|wallet|pay|fee|open|foreign", "address"|"script", "asset", "amount"}], "spender", "next_slots", ...}', reqText)
   const fundBox = el('input'); fundBox.type = 'checkbox'; fundBox.id = 'contractFund'
-  const fundLabel = el('label', 'field', ' Fund it from this wallet: add this wallet\'s coins for what the inputs do not cover, and the change'); fundLabel.prepend(fundBox)
+  const fundLabel = el('label', 'field', ' Fund it from this wallet: add this wallet\'s UTXOs for what the inputs do not cover, and the change'); fundLabel.prepend(fundBox)
   reqForm.appendChild(fundLabel)
   const byHand = el('input'); byHand.type = 'checkbox'; byHand.id = 'contractByHand'
   byHand.onchange = () => showSpendForm()
@@ -454,7 +454,7 @@ export function mountContracts (ctx, root) {
     const coin = (state.coins[Number(coinPick.value)] || {}).coin
     let p
     if (!dripForm.classList.contains('hide')) {
-      if (!coin) throw new Error('find the coins and choose one')
+      if (!coin) throw new Error('find the UTXOs and choose one')
       p = await prepareDrip(ctx, { template: state.template, instanceJson: state.instanceJson, coin, to: dripTo.value.trim(), amount: dripAmount.value.trim(), ratePerKvb: dripRate.value.trim() })
     } else {
       const request = JSON.parse(reqText.value)

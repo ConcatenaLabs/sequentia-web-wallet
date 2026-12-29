@@ -11,9 +11,9 @@
 // Most specific first: several codes can share a message, and the first match wins.
 const RULES = [
   [/bad-txns-inputs-missingorspent|bad-txns-spends-conflicting-tx|missing-inputs/i,
-    'A coin this transaction spends has already been spent, most likely by another payment from this wallet that it had not seen yet. Nothing was sent: refresh and try again.'],
+    'A UTXO this transaction spends has already been spent, most likely by another payment from this wallet that it had not seen yet. Nothing was sent: refresh and try again.'],
   [/txn-mempool-conflict/i,
-    'A coin this transaction spends is already spent by a transaction still waiting for a block. Nothing was sent: wait for that one to confirm, or speed it up, then try again.'],
+    'A UTXO this transaction spends is already spent by a transaction still waiting for a block. Nothing was sent: wait for that one to confirm, or speed it up, then try again.'],
   [/bip125-replacement-disallowed/i,
     'The transaction this one would replace does not allow replacement. Nothing was sent: wait for it to confirm, or speed it up with a child payment instead.'],
   [/too-long-mempool-chain/i,
@@ -21,7 +21,7 @@ const RULES = [
   [/non-BIP68-final|non-final/i,
     'This transaction is time-locked to a later block or time, so the network does not accept it yet. Nothing was sent: try again later.'],
   [/bad-txns-supervised-blinded/i,
-    'The network refused this because a supervised asset cannot pay the fee of a transaction that spends coins held at a blinded address. Nothing was sent: pay the fee in another asset, or first send those coins to your usual address, paying that fee in another asset.'],
+    'The network refused this because a supervised asset cannot pay the fee of a transaction that spends UTXOs held at a blinded address. Nothing was sent: pay the fee in another asset, or first send those UTXOs to your usual address, paying that fee in another asset.'],
   [/bad-txns-asset-frozen/i,
     'This asset is frozen by its supervisor, so it cannot move right now. Nothing was sent.'],
   [/supervision-not-active|bad-txns-supervision/i,

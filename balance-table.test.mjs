@@ -70,7 +70,7 @@ test('one figure per asset in every mode; the rails and their actions in develop
   // rails are developer mode's, and so is what is on its way; what is staked or frozen shows in both.
   assert.match(rb, /if\(devMode\(\) && lnOn && leg\)\{\s*const bo=el\('span','bt-bolt'\+\(hasLn\?' on':''\)\);/);
   assert.match(rb, /const dm = devMode\(\);/);
-  assert.match(rb, /if\(dm && \(hasLn \|\| arkPart>0n \|\| arkJoined \|\| staked>0n\)\) blk\('On-chain', amt\(on\)\);/);
+  assert.match(rb, /if\(dm && \(hasLn \|\| arkPart>0n \|\| arkJoined \|\| staked>0n \|\| \(kind==='BTC' && on>0n\)\)\)\{\s+const o=blk\('On-chain', amt\(on\)\);/);
   // The ark's part has one name on both chains, "Ark", like Lightning: Bitcoin's ark for BTC,
   // Sequentia's (Arca's leaves) for an asset. In the one figure in both modes, its own part in
   // developer mode, shown even at zero once the wallet has joined that ark.
