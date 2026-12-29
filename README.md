@@ -917,6 +917,9 @@ server does not answer eligibility, the Trade tab trades as it does without rest
 | `blindsig.js` / `coinjoin-protocol.js` | Vendored from [`seqcj`](https://github.com/ConcatenaLabs/seqcj): Chaum RSA blind signatures and the participant half of the CoinJoin protocol. Kept byte-identical to the originals apart from the header. |
 | `xcourier.js` | Cross-chain swap message transport: end-to-end-sealed courier sessions over the relay WebSocket. |
 | `xswap.js` / `xrswap.js` | Cross-chain HTLC taker, forward (pay BTC, receive asset) and reverse (pay asset, receive BTC). |
+| `paylock.js` | An asset for on-chain BTC with the payment lock, the taker's side of both directions: the maker's terms checked, the buyer's checks before it pays, the seller's refund, and every swap resumed from its record. No DOM, no wasm at import time. |
+| `paylock-host.js` | What `paylock.js` needs of a wallet over two Esplora servers: chain reads, the payment and its cancel, the seller's lock, the records in the browser's storage, and one driver per swap across tabs. No DOM. |
+| `paylock-view.js` | The payment lock in the page: its review, the swaps under way, and the call `xswap.js` and `xrswap.js` make before their hash-locked handshake. |
 | `xmaker.js` | In-browser cross-chain maker: builds, signs, rests, and serves offers in both directions. |
 | `seqln.js` / `seqln-keys.js` | Lightning: hosted-LSP HTTP client, device-signer orchestration, and the `m/1017'/...` key derivation. |
 | `lightning/` | The vendored SeqLN device-signer SDK + its WASM build (tracked, unlike `pkg/`). |

@@ -45,6 +45,9 @@ index.html  (app shell: boot, tabs, balances, send/receive, fees, stake + pools,
  │   └─ coinjoin-protocol.js  vendored from seqcj: the participant half of the round protocol
  ├─ xswap.js               cross-chain taker, forward  (pay BTC  -> receive asset)
  ├─ xrswap.js              cross-chain taker, reverse  (pay asset -> receive BTC)
+ │   └─ paylock-view.js    both offer the maker the payment lock first, where the page has it
+ │       ├─ paylock.js     the taker's side, buying and selling, resumed from its records
+ │       └─ paylock-host.js  explorers, coins, SWK and storage for it
  ├─ xmaker.js              in-browser cross-chain maker (both directions)
  │     (all three ride xcourier.js: sealed courier sessions over the relay
  │      WebSocket, keyed with seqob's Crypter)
@@ -144,6 +147,7 @@ deployment; everything else defaults to same-origin paths):
 | `SEQ_LN_FALLBACK_USD` | `1500` | fallback USD cap for cross-operator asset Lightning payments when the operator publishes no `max_payment` |
 | `SEQ_ASSET_LN_MAX_USD` | `null` | optional additional USD cap for cross-operator asset Lightning payments (`null` for none) |
 | `SEQ_BTC_ARK` | `{ server, esplora, towers, tower_deposits }` | Bitcoin ark server, testnet4 Esplora URL, and optional watchtowers (`tower_deposits: true` enables deposits); `null` disables the Bitcoin ark |
+| `SEQ_PAYLOCK` | `{ services: [{ url, token }] }` | The completion services (`paylock serve`, SWK's `lwk_paylock`) that BTC trades on the chain go through with the payment lock, best run by different operators; `token` only for one that asks for it. `null` (the default): those trades settle with hash locks only |
 | `SEQ_LSP_FRONT_CAP` | `0.0005` BTC | LSP instant-front cap for mixed swaps |
 | `SEQ_ALLOW_MIXED_RAILS` | `false` | offer one side on-chain and the other over Lightning (refused by default: not safe against a Bitcoin reorg) |
 | `SEQ_ONCHAIN_CONF` | `{n:1, t:'10 minutes'}` | Bitcoin on-chain confirmation estimate for the timing banner |
@@ -189,6 +193,38 @@ boundary here (display order in the wallet and relay pair, internal order in the
 
 The maker/session identity is a per-browser secp256k1 key in `localStorage['seqobMakerKey']`.
 It signs resting offers and derives courier session keys; it never controls funds.
+
+### Payment lock (paylock.js, paylock-host.js, paylock-view.js over xcourier.js)
+
+Where `SEQ_PAYLOCK` names a completion service that answers, a BTC trade on the chain is first
+offered to the maker with the payment lock (the node's `doc/sequentia/bitcoin-payment-proof.md`,
+section 8); a maker without it trades the hash-locked way below. The seller locks the asset; the
+buyer pays the seller an ordinary Bitcoin payment and takes the asset with proof of it; if nobody
+pays by the Bitcoin height `D`, the asset goes home 60 Sequentia blocks later. Either size of an
+offer can be taken, and several trades run at once.
+
+- **Buying.** No signed payment leaves the page before the lock passes every check: each service's
+  (`POST /check-lock`: the certified child, the live chain, the lock's ancestry) and the page's own
+  (the lock's script, asset and amount rebuilt from the terms, its anchor on the page's Bitcoin
+  explorer). Then the page signs the claim, the payment and the payment's cancel, writes them down,
+  and hands the claim and the payment to the services, which complete the claim. While open the page
+  also completes it by itself, from the explorer's data. The cancel never leaves the page: a service
+  whose operator also sells could use it when the price moves. The page sends it two blocks before
+  `D` if the payment has not confirmed.
+- **Selling.** The page locks the asset with coins a buyer accepts (`POST /check-funding`), moves
+  each payment to an ordinary address of its own once it confirms (the receiving script takes a
+  sequence of 1, so ordinary sends cannot spend it), and sends the refund when it is due.
+- **What is trusted.** The services hold no key and cannot redirect either side, but the page takes
+  their word for the checks that take a node, and a buyer whose page stays closed needs one of them
+  to act before the refund opens. So name services of more than one operator.
+- **Records** are in `localStorage['swk.sequentia.paylock']`, tagged with the wallet, written before
+  each step they name. One tab drives a swap (Web Locks). They are not derived from the phrase: a
+  seller who loses the browser's data before the payment or the refund loses what refunds the lock,
+  as with the hash-locked trades below.
+
+`tooling/paylock_webwallet.py` runs both directions against SeqDEX's maker, five committee nodes,
+Bitcoin Core and the completion service: a page closed before and after it pays, a service that
+dies, a payment that does not confirm, a buyer that disappears, a maker without the payment lock.
 
 ### Cross-chain HTLC (xswap.js, xrswap.js, xmaker.js over xcourier.js)
 

@@ -1038,6 +1038,8 @@
     <!-- swap (SeqDEX: one symmetric Pay -> Receive composer; routes to the
          same-chain atomic swap or the cross-chain BTC HTLC wizard automatically) -->
     <section data-panel="swap" class="hide">
+      <!-- BTC trades on the chain under way with the payment lock (paylock-view.js) -->
+      <div id="plSwaps" class="hide"></div>
 
       <!-- user mode: the composer is three inputs and one button (user-composer.js); the rest of
            this tab is developer mode's -->
@@ -1968,6 +1970,10 @@
   // The Bitcoin ark that holds default mode's BTC (btc-ark.js): its server (gRPC-web, same origin)
   // and the Esplora server the wallet reads testnet4 from. A page that sets SEQ_BTC_ARK = null
   // first keeps BTC on the chain and Lightning only.
+  // The payment lock (paylock.js): the completion services this page trades BTC through on the
+  // chain, each { url }, best run by operators who do not know each other. Null: BTC trades on the
+  // chain settle with hash locks only.
+  if(window.SEQ_PAYLOCK === undefined) window.SEQ_PAYLOCK = null;
   // Where Report a problem sends (problem-report.js): Emissio's intake on this site.
   if(window.SEQ_REPORT_URL === undefined) window.SEQ_REPORT_URL = location.origin + '/emissio/api/problem-reports';
   if(window.SEQ_BTC_ARK === undefined) window.SEQ_BTC_ARK = {
@@ -2030,6 +2036,8 @@ import { lnHistoryRows, swapLine as lnSwapLine, railLine as lnRailLine, plainLin
 import { displayPair } from './swap.js';
 import { esc, multiTxTrades, lnTradeHistory, initSwap, renderSwap, scanLostOrders, resumeCrossMakers, resumeCovenantOrders, resumePegIns, resumePegOuts, resumeMixedSwap, resumeSell, resumeBuy, resumeBridged, resumeSubswap, hasBuyInFlight, hasBridgeInFlight, hasSubswapInFlight, companionWollet, applyCompanionUpdate, resetCompanion, setConfidentialReceive, confidentialReceive, logTrade, partitionHidden, setAssetHidden, isAssetHidden, walletTag as swapWalletTag } from './swap.js';
 import { initXswap, renderXswap, fetchXmarkets, fetchXquote, fetchXbook, openFromComposer, hasInFlight } from './xswap.js';
+import { mountPayLock } from './paylock-view.js';
+import { bitcoinSide, sequentiaSide, browserStore, exclusively, feeEstimate } from './paylock-host.js';
 import { initXrswap, fetchRQuote, openReverseFromComposer, hasInFlight as hasReverseInFlight, renderReverse, driveReverse } from './xrswap.js';
 import { initXmaker, startForwardMaker, startReverseMaker, liveMakerOffers, resumeMakerSwaps } from './xmaker.js';
 import { initSeqln, connectDevice as lnConnectDevice, disconnectDevice as lnDisconnect,
@@ -5756,7 +5764,7 @@ function userTradeOn(){ return window.SEQ_USER_TRADE !== false; }
 function applyTradeMode({ follow = true } = {}){
   const sec = document.querySelector('section[data-panel="swap"]'); if(!sec) return;
   const user = !devMode() && userTradeOn();
-  for(const c of sec.children){ if(c.id === 'userComposerRoot') c.classList.toggle('hide', !user); else c.classList.toggle('uc-dev-hidden', user); }
+  for(const c of sec.children){ if(c.id === 'userComposerRoot') c.classList.toggle('hide', !user); else if(c.id !== 'plSwaps') c.classList.toggle('uc-dev-hidden', user); }   // swaps under way show in both modes
   if(!user && userComposer) userComposer.suspend();
   if(user && userComposer) userComposer.render();
   // Open trades move on in either mode: a site's trade, or one made before the mode changed, ends
@@ -8426,6 +8434,27 @@ function updateLnMoveBanner(){
     b.remove();
   };
 }
+// The payment lock (paylock.js) over this page's wallet: its coins, its keys and its explorers.
+let payLock = null;
+function startPayLock(){
+  if(payLock){ payLock.stop(); payLock = null; }
+  const conf = window.SEQ_PAYLOCK;
+  if(!conf || !Array.isArray(conf.services) || !conf.services.length || typeof lwk.payLockComplete !== 'function') return;
+  const estimate = feeEstimate(T4_API);
+  payLock = mountPayLock({
+    wasm: lwk, signer: ()=>signer, walletId: walletTag, btcNetwork: 'testnet', services: conf.services,
+    btc: bitcoinSide(T4_API, { gather: btcGatherUtxos, changeAddress: ()=>btcAddr(true, btcChangeNext),
+      usedChange: ()=>{ btcChangeNext++; }, feeRate: async ()=> Math.max(btcFeeRate(), await estimate()) }),
+    seq: sequentiaSide(ESPLORA, { lwk, network: ()=>network, wollet: ()=>wollet, signer: ()=>signer, exclusive: withWollet,
+      ownSpk: ()=>seqLeg.ownDestSpk(), feeRateOf: feeRateFor, feeRate: DEFAULT_FEERATE, policy: ()=>POLICY_HEX,
+      onSent: (tx)=> withWollet(()=>{ try{ keepChange(tx, wollet.applyTransaction(tx)); }catch{} noteOwnTx(tx); }) }),
+    store: browserStore(), exclusive: exclusively, log: (...a)=>console.warn('[paylock]', ...a),
+    host: ()=>$('plSwaps'), el, fmtAtoms, assetMeta, modalRows, toast, logTrade,
+  });
+}
+// A purchase confirmed and not yet paid needs this page: the browser asks before it closes.
+window.addEventListener('beforeunload', (e)=>{ if(payLock && payLock.mustStayOpen()){ e.preventDefault(); e.returnValue = ''; } });
+
 // Hand the Swap module everything it needs from the app: the wasm classes, the
 // live wallet/signer/network handles (read fresh via getters so a re-open keeps
 // them current), and the shared UI helpers it must reuse (equal-standing asset
@@ -8450,7 +8479,9 @@ function initSwapTab(){
       return null;
     } catch { return null; }
   }
+  startPayLock();
   initXswap({
+    get paylock(){ return payLock; },         // an asset for BTC with the payment lock, where offered
     // The cross-chain bindings are module-level free functions in the pkg, so
     // they're passed alongside the classes here.
     wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction,
@@ -8479,6 +8510,7 @@ function initSwapTab(){
   // explicit output (the seqLeg bridge) and claims the maker's BTC leg with the
   // revealed secret (the btcLeg bridge's claim path).
   initXrswap({
+    get paylock(){ return payLock; },
     wasm: { buildSeqHtlcRedeemScript, buildSeqHtlcRefundTx, Transaction },
     noteOwnTx: noteAppliedOwnTx, withWollet,   // spend-tracking ring + the wollet/client wasm queue
     get wollet(){ return wollet; }, get signer(){ return signer; },

@@ -588,9 +588,26 @@ async function runForwardCourier(q){
           SWAP.relay_url = atOffer.relayUrl || atOffer._relay || null;
         }
         XSESSION = s;
-        await s.send({ type: xc.XcType.TermsRequest });
+        // The payment lock first, where the page offers it and the maker speaks it: the maker locks
+        // the asset, and this wallet pays with an ordinary Bitcoin payment (paylock.js). A maker
+        // without it has answered the same request with its hash-locked terms: those are used below.
+        let hashTerms = null;
+        if (oSeq > 0n && oBtc > 0n && C.paylock && await C.paylock.ready()){
+          const slice = (atSeq > 0n && atSeq < oSeq) ? atSeq : oSeq, pays = proportionalBtcCeil(oBtc, slice, oSeq);
+          const dust = minSafeBtcReason(slice, oSeq, pays, DEFAULT_SPEND_FEE_SATS)
+            || minSafeAssetReason(q.market.seq_asset, slice, oSeq, slice, DEFAULT_SPEND_FEE_SATS);
+          if (dust) throw await abortAmountTooSmall(s, dust);
+          const r = await C.paylock.takeBuy({ session: s, asset: q.market.seq_asset, atoms: slice, sats: pays });
+          if (!r.unsupported){
+            if (r.declined) s.close();
+            SWAP = null; renderStepper(); if (C.onExit) C.onExit();
+            return;
+          }
+          hashTerms = r.reply;
+        }
+        if (!hashTerms) await s.send({ type: xc.XcType.TermsRequest });
         setStepStatus('terms', i > 0 ? 'Waiting for the next maker’s terms…' : 'Waiting for the maker’s terms…', true);
-        const terms = await s.recv(xc.XcType.Terms, PRELOCK_TERMS_MS);
+        const terms = hashTerms || await s.recv(xc.XcType.Terms, PRELOCK_TERMS_MS);
 
         // The maker quotes the WHOLE offer in its terms (mirrors the Go maker, xdriver.go:739-748).
         const tSeq = big(pick(terms, 'seq_amount', 'seqAmount'));

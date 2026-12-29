@@ -1,0 +1,163 @@
+// The payment lock's engine (paylock.js) over chains and a library made up here: what it refuses,
+// in what order it writes and pays, and that one swap has one driver. The same engine runs against
+// real nodes in tooling/paylock_webwallet.py.
+//
+// Run: node --test paylock.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createPayLock, termsRefusal, PayLockUnsupported, describe } from './paylock.js';
+import { exclusively, browserStore } from './paylock-host.js';
+import { reviewRows } from './paylock-view.js';
+
+const ASSET = 'aa'.repeat(32), LOCK = 'bb'.repeat(32), PAY = 'cc'.repeat(32), CANCEL = 'dd'.repeat(32), CLAIM = 'ee'.repeat(32);
+const TERMS = { asset: ASSET, atoms: 1000, price_sat: 50000, buyer: 'B'.repeat(16), seller: 'S', receive_key: 'R', floor: 99, deadline: 106, refund_at: 106 };
+const want = { asset: ASSET, atoms: 1000n, sats: 50000n, buyer: TERMS.buyer };
+
+// A world: one maker, one service, two chains. Every action is written to `did` in order.
+function world(over = {}){
+  const did = [], w = { did, tip: 100, saved: [], payable: { payable: true, lock_anchor: 100, anchor_hash: 'h100' }, claimed: false, paid: false,
+    reply: { type: 'pay_lock_terms', pay_lock: { terms: TERMS } }, wallet: 'w1', saveFails: false, ...over };
+  w.session = { sent: [], failed: [], send: async (m) => { w.session.sent.push(m); did.push('send ' + m.type); }, close(){},
+    fail: async (c) => { w.session.failed.push(c); },
+    recv: async (types) => { if ([].concat(types).includes('pay_lock_locked')) return { type: 'pay_lock_locked', pay_lock: { txid: LOCK } }; if (w.reply instanceof Error) throw w.reply; return w.reply; } };
+  w.ctx = {
+    wasm: { payLockScripts: () => ({ scriptPubkey: 'spk', receiveAddress: 'addr', receiveScriptPubkey: 'rspk' }), payLockCheck: () => w.ownReasons || [],
+      payLockCheckPayment: () => {}, payLockTopFee: () => 20n, payLockCancel: () => 'unsigned', payLockComplete: () => 'complete',
+      Transaction: class { constructor(h){ this.h = h; } txid(){ return { toString: () => (this.h === 'rawlock' ? LOCK : CLAIM) }; } } },
+    signer: () => ({ payLockKeys: () => ({ buyer: TERMS.buyer, seller: 'S', receiveKey: 'R' }), payLockSignClaim: () => { did.push('sign claim'); return 'claim'; } }),
+    btcNetwork: 'testnet', services: [{ url: 'http://svc' }], pollMs: 1, sleep: () => new Promise((r) => setTimeout(r, 1)), walletId: () => w.wallet,
+    exclusive: (id, f) => exclusively(id, f, null),
+    btc: { tipHeight: async () => w.tip, blockHash: async (h) => 'h' + h, newSpk: () => '00', feeRate: () => 1,
+      txStatus: async (t) => (t === PAY ? { known: w.paid, confirmed: w.paid, height: 101, block_hash: 'x' } : { known: false, confirmed: false }),
+      outspend: async () => (w.taken ? { known: true, spent: true, confirmed: true, txid: CANCEL } : { known: true, spent: false }),
+      build: async (o) => { did.push('sign payment'); w.built = o; return { hex: 'pay', txid: PAY, inputs: [{ txid: '11', vout: 0, value: 9n }], sats_fee: 100n, release: () => did.push('release'), signCancel: () => ({ hex: 'cancel', txid: CANCEL }) }; },
+      broadcast: async (h) => { did.push('broadcast ' + h); if (h === 'pay') w.claimed = true; if (h === 'cancel') w.taken = true; } },
+    seq: { txStatus: async () => ({ known: true, confirmed: true, anchor_height: 100 }), txHex: async () => 'rawlock', findLock: async () => [], genesis: async () => 'g',
+      ownSpk: () => '00', feeAtoms: () => 5n, tipAnchor: async () => 100, broadcast: async () => {},
+      outspend: async () => (w.claimed ? { known: true, spent: true, confirmed: true, txid: CLAIM } : { known: true, spent: false }) },
+    store: { load: () => JSON.parse(JSON.stringify(w.saved)), save: (l) => { if (w.saveFails) throw new Error('storage is full'); w.saved = l; did.push('save ' + l.at(-1).status); } },
+    fetch: async (url, o) => {
+      const path = new URL(url).pathname; did.push(o && o.method === 'POST' ? 'post ' + path : 'get ' + path);
+      if (w.down) throw new Error('connection refused');
+      const body = path === '/check-lock' ? w.payable : path === '/jobs' ? { id: 'job1' } : { state: 'final' };
+      if (path === '/jobs') w.posted = JSON.parse(o.body);
+      return { ok: true, json: async () => body };
+    },
+  };
+  // The claims' ids: CLAIM is only the lock's spend, not a transaction seen by itself.
+  w.ctx.seq.txStatus = async (t) => (t === CLAIM ? { known: false, confirmed: false } : { known: true, confirmed: true, anchor_height: 100 });
+  w.engine = createPayLock(w.ctx);
+  w.buy = (o = {}) => w.engine.buy({ session: w.session, asset: ASSET, atoms: 1000n, sats: 50000n, confirm: async () => true, ...o });
+  return w;
+}
+const at = (w, what) => w.did.findIndex((d) => d.startsWith(what));
+
+test('terms that are not the offer\'s, not this wallet\'s, or leave no time are refused', () => {
+  assert.equal(termsRefusal(TERMS, want, 100), null);
+  for (const [k, v, re] of [['asset', 'ab', /offer/], ['atoms', 999, /offer/], ['price_sat', 50001, /offer/], ['buyer', 'X', /keys/], ['seller', TERMS.buyer, /one key/],
+    ['refund_at', 107, /refund/], ['floor', 100, /floor/], ['deadline', 103, /refund/], ['atoms', 1.5, /usable/], ['atoms', 2 ** 60, /usable/], ['fee_pot', { atoms: 1 }, /fee pot/]])
+    assert.match(termsRefusal({ ...TERMS, [k]: v }, want, 100) || 'accepted', re, k);
+  assert.match(termsRefusal({ ...TERMS, deadline: 103, refund_at: 103 }, want, 100), /no time/);
+  assert.match(termsRefusal({ ...TERMS, deadline: 125, refund_at: 125 }, want, 100), /more than 24/);
+  assert.match(termsRefusal(null, want, 100), /no terms/);
+});
+
+test('a purchase: the lock is checked twice before the payment is written down, and written before it is sent', async () => {
+  const w = world();
+  const s = await w.buy();
+  assert.equal(s.status, 'done');
+  assert.equal(w.built.lockTime, TERMS.floor, 'nLockTime at the floor');
+  assert.equal(w.built.sats, 50000n);
+  assert.ok(at(w, 'post /check-lock') < at(w, 'sign payment'), 'nothing is signed before the check');
+  assert.equal(w.did.filter((d) => d === 'post /check-lock').length, 2);
+  assert.ok(at(w, 'save paying') > at(w, 'sign payment') && at(w, 'save paying') < at(w, 'post /jobs') && at(w, 'save paying') < at(w, 'broadcast pay'));
+  assert.equal(w.posted.payment_hex, 'pay');
+  assert.ok(!('cancel' in w.posted) && !('cancels' in w.posted), 'the cancel stays in the wallet');
+  assert.ok(w.session.sent.every((m) => !JSON.stringify(m).includes('"pay"')), 'the maker is never handed the payment');
+});
+
+test('a user who says no commits nothing', async () => {
+  const w = world();
+  assert.equal(await w.buy({ confirm: async () => false }), null);
+  assert.deepEqual([w.saved, w.session.failed], [[], ['cancelled']]);
+  assert.equal(at(w, 'sign'), -1);
+});
+
+test('a lock that is not safe is never paid, whoever says so', async () => {
+  for (const [name, over] of [
+    ['the service', { payable: { payable: false, reasons: ['the block after the lock\'s is not certified yet'] } }],
+    ['a service that gives no reason', { payable: { payable: false } }],
+    ['the wallet\'s own reading', { ownReasons: ['the lock does not hold the agreed amount in the clear'] }],
+    ['an anchor not on Bitcoin\'s chain', { payable: { payable: true, lock_anchor: 100, anchor_hash: 'other' } }],
+    ['another anchor than the explorer\'s', { payable: { payable: true, lock_anchor: 101, anchor_hash: 'h101' } }],
+    ['no service at all', { down: true }],
+  ]){
+    const w = world(over);
+    setTimeout(() => { w.tip = 103; }, 30);         // D - 3: too late to pay
+    await assert.rejects(w.buy(), /never became safe to pay/, name);
+    assert.equal(at(w, 'sign payment'), -1, name);
+    assert.equal(w.saved[0].status, 'cancelled', name);
+  }
+});
+
+test('a lock that stops being payable while the payment is signed is not paid', async () => {
+  const w = world();
+  const build = w.ctx.btc.build;
+  w.ctx.btc.build = async (o) => { const p = await build(o); w.payable = { payable: false, reasons: ['a finality conflict'] }; w.tip = 103; return p; };
+  await assert.rejects(w.buy(), /stopped being payable/);
+  assert.ok(at(w, 'release') > 0);
+  assert.equal(at(w, 'post /jobs'), -1); assert.equal(at(w, 'broadcast'), -1);
+});
+
+test('a browser that cannot store the payment does not send it', async () => {
+  const w = world();
+  const build = w.ctx.btc.build;
+  w.ctx.btc.build = async (o) => { const p = await build(o); w.saveFails = true; return p; };
+  await assert.rejects(w.buy(), /storage is full/);
+  assert.equal(at(w, 'post /jobs'), -1); assert.equal(at(w, 'broadcast'), -1);
+  assert.throws(() => browserStore({ getItem: () => null, setItem(){} }).save([1]), /did not store/);
+});
+
+test('a maker without the payment lock is said so, with its answer, before anything is committed', async () => {
+  for (const [reply, given] of [[{ type: 'terms', btc_amount: 5 }, 5], [new Error('peer failed the lift: bad_pubkey x'), undefined]]){
+    const w = world({ reply });
+    await assert.rejects(w.buy(), (e) => e instanceof PayLockUnsupported && (e.reply ? e.reply.btc_amount : undefined) === given);
+    assert.deepEqual(w.saved, []);
+  }
+});
+
+test('an unconfirmed payment is taken back two blocks before the deadline', async () => {
+  const w = world();
+  w.ctx.btc.broadcast = async (h) => { w.did.push('broadcast ' + h); if (h === 'pay') w.tip = 104; if (h === 'cancel') w.taken = true; };
+  assert.equal((await w.buy()).status, 'cancelled');
+  assert.ok(at(w, 'broadcast cancel') > at(w, 'broadcast pay'));
+});
+
+test('one swap has one driver, and only while its own wallet is open', async () => {
+  const w = world();
+  await w.buy();
+  const s = w.saved[0];
+  for (const k of ['payment', 'claims', 'claim_ids', 'jobs', 'handed', 'claim_txid']) delete s[k];
+  s.status = 'agreed'; w.claimed = false; w.did.length = 0;
+  w.wallet = 'w2'; w.engine.resume();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(w.did, [], 'another wallet is open');
+  assert.equal(w.engine.active().length, 0);
+  w.wallet = 'w1';
+  const other = createPayLock(w.ctx);               // a second tab
+  w.engine.resume(); other.resume(); w.engine.resume();
+  for (let i = 0; i < 200 && w.saved[0].status !== 'done'; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(w.saved[0].status, 'done');
+  assert.equal(w.did.filter((d) => d === 'sign payment').length, 1, 'paid once');
+});
+
+test('the review says the swap is final, and when the page may close', () => {
+  const fmt = { fmtAtoms: (a, p) => (Number(a) / 10 ** p).toFixed(p), assetMeta: () => ({ ticker: 'GOLD', precision: 2 }) };
+  for (const role of ['buyer', 'seller']){
+    const r = reviewRows(role, TERMS, fmt), all = r.kv.flat().join(' ');
+    assert.match(all, /can't be cancelled/); assert.match(all, /10\.00 GOLD/); assert.match(all, /0\.00050000 BTC/);
+  }
+  assert.match(reviewRows('buyer', TERMS, fmt).kv.flat().join(' '), /Keep this page open/);
+  assert.equal(describe({ role: 'buyer', status: 'agreed' }).keepOpen, true);
+  assert.equal(describe({ role: 'buyer', status: 'paid' }).keepOpen, false);
+});
