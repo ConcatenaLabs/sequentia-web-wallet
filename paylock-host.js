@@ -73,7 +73,7 @@ export function feeEstimate(base, fetchFn){
 // A payment heavier than SWK's MAX_OWN_PAYMENT_BYTES (400 without its witness) is refused: with change,
 // one of more than seven of the wallet's coins.
 const MOST_COINS = 7;
-const tooMany = () => Object.assign(new Error('Your BTC is split into too many small coins for one swap. Swap a smaller amount, or first send your BTC to yourself to join them.'), { noFunds: true });
+const tooMany = () => Object.assign(new Error('Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation.'), { noFunds: true });
 export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
   const x = esplora(base, fetchFn);
   const held = new Set();             // coins of a payment signed and not yet sent
@@ -214,7 +214,7 @@ export function sequentiaSide(base, wallet, fetchFn){
             } catch (e){ err = err || e; }
           }
           if (!pset){
-            if (bad.size) throw new Error('The coins you received in the last hour or so cannot back this sale yet: try again a little later.');
+            if (bad.size) throw new Error('What you received in the last hour or so cannot back this sale yet: try again a little later.');
             throw err;
           }
           const tx = wollet.finalize(wallet.signer().sign(pset)).extractTx();
@@ -228,7 +228,7 @@ export function sequentiaSide(base, wallet, fetchFn){
           lockTxs.set(hex, tx);
           return { hex, txid, vout, inputs: parents };
         }
-        throw new Error('no coins a buyer would accept');
+        throw new Error('no UTXOs a buyer would accept');
       });
     },
     async broadcast(hex){

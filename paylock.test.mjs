@@ -84,11 +84,11 @@ test('an asset the network takes no fee in is not traded this way, and the selle
   assert.deepEqual(w.did, []);
 });
 
-test('BTC split into too many small coins is refused before the seller is asked', async () => {
+test('BTC split into too many pieces (UTXOs) is refused before the seller is asked', async () => {
   const coins = (n, value) => Array.from({ length: n }, (_, i) => ({ txid: String(i % 10).repeat(64), vout: i, value, confirmed: true }));
   const side = (list) => bitcoinSide('http://x', { gather: async () => list, feeRate: () => 1 });
   await side(coins(7, 10000n)).ensure(60000n);
-  await assert.rejects(side(coins(9, 10000n)).ensure(75000n), (e) => e.noFunds && /too many small coins/.test(e.message));
+  await assert.rejects(side(coins(9, 10000n)).ensure(75000n), (e) => e.noFunds && /too many pieces \(UTXOs\)/.test(e.message));
   await assert.rejects(side(coins(9, 10000n)).ensure(200000n), (e) => e.noFunds && /does not cover/.test(e.message));
 });
 

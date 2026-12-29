@@ -266,9 +266,9 @@ Red line under it (`swErr`), until the amount is edited:
 | “This amount is smaller than the offer accepts. Enter a larger one.” | Under the offer's minimum |
 | “The time to confirm ran out. Try again to get a fresh price.” | The review stayed open past two and a half minutes |
 | “Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.” | Buying with BTC on the chain: checked before the seller is asked to lock anything |
-| “Your BTC is split into too many small coins for one swap. Swap a smaller amount, or first send your BTC to yourself to join them.” | The same check: the payment would take more than seven coins, and its proof would not fit the fee it was priced for |
+| “Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation.” | The same check: the payment would take more than seven UTXOs, and its proof would not fit the fee it was priced for |
 | “The service that keeps your asset safe did not answer, so the sale did not start. Try again in a minute.” | Selling: the wallet leaves its way back with that service before it locks anything |
-| “The seller could not set the asset aside just now. Try again in a minute.” | The maker's coins were busy |
+| “The seller could not set the asset aside just now. Try again in a minute.” | The maker's UTXOs were busy |
 | “The order book cannot be reached just now. Check your connection and try again.” | The relay does not answer |
 | “The wallet cannot read the network just now. Check your connection and try again in a minute.” | An explorer does not answer |
 | “The other side did not answer. Try again in a moment, or choose another offer.” | The maker is offline or slow |
