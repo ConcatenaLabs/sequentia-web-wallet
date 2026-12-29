@@ -11,12 +11,42 @@
 // fee.
 //
 //   const u = createUpkeep({ command: (name, args) => w.command(name, args), log })
-//   setInterval(() => serial(u.tick), 15_000)   // each tick runs between the wallet's trades
+//   setInterval(createUpkeepRunner({ tick: u.tick, serial }), 15_000) // at most one tick queued/running
 //   u.state                                      // { sync, refresh }: when each last ran, and what it answered
 import { createSwapSweep, OFFER_TTL_MS } from './swap-sweep.mjs'
 
 export const UPKEEP_SYNC_MS = 60_000
 export const UPKEEP_REFRESH_MS = 120_000
+
+// Schedules `tick` onto `serial` with at most one run in flight or queued, so
+// a slow round or anchor stall never piles up overlapping ticks behind a
+// periodic timer.
+export function createUpkeepRunner ({ tick, serial }) {
+  let queued = false
+  return function trigger () {
+    if (queued) return false
+    queued = true
+    let done = false
+    const release = () => {
+      if (done) return
+      done = true
+      queued = false
+    }
+    try {
+      Promise.resolve(serial(async () => {
+        try {
+          return await tick()
+        } finally {
+          release()
+        }
+      })).then(release, release)
+    } catch {
+      release()
+      return false
+    }
+    return true
+  }
+}
 
 export function createUpkeep ({ command, now = () => Date.now(), log = () => {}, offerTtlMs = OFFER_TTL_MS }) {
   const state = { sync: null, refresh: null }

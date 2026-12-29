@@ -1,7 +1,7 @@
 // node --test tooling/wallet-upkeep.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createUpkeep, UPKEEP_SYNC_MS, UPKEEP_REFRESH_MS } from './wallet-upkeep.mjs'
+import { createUpkeep, createUpkeepRunner, UPKEEP_SYNC_MS, UPKEEP_REFRESH_MS } from './wallet-upkeep.mjs'
 import { createSwapSweep, OFFER_TTL_MS, SLOW_LIST_MS, RELIST_MS } from './swap-sweep.mjs'
 import { libraryQueue } from './leaf-node.mjs'
 
@@ -200,4 +200,130 @@ test('a slow listing is not read again for ten minutes, and what it found is sti
   assert.deepEqual(s.cancelled, ['a'])
   t += RELIST_MS; await u.tick()
   assert.equal(reads, 2)
+})
+
+test('createUpkeepRunner drops overlapping triggers while a tick is queued or running and recovers on throw', async () => {
+  let busy = Promise.resolve()
+  const serial = (f) => { const p = busy.then(f, f); busy = p.catch(() => {}); return p }
+  let releaseBlocker
+  const blockerP = new Promise((r) => { releaseBlocker = r })
+  const blocker = serial(() => blockerP)
+
+  let runs = 0
+  let releaseTick
+  let failNext = false
+  const trigger = createUpkeepRunner({
+    serial,
+    tick: async () => {
+      runs++
+      if (failNext) {
+        failNext = false
+        throw new Error('boom')
+      }
+      await new Promise((r) => { releaseTick = r })
+    },
+  })
+
+  // Queued behind blocker: subsequent triggers must not pile up.
+  assert.equal(trigger(), true)
+  assert.equal(trigger(), false)
+  assert.equal(trigger(), false)
+  releaseBlocker()
+  await blocker
+  // Wait for tick to start running; triggers while running must still be dropped.
+  while (!releaseTick) await new Promise((r) => setImmediate(r))
+  assert.equal(runs, 1)
+  assert.equal(trigger(), false)
+  releaseTick()
+  await busy
+
+  // Next trigger runs after completion, and a throwing tick still releases the guard.
+  failNext = true
+  assert.equal(trigger(), true)
+  await busy
+  assert.equal(runs, 2)
+  releaseTick = null
+  assert.equal(trigger(), true)
+  while (!releaseTick) await new Promise((r) => setImmediate(r))
+  assert.equal(runs, 3)
+  releaseTick()
+  await busy
+})
+
+test('createUpkeepRunner releases guard on sync tick throw, sync serial throw, and rejected serial without clobbering newer runs', async () => {
+  // 1. Synchronous throw inside tick
+  let busy = Promise.resolve()
+  const serial = (f) => { const p = busy.then(f, f); busy = p.catch(() => {}); return p }
+  let calls = 0
+  const tSyncTick = createUpkeepRunner({
+    serial,
+    tick: () => { calls++; throw new Error('sync tick boom') },
+  })
+  assert.equal(tSyncTick(), true)
+  await busy
+  assert.equal(tSyncTick(), true)
+  await busy
+  assert.equal(calls, 2)
+
+  // 2. Synchronous throw from serial itself
+  let failSerial = true
+  let ran = 0
+  const tSyncSerial = createUpkeepRunner({
+    serial: (fn) => {
+      if (failSerial) { failSerial = false; throw new Error('serial sync boom') }
+      return Promise.resolve().then(fn)
+    },
+    tick: async () => { ran++ },
+  })
+  assert.equal(tSyncSerial(), false)
+  assert.equal(tSyncSerial(), true)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(ran, 1)
+
+  // 3. serial rejects without invoking callback
+  let rejectNext = true
+  let ran3 = 0
+  const tRejSerial = createUpkeepRunner({
+    serial: (fn) => {
+      if (rejectNext) { rejectNext = false; return Promise.reject(new Error('queue full')) }
+      return Promise.resolve().then(fn)
+    },
+    tick: async () => { ran3++ },
+  })
+  assert.equal(tRejSerial(), true)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(ran3, 0)
+  assert.equal(tRejSerial(), true)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(ran3, 1)
+
+  // 4. Delayed outer rejection from run 1 does not release run 2's guard
+  let rejectOuter1
+  let releaseTick2
+  let runCount = 0
+  const tNoClobber = createUpkeepRunner({
+    serial: (fn) => {
+      runCount++
+      if (runCount === 1) {
+        return fn().then(() => new Promise((_, rej) => { rejectOuter1 = rej }))
+      }
+      return fn()
+    },
+    tick: async () => {
+      if (runCount === 1) return
+      await new Promise((r) => { releaseTick2 = r })
+    },
+  })
+  assert.equal(tNoClobber(), true)
+  await new Promise((r) => setImmediate(r))
+  // Run 1's inner finally already released the guard; start run 2 while run 1's outer promise is still pending.
+  assert.equal(tNoClobber(), true)
+  while (!releaseTick2) await new Promise((r) => setImmediate(r))
+  rejectOuter1(new Error('late outer reject'))
+  await new Promise((r) => setImmediate(r))
+  // Run 2 is still running, so a third trigger must still be dropped.
+  assert.equal(tNoClobber(), false)
+  releaseTick2()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(tNoClobber(), true)
 })

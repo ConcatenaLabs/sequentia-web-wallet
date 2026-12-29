@@ -31,7 +31,7 @@ import { createEngine } from '../user-trade.js'
 import { relayBook, relayFills, lwkFrom } from './user-mode-stack.mjs'
 import { clnRpc, clnBitcoinWallet } from './cln-rpc.mjs'
 import { nodeOnchain } from './user-mode-onchain-node.mjs'
-import { createUpkeep } from './wallet-upkeep.mjs'
+import { createUpkeep, createUpkeepRunner } from './wallet-upkeep.mjs'
 
 const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : null }
 const dir = arg('--dir'), port = Number(arg('--port')), cfg = JSON.parse(readFileSync(arg('--config'), 'utf8'))
@@ -94,19 +94,27 @@ function liveBalance () {
 }
 
 let busy = Promise.resolve()
-const serial = (f) => { const p = busy.then(f, f); busy = p.catch(() => {}); return p }
+let serialDepth = 0
+const serial = (f) => {
+  serialDepth++
+  const p = busy.then(f, f)
+  busy = p.then(() => { serialDepth-- }, () => { serialDepth-- })
+  return p
+}
 
 // The upkeep (wallet-upkeep.mjs), between trades, unless CONFIG turns it off.
+// Guarded so a slow sync/refresh never piles up redundant ticks in `serial`.
 const upkeep = createUpkeep({ command: (name, args) => w.command(name, args), log })
 const upkeepOn = cfg.upkeep !== false
-if (upkeepOn) setInterval(() => { serial(upkeep.tick).catch(() => {}) }, 15_000)
+const triggerUpkeep = createUpkeepRunner({ tick: upkeep.tick, serial })
+if (upkeepOn) setInterval(triggerUpkeep, 15_000)
 const send = (res, code, v) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? String(x) : x))) }
 const body = (req) => new Promise((ok) => { const p = []; req.on('data', (d) => p.push(d)); req.on('end', () => { try { ok(JSON.parse(Buffer.concat(p).toString() || '{}')) } catch { ok({}) } }) })
 
 createServer(async (req, res) => {
   const p = new URL(req.url, 'http://x').pathname
   try {
-    if (p === '/health') return send(res, 200, { ok: true, pid: process.pid })
+    if (p === '/health') return send(res, 200, { ok: true, pid: process.pid, busy: serialDepth > 0 })
     if (p === '/upkeep') return send(res, 200, { on: upkeepOn, ...upkeep.state })
     if (p === '/records') return send(res, 200, engine.records())
     if (p === '/onchain-address') return send(res, onchain ? 200 : 404, onchain ? { address: onchain.address() } : { error: 'no on-chain coins in this wallet' })
