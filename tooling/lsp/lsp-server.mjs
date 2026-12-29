@@ -140,7 +140,7 @@ import { buildInboundStats } from './inbound-stats.mjs';
 import { fileURLToPath } from 'node:url';
 import { zeroconfConfigLines, zeroconfRunning, roomFeeLabel, roomFeePaid } from './zeroconf.mjs';
 import { readNodeHistory, cleanNote, NOTE_STORE } from './node-history.mjs';
-import { makeLnaddr } from './lnaddr.mjs';
+import { makeLnaddr, parseLnaddrEnv } from './lnaddr.mjs';
 import { makeDeviceAuth, makeAdminAuth } from './device-auth.mjs';
 
 function reqEnv(name) {
@@ -4392,14 +4392,16 @@ const ANCHOR_TIP_TTL_MS = 3000;
 // Payment names (lnaddr.mjs): `name@LNADDR_DOMAIN`, paid over LNURL-pay by any Lightning wallet
 // and by receive code by a Sequentia wallet. Public, before the token check: a payer's wallet holds
 // no token, and everything a wallet tells it is signed by the name's key. LNADDR=0 turns it off.
-const lnaddrDomain = process.env.LNADDR_DOMAIN || 'sequentiatestnet.com';
-const lnaddr = process.env.LNADDR === '0' ? null : makeLnaddr({
+const lnaddrLog = (...a) => console.log(...a);
+const lnaddrDomain = (process.env.LNADDR_DOMAIN || '').trim() || 'sequentiatestnet.com';
+const lnaddr = (process.env.LNADDR || '').trim() === '0' ? null : makeLnaddr({
   domain: lnaddrDomain,
-  base: process.env.LNADDR_BASE || `https://${lnaddrDomain}/lsp`,
-  storePath: process.env.LNADDR_STORE || (CFG.provDir ? path.join(CFG.provDir, 'lnaddr-names.json') : ''),
-  minSat: Number(process.env.LNADDR_MIN_SAT || 1),
-  maxSat: process.env.LNADDR_MAX_SAT ? Number(process.env.LNADDR_MAX_SAT) : null,
-  log: (...a) => console.log(...a),
+  base: (process.env.LNADDR_BASE || '').trim() || `https://${lnaddrDomain}/lsp`,
+  storePath: (process.env.LNADDR_STORE || '').trim() || (CFG.provDir ? path.join(CFG.provDir, 'lnaddr-names.json') : ''),
+  minSat: 1,
+  maxSat: null,
+  ...parseLnaddrEnv(process.env, { log: lnaddrLog }),
+  log: lnaddrLog,
 });
 
 const server = http.createServer(async (req, res) => {

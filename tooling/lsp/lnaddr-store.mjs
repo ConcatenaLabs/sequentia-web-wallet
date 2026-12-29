@@ -85,6 +85,11 @@ function writeJsonAtomic (file, obj, text = JSON.stringify(obj)) {
   fs.renameSync(tmp, file);
 }
 const validRec = (v) => v && typeof v === 'object' && typeof v.pubkey === 'string';
+export function validSeenS (v, fallback) {
+  const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+  const s = Math.floor(n);
+  return Number.isFinite(s) && s > 0 ? s : fallback;
+}
 // The key an exported released name is held by: no wallet's (see the head of this file).
 export const GONE = 'released:';
 const shaOf = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -124,7 +129,11 @@ function memoryStore ({ jsonPath = null, flushMs = 5_000, log = () => {}, nameOk
     const j = fs.existsSync(jsonPath) ? readJson(jsonPath, log) : {};
     if (!j) throw new Error(`the names file ${jsonPath} cannot be read; refusing to start with no names`);
     const at = Math.floor(now() / 1000);
-    for (const [n, v] of Object.entries(j.names || {})) if (nameOk(n) && validRec(v)) { if (v.seen == null) v.seen = at; names.set(n, JSON.stringify(v)); if (!v.released) byKey.set(v.pubkey, n); }
+    for (const [n, v] of Object.entries(j.names || {})) if (nameOk(n) && validRec(v)) {
+      v.seen = validSeenS(v.seen, at);
+      names.set(n, JSON.stringify(v));
+      if (!v.released) byKey.set(v.pubkey, n);
+    }
     for (const [k, at] of Object.entries(j.declined || {})) declined.set(k, Number(at) || 0);
   }
   let timer = null;
@@ -150,14 +159,29 @@ function memoryStore ({ jsonPath = null, flushMs = 5_000, log = () => {}, nameOk
     decline (pk, at) { declined.set(pk, at); changed(); },
     undecline (pk) { if (declined.delete(pk)) changed(); },
     dropIdleStock (cutoffS, limit = Infinity) {
+      const fallback = Math.floor(now() / 1000);
       let n = 0;
       for (const [name, v] of names) {
         if (n >= limit) break;
         const r = JSON.parse(v);
-        if ((r.seen ?? r.at ?? 0) < cutoffS && ((r.stock && r.stock.length) || (r.served && r.served.length))) { delete r.stock; delete r.served; names.set(name, JSON.stringify(r)); n++; }
+        if (validSeenS(r.seen, validSeenS(r.at, fallback)) < cutoffS && ((r.stock && r.stock.length) || (r.served && r.served.length))) { delete r.stock; delete r.served; names.set(name, JSON.stringify(r)); n++; }
       }
       if (n) changed();
       return n;
+    },
+    dropIdleNames (cutoffS, limit = Infinity, skip = null) {
+      const fallback = Math.floor(now() / 1000), gone = [];
+      for (const [name, v] of names) {
+        if (gone.length >= limit) break;
+        const r = JSON.parse(v);
+        if (!r.released && validSeenS(r.seen, fallback) <= cutoffS && !(skip && skip(name))) {
+          if (byKey.get(r.pubkey) === name) byKey.delete(r.pubkey);
+          names.delete(name);
+          gone.push(name);
+        }
+      }
+      if (gone.length) changed();
+      return gone;
     },
     all: () => Object.fromEntries([...names].map(([n, v]) => [n, JSON.parse(v)])),
     allDeclined: () => Object.fromEntries(declined),
@@ -184,6 +208,7 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
     CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, pubkey TEXT NOT NULL, rec TEXT NOT NULL, seen INTEGER NOT NULL, stocked INTEGER NOT NULL, live INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS names_live_pubkey ON names (pubkey) WHERE live = 1;
     CREATE INDEX IF NOT EXISTS names_stocked_seen ON names (seen) WHERE stocked = 1;
+    CREATE INDEX IF NOT EXISTS names_live_seen ON names (seen) WHERE live = 1;
     CREATE TABLE IF NOT EXISTS declined (pubkey TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
   const q = {
@@ -200,15 +225,17 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
     // A batch of idle names' stock dropped in SQL, never read into the service: only the rows that
     // hold a stock are looked at (the index holds no other).
     idle: db.prepare("UPDATE names SET rec = json_remove(rec, '$.stock', '$.served'), stocked = 0 WHERE rowid IN (SELECT rowid FROM names WHERE stocked = 1 AND seen < ? LIMIT ?)"),
+    idleNames: db.prepare('SELECT name FROM names WHERE live = 1 AND seen <= ? ORDER BY seen ASC LIMIT ?'),
+    delLiveIdle: db.prepare('DELETE FROM names WHERE name = ? AND live = 1 AND seen <= ?'),
     meta: db.prepare('SELECT v FROM meta WHERE k = ?'),
     setMeta: db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v'),
   };
-  const seenOf = (rec) => Math.floor(Number(rec.seen ?? rec.at ?? 0)) || 0;
+  const nowS = () => Math.floor(now() / 1000);
+  const seenOf = (rec) => validSeenS(rec.seen, nowS());
   const stockedOf = (rec) => ((rec.stock && rec.stock.length) || (rec.served && rec.served.length) ? 1 : 0);
   const putRow = (name, rec) => q.put.run(name, rec.pubkey, JSON.stringify(rec), seenOf(rec), stockedOf(rec), rec.released ? 0 : 1);
   // A write transaction, its lock taken at BEGIN.
   const tx = (fn) => { db.exec('BEGIN IMMEDIATE'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; } };
-  const nowS = () => Math.floor(now() / 1000);
   const getRec = (n) => { const r = q.get.get(n); return r ? JSON.parse(r.rec) : null; };
   // The JSON file as this store last read or wrote it: { by: 'import' | 'export' | 'merge', sha }.
   const jsonSeen = () => { const r = q.meta.get('json'); try { return r ? JSON.parse(r.v) : null; } catch { return null; } };
@@ -227,7 +254,11 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
       if (j) {
         // A record of before has no `seen`: it counts from the import, never as idle at once.
         const at = nowS();
-        for (const [name, v] of Object.entries(j.names || {})) if (nameOk(name) && validRec(v)) { if (v.seen == null) v.seen = at; putRow(name, v); n++; }
+        for (const [name, v] of Object.entries(j.names || {})) if (nameOk(name) && validRec(v)) {
+          v.seen = validSeenS(v.seen, at);
+          putRow(name, v);
+          n++;
+        }
         for (const [k, at] of Object.entries(j.declined || {})) { q.decline.run(k, Number(at) || 0); d++; }
         q.setMeta.run('json', JSON.stringify({ by: 'import', sha: shaOf(bytes) }));
       }
@@ -250,6 +281,19 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
       }
     } else if (onConflict) log(`[lnaddr] ${path.basename(storePath)} is as this store last read or wrote it: nothing to resolve`);
   }
+  // Legacy or corrupt SQLite rows without a positive numeric `seen` count from this start, never
+  // as already expired (`seen = 0`) on upgrade.
+  const badSeen = db.prepare("SELECT name, rec FROM names WHERE seen <= 0 OR typeof(json_extract(rec, '$.seen')) NOT IN ('integer', 'real') OR json_extract(rec, '$.seen') <= 0").all();
+  if (badSeen.length) {
+    const at = nowS();
+    tx(() => {
+      for (const row of badSeen) {
+        const r = JSON.parse(row.rec);
+        r.seen = validSeenS(r.seen, at);
+        putRow(row.name, r);
+      }
+    });
+  }
   // What the code before did to the JSON file `j`, taken back (the head of this file).
   // -> { added, ended, moved, updated, conflicts: [text] }. A merge not from an export throws on a
   // name the file and this store give to different keys, unless `onConflict` chose a side.
@@ -257,7 +301,7 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
     const names = j.names || {}, c = { added: 0, ended: 0, moved: 0, updated: 0, conflicts: [] };
     const side = fromExport ? 'file' : onConflict, open = [], ended = new Set();
     const k8 = (k) => k.slice(0, 16);
-    const end = (n, r) => { putRow(n, { pubkey: r.pubkey, at: r.at, seen: r.seen ?? nowS(), released: nowS() }); ended.add(r.pubkey); };
+    const end = (n, r) => { putRow(n, { pubkey: r.pubkey, at: r.at, seen: validSeenS(r.seen, nowS()), released: nowS() }); ended.add(r.pubkey); };
     // The file's name for each key: the first it holds (the code before answers a key with it).
     const fileOf = new Map();
     for (const [n, v] of Object.entries(names)) {
@@ -265,12 +309,12 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
       if (!fileOf.has(v.pubkey)) { fileOf.set(v.pubkey, n); continue; }
       // A second name of one key, which the code before never makes: ended, and kept its key's.
       const row = getRec(n);
-      if (!row || row.pubkey === v.pubkey) { if (!row || !row.released) { end(n, { ...v, seen: v.seen ?? nowS() }); c.ended++; } }
+      if (!row || row.pubkey === v.pubkey) { if (!row || !row.released) { end(n, { ...v, seen: validSeenS(v.seen, nowS()) }); c.ended++; } }
       c.conflicts.push(`${n} is a second name of ${k8(v.pubkey)} in the file (beside ${fileOf.get(v.pubkey)}): ended`);
     }
     for (const [k, n] of fileOf) {
       const v = names[n], row = getRec(n);
-      if (!row) { putRow(n, { ...v, seen: v.seen ?? nowS() }); q.undecline.run(k); c.added++; continue; }
+      if (!row) { putRow(n, { ...v, seen: validSeenS(v.seen, nowS()) }); q.undecline.run(k); c.added++; continue; }
       if (row.pubkey === k) {
         // A name ended here stays ended: the code before kept its row as it was given.
         if (row.released) continue;
@@ -282,7 +326,7 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
       if (row.released) { c.conflicts.push(`${n} is ${k8(k)}'s in the file and was released here by ${k8(row.pubkey)}: it stays ended, never another key's`); continue; }
       if (!side) { open.push(`${n} (${k8(row.pubkey)}'s here, ${k8(k)}'s in the file)`); continue; }
       if (side === 'file') {
-        putRow(n, { ...v, seen: v.seen ?? nowS() }); q.undecline.run(k); c.moved++;
+        putRow(n, { ...v, seen: validSeenS(v.seen, nowS()) }); q.undecline.run(k); c.moved++;
         if (fromExport) ended.add(row.pubkey);
         c.conflicts.push(`${n} was ${k8(row.pubkey)}'s here and is ${k8(k)}'s in the file: now ${k8(k)}'s, and ended for ${k8(row.pubkey)}`);
       } else c.conflicts.push(`${n} is ${k8(row.pubkey)}'s here and was ${k8(k)}'s in the file: kept ${k8(row.pubkey)}'s`);
@@ -332,6 +376,18 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
     dropIdleStock (cutoffS, limit = 500) {
       return Number(q.idle.run(cutoffS, Number.isFinite(limit) ? limit : -1).changes);
     },
+    dropIdleNames (cutoffS, limit = 500, skip = null) {
+      const rows = q.idleNames.all(cutoffS, Number.isFinite(limit) ? limit : -1);
+      if (!rows.length) return [];
+      const gone = [];
+      tx(() => {
+        for (const { name } of rows) {
+          if (skip && skip(name)) continue;
+          if (q.delLiveIdle.run(name, cutoffS).changes) gone.push(name);
+        }
+      });
+      return gone;
+    },
     all: () => Object.fromEntries(db.prepare('SELECT name, rec FROM names').all().map((r) => [r.name, JSON.parse(r.rec)])),
     allDeclined: () => Object.fromEntries(db.prepare('SELECT pubkey, at FROM declined').all().map((r) => [r.pubkey, r.at])),
     close: () => { try { db.close(); } catch {} },
@@ -340,7 +396,7 @@ function openedStore (db, { storePath, log = () => {}, nameOk = () => true, now 
 
 // The store for `storePath` (the JSON file's path; '' or null: in memory only).
 export function openNameStore ({ storePath = null, log = () => {}, nameOk = () => true, now = () => Date.now(), flushMs = 5_000, sqlite = undefined } = {}) {
-  if (!storePath) return memoryStore({ log, nameOk });
+  if (!storePath) return memoryStore({ log, nameOk, now });
   const lib = sqlite === undefined ? loadSqlite() : sqlite;
   if (lib) return sqliteStore(lib, { storePath, log, nameOk, now });
   // The names are in SQLite already: the JSON file is older than they are, and serving it would

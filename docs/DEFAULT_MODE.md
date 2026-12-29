@@ -368,18 +368,25 @@ its own view: the address, New address, Show blinded address, Show xpub, and the
   - Lookups are limited per name and per network, so nobody can empty the stock: past a name's
     limit a lookup gets the most recent code again, and past a network's it is refused for a minute
     ("Too many lookups from your network. Try again in a minute."). New names are limited per
-    network too, ten at once and then one every ten minutes ("Too many names were made from your
-    network just now. Try again in a few minutes."), so one network making wallets by the thousand
-    cannot take every name; a wallet refused this way asks again by itself. A lookup of a name
-    nobody holds counts against the network's limit exactly as one that finds a name does, so
-    trying names one after another is as slow as that limit.
-  - A name nobody uses stays its key's: it is never given to another wallet, since a payer who
-    kept it would pay a stranger. When its wallet has not been opened for 90 days the service drops
-    the stock it holds (never the name). Its stocked codes lapse with their requests, and the service then
-    hands out the most recent one without its single-use part, paid at its address or its ark
-    address. The service holds at most 100,000 names; past that no new name is made and Receive
-    shows the code. Developer mode calls the name **Lightning address**, keeps it on Receive under
-    the address and says how it works. A wallet with no phrase has no name.
+    address per day (ten a day: "Too many names were registered from your address today. Try again
+    tomorrow.") and per network (ten at once and then one every ten minutes: "Too many names were
+    made from your network just now. Try again in a few minutes."), so one address or network making
+    wallets by the thousand cannot squat short names or take every place; a wallet refused this way
+    asks again by itself, and re-registering a name its own key already holds is never limited. A
+    lookup of a name nobody holds counts against the network's limit exactly as one that finds a
+    name does, so trying names one after another is as slow as that limit.
+  - A name the person removes or changes away from stays ended under its key and is never given to
+    another wallet. When a wallet has not been opened for 90 days the service drops the unused stock
+    it holds, and hands out the most recent code without its single-use part, paid at its address or
+    its ark address. When a wallet has not waited for requests, topped up its stock, answered a
+    request, or renewed its name for 180 days, the stale inactive name is released and its place
+    under the 100,000-name cap is freed: if the owner's wallet opens again before another wallet
+    takes the name, its signed check or wait renews it; if another wallet later registers the
+    released name, a payer who paid the previous wallet before is stopped by its saved key mark, and
+    a first-time payer is asked to confirm the mark of a recently registered name. When the service
+    holds 100,000 active names, no new name is made and Receive shows the code. Developer mode calls
+    the name **Lightning address**, keeps it on Receive under the address and says how it works. A
+    wallet with no phrase has no name.
 
 ## Send
 
