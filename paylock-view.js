@@ -32,6 +32,7 @@ export function reviewRows(role, terms, { fmtAtoms, assetMeta }){
 //   changed()     balances moved
 export function mountPayLock(ctx){
   const engine = createPayLock({ ...ctx, onChange: (s) => { draw(); if (ended(s) && !told.has(s.id)){ told.add(s.id); settle(s); } } });
+  let said = '';                                                         // the last ending shown
   const told = new Set(engine.list().filter(ended).map((s) => s.id));     // said once each, when it ends
   const explorer = (txid, bitcoin) => (bitcoin ? '/testnet4/tx/' : '/explorer/tx/') + txid;
 
@@ -45,7 +46,8 @@ export function mountPayLock(ctx){
         size: ctx.fmtAtoms(big(s.terms.atoms), m.precision), sizeTicker: m.ticker, rail: 'chain',
         txid: s.claim_txid || s.refund_txid || (s.lock && s.lock.txid) || null });
     } catch {}
-    try { ctx.toast(describe(s).text); } catch {}
+    said = describe(s).text;
+    try { ctx.toast(said); } catch {}
     try { ctx.changed && ctx.changed(); } catch {}
   }
 
@@ -112,7 +114,7 @@ export function mountPayLock(ctx){
         .then((s) => { if (!s) resolve({ declined: true }); }, (e) => {
           if (e instanceof PayLockUnsupported) return resolve({ unsupported: true, reply: e.reply });
           if (!started) return reject(e);
-          if (e.name !== 'Halted') try { ctx.toast(e.message); } catch {}
+          if (e.name !== 'Halted' && e.message !== said) try { ctx.toast(e.message); } catch {}
         })
         .finally(() => { if (started) try { session.close(); } catch {} draw(); });
     });

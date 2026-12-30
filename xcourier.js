@@ -279,7 +279,7 @@ export async function openCourierSession(offer, takeAtoms, feeAsset, opts){
 
     const crypter = await Crypter.fromECDH(sessPriv, hexToBytes(makerPubHex));
     const sessionId = la.session_id || la.sessionId;
-    return new CourierSession(crypter, sessionId, t);
+    return Object.assign(new CourierSession(crypter, sessionId, t), { maker: String(makerPubHex).toLowerCase() });   // the key the offer is signed with
   } catch (e){
     try { ws.close(); } catch {}
     throw e;
@@ -335,7 +335,7 @@ export async function reattachCourierSession(relayUrl, sessionId, sessPriv, make
     const ra = m.session_reattached || m.sessionReattached;
     if (!ra) throw new Error((m.error && (m.error.message || m.error.Message)) || 'the relay refused to reattach this session');
     const crypter = await Crypter.fromECDH(sessPriv, hexToBytes(makerPubHex));
-    return new CourierSession(crypter, sessionId, t);
+    return Object.assign(new CourierSession(crypter, sessionId, t), { maker: String(makerPubHex).toLowerCase() });   // the key the offer is signed with
   } catch (e){
     try { ws.close(); } catch {}
     throw e;

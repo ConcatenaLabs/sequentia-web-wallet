@@ -69,6 +69,21 @@ export class PayLockUnsupported extends Error {
   constructor(reply){ super('the maker does not support the payment lock'); this.name = 'PayLockUnsupported'; this.reply = reply || null; }
 }
 
+// How long after its deadline sellers refuse the UTXOs of a purchase nobody paid (their own setting: a
+// day unless they changed it).
+const ASIDE_AFTER = 24 * 3600 * 1000;
+
+// Why the seller did not lock, for the user. `said` is the courier's error, which names the maker's code.
+function refusedWhy(said){
+  const code = (/peer failed the lift: (\w+)/.exec(String(said)) || [])[1];
+  return ({
+    utxo_busy: 'The seller sees this BTC set aside for another swap that is still open. Try again when that swap ends, or swap with other BTC. Nothing was spent.',
+    utxo_unpaid: 'An earlier swap with this BTC was not paid in time, so sellers do not accept it again for a day. You can swap with other BTC. Nothing was spent.',
+    utxo_unknown: 'Many swaps are going unpaid right now, and the seller could not tell where this BTC came from. Try again later, or swap with BTC you have held for longer. Nothing was spent.',
+    utxo_spent: 'The seller does not see this BTC as available. If you have just received or moved it, wait for one confirmation and try again. Nothing was spent.',
+  })[code] || null;
+}
+
 class Halted extends Error { constructor(){ super('stopped: the swap goes on from its record'); this.name = 'Halted'; } }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -96,6 +111,7 @@ export function termsRefusal(t, want, tip){
 
 // ctx:
 //   wasm      { payLockScripts, payLockCheck, payLockCheckPayment, payLockTopFee, payLockCancel,
+//               payLockNotice, payLockNoticeSignature,
 //               payLockComplete, Transaction }
 //   signer()  the SWK signer (payLockKeys, payLockSignClaim, payLockSignRefund, payLockCollect)
 //   btcNetwork 'testnet' | 'regtest' | 'bitcoin'
@@ -104,8 +120,9 @@ export function termsRefusal(t, want, tip){
 //               txStatus(txid) -> { known, confirmed, height, block_hash },
 //               paymentsTo(address, spkHex) -> [{ txid, vout, value, confirmed, height }],
 //               outspend(txid, vout) -> { known, spent, confirmed, txid },
-//               ensure(sats) throws, with { noFunds: true }, when the confirmed coins cannot pay that,
-//               build({ address, sats, lockTime }) -> { hex, txid, inputs: [{ txid, vout, value }], sats_fee, release(), signCancel(unsignedHex) -> { hex, txid } },
+//               ensure(sats, busy) throws, with { noFunds: true }, when the confirmed coins cannot pay that,
+//               setAside({ sats, busy, notice, signature }) -> { coins: [{ txid, vout, sig }], release() },
+//               build({ address, sats, lockTime, aside, busy }) -> { hex, txid, inputs: [{ txid, vout, value }], sats_fee, release(), signCancel(unsignedHex) -> { hex, txid } },
 //               feeRate() (or a promise of it), newSpk(), broadcast(hex) }
 //   seq       { txStatus(txid) -> { known, confirmed, anchor_height }, tipAnchor(), findLock(spkHex) -> [{ txid, vout }],
 //               txHex(txid), outspend(txid, vout) -> { known, spent, confirmed, txid }, genesis(),
@@ -139,6 +156,29 @@ export function createPayLock(ctx){
     try { C.onChange(s); } catch {}
   }
   const note = (s, text) => { if (s.note !== text){ s.note = text; try { save(s); } catch {} } };
+
+  // The UTXOs set aside for this wallet's purchases, and until when sellers refuse them for another: 0
+  // while the purchase is open, a day after the deadline of one that locked an asset and was not paid
+  // (what its cancel returned, too).
+  function asideNow(except){
+    const busy = new Map();
+    for (const r of all()){
+      if (r.role !== 'buyer' || r.id === except || !(r.aside || []).length) continue;
+      const until = ended(r) ? r.aside_until || -1 : 0;
+      if (until && until <= C.now()) continue;
+      for (const u of r.aside) busy.set(u.txid + ':' + u.vout, until);
+      if (until && r.payment) busy.set(r.payment.cancel_txid + ':0', until);
+    }
+    return busy;
+  }
+  // A purchase given up after the seller locked: its UTXOs wait.
+  async function giveUp(s){
+    if (s.lock && s.aside){
+      let left = 6; try { left = Math.max(0, s.terms.deadline - await C.btc.tipHeight()); } catch {}
+      s.aside_until = C.now() + left * 600000 + ASIDE_AFTER;
+    }
+    save(s, PL.CANCELLED);
+  }
 
   // One index, one lock: a receiving key used twice is two sales paid once. The seconds of the
   // clock never repeat on one device, and a second device would have to start in the same second.
@@ -228,7 +268,7 @@ export function createPayLock(ctx){
     // Before the seller is asked for anything: once it locks, it has nothing back for two hours. The
     // claim and the refund pay their fee in the asset itself: one no producer takes trades another way.
     try { await C.seq.feeAtoms(asset, CLAIM_VSIZE); } catch (e){ C.log('paylock: no fee in this asset:', e && e.message); throw new PayLockUnsupported(); }
-    if (role === 'buyer') await C.btc.ensure(BigInt(sats));
+    if (role === 'buyer') await C.btc.ensure(BigInt(sats), asideNow());
     const index = freshIndex();
     const k = C.signer().payLockKeys(index);
     const mine = role === 'buyer' ? { buyer: k.buyer } : { seller: k.seller, receive_key: k.receiveKey };
@@ -255,7 +295,9 @@ export function createPayLock(ctx){
     if (terms.deadline <= (await C.btc.tipHeight()) + PAY_MARGIN){
       await session.fail('bad_terms', 'the deadline is too close'); throw new Error('The offer\'s deadline passed while you were deciding - nothing was spent.');
     }
-    return { id: k.buyer.slice(0, 16), wallet: C.walletId(), role, index, terms, meta: meta || {}, created: C.now() };
+    const s = { id: k.buyer.slice(0, 16), wallet: C.walletId(), role, index, terms, meta: meta || {}, created: C.now() };
+    if (role === 'buyer' && m.pay_lock.notice === true) s.asked = true;
+    return s;
   }
 
   // ---- buying --------------------------------------------------------------
@@ -266,12 +308,30 @@ export function createPayLock(ctx){
     const s = await agree({ ...opts, role: 'buyer' });
     if (!s) return null;
     return own(s.id, async () => {
-      save(s, PL.AGREED);
-      await session.send({ type: XcType.PayLockAccept, pay_lock: {} });
+      const coins = await tellCoins(s, session);
+      await session.send({ type: XcType.PayLockAccept, pay_lock: coins ? { coins } : {} });
       opts.onStart && opts.onStart(s);
       await awaitLock(s, session);
       return drive(s, session);
     });
+  }
+
+  // Writes the purchase down. A seller that asks is told, before it locks, which UTXOs will pay, each
+  // signed by its key: one UTXO holds one lock at a time.
+  async function tellCoins(s, session){
+    if (!s.asked){ save(s, PL.AGREED); return null; }
+    delete s.asked;
+    let got;
+    try {
+      const T = JSON.stringify(s.terms);
+      if (!session.maker) throw new Error('the offer names no maker key');
+      got = await C.btc.setAside({ sats: BigInt(s.terms.price_sat), busy: asideNow(s.id),
+        notice: (txid, vout, script) => C.wasm.payLockNotice(T, txid, vout, script, session.maker),
+        signature: (message, script, signed) => C.wasm.payLockNoticeSignature(message, script, signed) });
+    } catch (e){ await session.fail('cancelled', 'the buyer has no bitcoin to pay with'); throw e; }
+    s.aside = got.coins.map((u) => ({ txid: u.txid, vout: u.vout }));
+    try { save(s, PL.AGREED); } finally { got.release(); }
+    return got.coins;
   }
 
   async function awaitLock(s, session){
@@ -284,7 +344,10 @@ export function createPayLock(ctx){
       if (told && isTxid(told.txid) && Number.isSafeInteger(told.vout || 0)) s.lock = { txid: told.txid, vout: told.vout || 0 };
       else {
         try { s.lock = await findLock(s) || undefined; } catch {}
-        if (!s.lock && s.refused){ save(s, PL.CANCELLED); throw new Error('The maker could not lock the asset - nothing was spent.'); }
+        if (!s.lock && s.refused){
+          s.refused_why = refusedWhy(s.refused); save(s, PL.CANCELLED);      // the card says it: the review has closed by now
+          throw new Error(s.refused_why || 'The maker could not lock the asset - nothing was spent.');
+        }
         if (!s.lock && await tooLate(s)){ save(s, PL.CANCELLED); throw new Error('The maker never locked the asset - nothing was spent.'); }
         note(s, dead ? 'Looking for the seller\'s lock on the chain' : 'Waiting for the seller to lock the asset');
       }
@@ -328,7 +391,7 @@ export function createPayLock(ctx){
       s.why = why[0];              // for whoever wants the detail; the page says it plainly
       C.log('paylock', s.id, 'not paid yet:', why[0]);
       if (await tooLate(s)){
-        save(s, PL.CANCELLED);
+        await giveUp(s);
         if (session) await session.fail('lock_refused', 'the buyer did not pay');
         throw new Error('The purchase was not made: ' + why.join('; ') + '. Nothing was spent.');
       }
@@ -349,7 +412,7 @@ export function createPayLock(ctx){
     const claims = top > fee && top <= cap ? [going, sign(top)] : [going];
     // nLockTime at the floor: no reorganization can mine the payment where it opens nothing.
     const { receiveAddress } = C.wasm.payLockScripts(T, C.btcNetwork);
-    const p = await C.btc.build({ address: receiveAddress, sats: BigInt(s.terms.price_sat), lockTime: s.terms.floor });
+    const p = await C.btc.build({ address: receiveAddress, sats: BigInt(s.terms.price_sat), lockTime: s.terms.floor, aside: s.aside, busy: asideNow(s.id) });
     try {
       C.wasm.payLockCheckPayment(T, p.hex);
       const values = BigUint64Array.from(p.inputs.map((i) => BigInt(i.value)));
@@ -382,7 +445,7 @@ export function createPayLock(ctx){
     for (;;){
       if (halted(s)) throw new Halted();
       if (await tooLate(s)){
-        if (!s.handed){ save(s, PL.CANCELLED); throw new Error('Too close to the deadline to pay - nothing was spent.'); }
+        if (!s.handed){ await giveUp(s); throw new Error('Too close to the deadline to pay - nothing was spent.'); }
         break;       // a service may have it and have sent it: the watch below takes it back in time
       }
       if (!s.handed){ s.handed = true; save(s); }
@@ -413,7 +476,7 @@ export function createPayLock(ctx){
       }
       s.refund_txid = spent.txid;
       const st = await C.btc.txStatus(s.payment.txid);
-      save(s, st.confirmed ? PL.LOST : PL.CANCELLED);
+      if (st.confirmed) save(s, PL.LOST); else await giveUp(s);
       return;
     }
     const [st, tip] = await Promise.all([C.btc.txStatus(s.payment.txid), C.btc.tipHeight()]);
@@ -430,7 +493,7 @@ export function createPayLock(ctx){
       const o = await C.btc.outspend(i.txid, i.vout);
       if (o.known && o.spent && o.confirmed && o.txid !== s.payment.txid){
         if (o.txid === s.payment.cancel_txid) s.returned = o.txid;
-        return save(s, PL.CANCELLED);
+        return giveUp(s);
       }
     }
     if (tip >= s.terms.deadline - CANCEL_MARGIN){
@@ -624,7 +687,7 @@ export function describe(s){
     case PL.PAID: return { text: s.note || (buyer ? 'Payment sent' : 'Paid'), keepOpen: false };
     case PL.DONE: return { text: buyer ? 'Swap complete: the asset is in your wallet' : 'Swap complete: the bitcoin is in your wallet', keepOpen: false, end: true };
     case PL.REFUNDED: return { text: 'Nobody paid: your asset is back in your wallet', keepOpen: false, end: true };
-    case PL.CANCELLED: return { text: s.returned ? 'The payment did not confirm in time, so your wallet took it back. Only the network fee was spent' : 'The swap did not go through. Nothing was paid', keepOpen: false, end: true };
+    case PL.CANCELLED: return { text: s.returned ? 'The payment did not confirm in time, so your wallet took it back. Only the network fee was spent' : s.refused_why || 'The swap did not go through. Nothing was paid', keepOpen: false, end: true };
     case PL.LOST: return { text: 'The payment confirmed after the deadline, so it did not buy the asset. Only the seller can return it', keepOpen: false, end: true };
     default: return { text: s.note || '', keepOpen: false };
   }

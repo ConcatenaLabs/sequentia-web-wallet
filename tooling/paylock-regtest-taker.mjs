@@ -60,6 +60,11 @@ const services = P.services.map((url) => ({ url }));
 const btcSide = bitcoinSide(btcShim.url, { gather, feeRate: () => 2, changeAddress: () => pay(1, nextChange).address, usedChange: () => { nextChange++; } }),
   seqSide = sequentiaSide(seqShim.url, { lwk, network: () => network, wollet: () => wollet, signer: () => signer, exclusive: (f) => f(), ownSpk,
     feeRateOf: (a) => { if (!P.rates[a]) throw new Error('no fee rate for ' + a); return P.rates[a]; }, feeRate: 2000, policy: () => P.policy });
+if (P.cmd === 'move'){       // the wallet sends its largest UTXO to an address of its own
+  const top = (await gather()).filter((u) => u.confirmed).sort((a, b) => (a.value < b.value ? 1 : -1))[0];
+  const p = await btcSide.build({ address: pay(0, P.to).address, sats: top.value - 1000n, lockTime: 0, aside: [top] });
+  await btcSide.broadcast(p.hex); console.log(JSON.stringify({ txid: p.txid, from: top.txid })); process.exit(0);
+}
 const engine = createPayLock({
   wasm: lwk, signer: () => signer, btcNetwork: 'testnet', services, pollMs: 1000, btc: btcSide, seq: seqSide, root: () => root,
   store: browserStore(file), exclusive: (id, f) => exclusively(id, f, null), walletId: () => 'w', log: (...a) => say('  log', ...a),

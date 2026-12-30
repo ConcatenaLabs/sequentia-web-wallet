@@ -2147,6 +2147,10 @@ the page may show other words for it, and keeps this under "Technical details".
 | Text | Kind |
 |---|---|
 | What you received in the last hour or so cannot back this sale yet: try again a little later. | error, text |
+| You did not pay for an earlier swap in time, so sellers do not accept the same BTC again until | text |
+| You did not pay for an earlier swap in time, so sellers do not accept the same BTC again until … | text |
+| You did not pay for an earlier swap in time, so sellers do not accept the same BTC again until …. You can swap with other BTC. | text |
+| Your BTC is set aside for a swap that is still open. Try again when it ends, or swap a smaller amount. | text |
 | Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation. | text |
 | Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation. | text |
 | no UTXOs a buyer would accept | error |
@@ -2198,10 +2202,12 @@ the page may show other words for it, and keeps this under "Technical details".
 
 | Text | Kind |
 |---|---|
+| An earlier swap with this BTC was not paid in time, so sellers do not accept it again for a day. You can swap with other BTC. Nothing was spent. | text |
 | Asset locked. Waiting for the buyer's payment to confirm | status, text |
 | Checking the seller's lock. This takes about a minute | text |
 | Locking your asset | status, text |
 | Looking for the seller's lock on the chain | status, text |
+| Many swaps are going unpaid right now, and the seller could not tell where this BTC came from. Try again later, or swap with BTC you have held for longer. Nothing was spent. | text |
 | Nobody paid. Your asset comes back about an hour after the deadline | status, text |
 | Nobody paid: your asset is back in your wallet | text |
 | Paid. Collecting the asset | status, text |
@@ -2229,6 +2235,8 @@ the page may show other words for it, and keeps this under "Technical details".
 | The purchase was not made: | text |
 | The purchase was not made: … | text |
 | The purchase was not made: …. Nothing was spent. | error, text |
+| The seller does not see this BTC as available. If you have just received or moved it, wait for one confirmation and try again. Nothing was spent. | text |
+| The seller sees this BTC set aside for another swap that is still open. Try again when that swap ends, or swap with other BTC. Nothing was spent. | text |
 | The swap did not go through. Nothing was paid | text |
 | The swap was not confirmed in time. | error, text |
 | Too close to the deadline to pay - nothing was spent. | error, text |
@@ -2237,12 +2245,14 @@ the page may show other words for it, and keeps this under "Technical details".
 | no terms | `termsRefusal()` |
 | taker cancelled before committing | told to the other side |
 | the buyer did not pay | told to the other side |
+| the buyer has no bitcoin to pay with | told to the other side |
 | the completion service answered … | error |
 | the deadline is too close | told to the other side |
 | the deadline … is more than … blocks above Bitcoin's tip … | `termsRefusal()` |
 | the deadline … leaves no time to pay from Bitcoin's tip … | `termsRefusal()` |
 | the floor … is not below Bitcoin's tip … | `termsRefusal()` |
 | the lock stopped being payable: … | error |
+| the offer names no maker key | error |
 | the refund must open at the deadline | `termsRefusal()` |
 | the seller could not lock the asset | told to the other side |
 | the taker took too long | told to the other side |
