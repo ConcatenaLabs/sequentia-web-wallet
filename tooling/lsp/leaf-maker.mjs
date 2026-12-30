@@ -159,6 +159,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { leafLibraryThread } from '../leaf-node.mjs'
 import { createSwapSweep, cancelOffer, offerLeaves } from '../swap-sweep.mjs'
+import { HELD_COINS } from '../held-coins.mjs'
 import { spendableFrom } from '../../user-trade.js'
 import { requestSource } from './network-source.mjs'
 import { btcDesk } from './leaf-maker-btc.mjs'
@@ -332,7 +333,7 @@ export function passRecord (clock = Date.now, since = clock()) {
     now () { const now = clock(); return { ...r, ago_ms: now - end, under_way_ms: start == null ? null : now - start, ...(unreachable ? { unreachable } : {}) } },
   }
 }
-export const HELD_COINS = Object.freeze({ held: true, brief: true })
+export { HELD_COINS }
 
 // What a pass of the sync in slices would cost on the store in `storeDir`, by the library this
 // checkout runs (`arcaSyncSize`: for each step a slice can stop inside, its items and the store reads
