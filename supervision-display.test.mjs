@@ -70,6 +70,6 @@ test('the badge explains what a freeze can and cannot reach', () => {
   const b = w.supervisionBadge(SUPERVISED);
   assert.match(b.title, /freeze/i);
   assert.match(b.title, /Lightning/i);
-  assert.match(b.title, /never spend your coins/i);
+  assert.match(b.title, /never spend your funds/i);
   assert.match(b.title, /cannot be added or removed later/i);
 });

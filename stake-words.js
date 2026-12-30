@@ -165,14 +165,14 @@ export const STAKE_WORDS = Object.freeze({
   notTaken: (kind, reason) => `The network did not take this ${kind === 'leave' ? 'leave' : kind === 'move' ? 'move' : 'join'}: ${reason}.`,
   reasonFee: 'its fee is less than the network asks for today',
   reasonDust: 'an amount in it is too small for the network to carry',
-  reasonSpent: 'a coin it spends is already spent, or not known to the network yet',
+  reasonSpent: 'a UTXO it spends is already spent, or not known to the network yet',
   reasonMember: 'the network already holds a membership of this wallet',
   reasonUnread: 'the network could not read it',
   reasonRule: 'it breaks one of the network’s rules',
   // A family ended because its coins went to another transaction of this wallet: said once.
-  joinUsed: 'This join did not go through: its coins were used by another payment from this wallet.',
+  joinUsed: 'This join did not go through: its UTXOs were used by another payment from this wallet.',
   // The rule's R5: a step refused because the network holds an earlier one that uses the same coins.
-  earlierHeld: 'The network is already holding an earlier step from this wallet that uses these coins. This screen shows '
+  earlierHeld: 'The network is already holding an earlier step from this wallet that uses these UTXOs. This screen shows '
     + 'where you stand once it reaches a block.',
   // A step not sent, before anything left the wallet (stake-records.js sendJoin, sendMove, sendLeave):
   // its note could not be kept in this browser (R1); what was signed is not what the kit said; a join
@@ -180,14 +180,14 @@ export const STAKE_WORDS = Object.freeze({
   noteFailed: 'This step could not be noted in this browser, so nothing was sent.',
   // Two earlier joins still waiting that share no coin, whose coins this wallet cannot spend in one
   // payment: the way out, with its button under it (stake-records.js planJoin, 'families-apart').
-  joinFamiliesApart: 'Two earlier joins of this wallet are still waiting, and a new join cannot be built from the coins of '
+  joinFamiliesApart: 'Two earlier joins of this wallet are still waiting, and a new join cannot be built from the UTXOs of '
     + 'both. Send all of your tSEQ to yourself: once that payment is in a block, neither can go through, and you can join.',
   // A reading whose own notes this browser would not save: what the card shows is right, and is saved
   // at the next reading (stake-records.js stakingState `unsaved`).
   notSaved: 'This browser did not let the wallet save what it read about your pool steps. What you see is right; '
     + 'it is saved at the next reading.',
   signedDiffers: 'What was signed is not what this step was built as, so nothing was sent.',
-  joinNotFamily: 'This join would not spend the same coins as the earlier one, so the earlier one could still go '
+  joinNotFamily: 'This join would not spend the same UTXOs as the earlier one, so the earlier one could still go '
     + 'through later. Nothing was sent.',
   // A send no answer came back for: this wallet cannot tell yet whether it went out.
   noAnswer: 'No answer came from the network, so this wallet cannot tell yet whether this step went out. '
@@ -199,7 +199,7 @@ export const STAKE_WORDS = Object.freeze({
   // chain but not yet in such coins, where it is, and what to do.
   joinCoinsArriving: 'Some of the tSEQ this join needs is not in a block yet: try again once it is, in about a minute.',
   // The way out, with its button under it (sendAllToSelf): all of the tSEQ in one coin in the clear.
-  joinCoinsConfidential: 'Some of the tSEQ this join needs is in confidential coins, which a join cannot spend. Send all of your '
+  joinCoinsConfidential: 'Some of the tSEQ this join needs is in confidential UTXOs, which a join cannot spend. Send all of your '
     + 'tSEQ to yourself, then try again once that payment is in a block.',
   // The wallet does not hold what the join and its fee need, on the chain or anywhere it can move it
   // from. The figure is the kit's, which leaves out the payment's own fee while the coins do not
@@ -210,7 +210,7 @@ export const STAKE_WORDS = Object.freeze({
   // A waiting leave can be sped up, never replaced.
   leaveNoReplace: 'A leave waiting for the network can be sped up, not replaced. Nothing was done.',
   // A join's review that could not read the wallet's coins.
-  coinsNotRead: 'Could not read this wallet\u2019s coins just now, so nothing was opened. Try again in a moment.',
+  coinsNotRead: 'Could not read this wallet\u2019s UTXOs just now, so nothing was opened. Try again in a moment.',
   // A wallet build whose kit does not hold the coins at the staking address.
   notInThisBuild: 'Staking is not available in this build of the wallet. Reload the page, or update this wallet.',
   poolCard: 'A pool makes blocks with your stake, so a stake too small to make blocks often, or a wallet you would rather '

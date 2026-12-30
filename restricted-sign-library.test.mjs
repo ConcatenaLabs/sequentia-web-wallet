@@ -116,7 +116,7 @@ test('selling into a maker\'s buy quote: a coin the wallet signs but did not off
   const w = await wallet()
   // The maker names the page's coin b3, unlisted when the trade is checked and listed (so signed) by the time the wallet signs.
   const { host, entry, cosigned, sent } = setup(w, { makerCoin: `${'b3'.repeat(32)}:0`, late: [`${'b3'.repeat(32)}:0`] })
-  await assert.rejects(m.takeDvP(host, entry, { feeAsset: F }), /would sign input \d+, a coin not offered/)
+  await assert.rejects(m.takeDvP(host, entry, { feeAsset: F }), /would sign input \d+, a UTXO not offered/)
   assert.equal(cosigned.length, 0)
   assert.ok(sent.some((x) => x.type === 'fail'))
 })

@@ -138,7 +138,7 @@ export function takeRows(q, fmt, op) {
   ];
   if (q.pays_itself_first) rows.push(['First', `no single leaf holds exactly ${fmt(q.asset_b, q.gives)}: the wallet first pays itself one out of round`]);
   const win = op && op.forfeit_window_seconds;
-  rows.push(['Your part', `once the operator builds the round, this wallet hands over the forfeit of the coin it gives, within ${win != null ? Math.round(win / 60) + ' minutes' : 'the operator’s window'}. Keep this page open until then. If it does not come in time, the take is voided and the coin is yours again.`]);
+  rows.push(['Your part', `once the operator builds the round, this wallet hands over the forfeit of the VTXO it gives, within ${win != null ? Math.round(win / 60) + ' minutes' : 'the operator’s window'}. Keep this page open until then. If it does not come in time, the take is voided and the VTXO is yours again.`]);
   return rows;
 }
 
@@ -147,12 +147,12 @@ export function swapReadRows(r, fmt, when) {
   const rows = [
     ['You receive', `${fmt(r.gets.asset, r.gets.value)} as a leaf, in one reassignment both wallets sign and the operator co-signs`],
     ['You give', `${fmt(r.gives.asset, r.gives.value)} from your leaves`],
-    ['You pay', `${fmt(r.pays.asset, r.pays.margins)}: the margins your coins leave for the transfer’s fees`],
+    ['You pay', `${fmt(r.pays.asset, r.pays.margins)}: the margins your VTXOs leave for the transfer’s fees`],
     ['The other wallet pays', `${fmt(r.maker_pays.asset, r.maker_pays.margin)} as the reassignment’s margin`],
     ['Change', big(r.change && r.change.value) > 0n ? `${fmt(r.change.asset, r.change.value)} back as a leaf` : 'none'],
-    ['Coins spent', String(r.coins_spent)],
+    ['VTXOs spent', String(r.coins_spent)],
   ];
-  if (d.exit_deadline != null) rows.push(['Dates', `the coins you get rest on every coin the swap spends: take them on the chain by ${when(d.exit_deadline)} at the latest${d.rests_on_board ? ' (one rests on a board)' : ''}`]);
+  if (d.exit_deadline != null) rows.push(['Dates', `the VTXOs you get rest on every VTXO the swap spends: take them on the chain by ${when(d.exit_deadline)} at the latest${d.rests_on_board ? ' (one rests on a board)' : ''}`]);
   return rows;
 }
 
@@ -160,8 +160,8 @@ export function swapOfferRows(o, fmt) {
   return [
     ['You give', `${fmt(o.gives.asset, o.gives.value)} from your leaves`],
     ['You receive', `${fmt(o.gets.asset, o.gets.value)} as a leaf`],
-    ['You pay', `${fmt(o.pays.asset, o.pays.margin)} as the reassignment’s margin, and ${fmt(o.pays.asset, o.pays.margins)} the margins your coins leave`],
-    ['Your coins', 'held for this offer, signed for nothing, until it completes or you cancel it'],
+    ['You pay', `${fmt(o.pays.asset, o.pays.margin)} as the reassignment’s margin, and ${fmt(o.pays.asset, o.pays.margins)} the margins your VTXOs leave`],
+    ['Your VTXOs', 'held for this offer, signed for nothing, until it completes or you cancel it'],
   ];
 }
 
@@ -172,7 +172,7 @@ export function placeRows(q, args, fmt, when) {
     ['For', `${fmt(args.want, q.full_price)} if filled whole; ${args.rate_num} of it for every ${args.rate_den} sold, each fill rounded up`],
     ['Smallest fill', fmt(args.sell, q.min_lot ?? args.min_lot ?? args.amount)],
     ['Paid to', String(q.credits_to || 'the order’s own key')],
-    ['Fee', `${fmt(fee.asset || args.sell, fee.amount)} (the coins’ refresh ${fee.refresh ?? '?'}, the offboard ${fee.offboard ?? '?'}, the unlock margin ${fee.unlock_margin ?? '?'})`],
+    ['Fee', `${fmt(fee.asset || args.sell, fee.amount)} (the VTXOs’ refresh ${fee.refresh ?? '?'}, the offboard ${fee.offboard ?? '?'}, the unlock margin ${fee.unlock_margin ?? '?'})`],
     ['Change', q.change && big(q.change) > 0n ? `${fmt(args.sell, q.change)} back as a leaf` : 'none'],
     ['Refund', `what rests unfilled can be taken back from ${when(Number(q.expiry_locktime ?? args.expiry))} (median time), and not before`],
   ];
@@ -412,9 +412,9 @@ export function mountLeafRail(ctx) {
       for (const s of open) {
         const k = kept[s.swap];
         b.appendChild(rowsBox([['Offer', s.swap.slice(0, 16) + '…'], ['You give', fmt(s.gives.asset, s.gives.value)], ['You receive', fmt(s.gets.asset, s.gets.value) + ' as a leaf'],
-          ['You pay', k && k.pays ? `${fmt(k.pays.asset, k.pays.margin)} margin and ${fmt(k.pays.asset, k.pays.margins)} of your coins’ margins` : 'the margins shown when the offer was made']], 'swLeafCompleteRows'));
+          ['You pay', k && k.pays ? `${fmt(k.pays.asset, k.pays.margin)} margin and ${fmt(k.pays.asset, k.pays.margins)} of your VTXOs’ margins` : 'the margins shown when the offer was made']], 'swLeafCompleteRows'));
       }
-      b.appendChild(el('div', 'sub', 'Completing signs your side of the reassignment the acceptance carries; the wallet checks that it keeps your coins and outputs exactly as offered, and the operator co-signs it.'));
+      b.appendChild(el('div', 'sub', 'Completing signs your side of the reassignment the acceptance carries; the wallet checks that it keeps your VTXOs and outputs exactly as offered, and the operator co-signs it.'));
       const row = el('div', 'row');
       row.appendChild(btn('Complete the swap', 'swLeafCompleteGo', () => step('swap complete', async () => {
         const r = await run('swap_complete', { accept: S.completing.text });
@@ -463,7 +463,7 @@ export function mountLeafRail(ctx) {
       r.appendChild(el('span', 'v', `give ${fmt(s.gives.asset, s.gives.value)}, get ${fmt(s.gets.asset, s.gets.value)}`));
       r.appendChild(btn('Cancel', 'swLeafSwapCancel-' + s.swap.slice(0, 8), () => step('swap cancel', async () => {
         const c = await run('swap_cancel', { swap: s.swap });
-        S.note = c.note || (c.cancelled ? 'Cancelled: its coins are free again.' : 'Not cancelled.');
+        S.note = c.note || (c.cancelled ? 'Cancelled: its VTXOs are free again.' : 'Not cancelled.');
         await refreshSwaps();
       }), 'ghost'));
       b.appendChild(r);

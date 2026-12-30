@@ -142,7 +142,7 @@ export async function mix({ assetId, denominations = 1, onStatus = () => {} }){
       const tx = new CTX.wasm.Transaction(txHex);
       const present = new Set(tx.inputs().map((i) => i.outpoint().txid().toString() + ':' + i.outpoint().vout()));
       for (const u of chosen){
-        if (!present.has(u.txid + ':' + u.vout)) throw new Error('a coin I registered is missing from the round; refusing to sign');
+        if (!present.has(u.txid + ':' + u.vout)) throw new Error('a UTXO I registered is missing from the round; refusing to sign');
       }
       onStatus('signing', { outputs: mine.length });
       return CTX.withWollet(() => CTX.wasm.coinjoinSignInputs({

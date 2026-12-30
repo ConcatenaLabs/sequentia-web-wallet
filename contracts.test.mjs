@@ -98,8 +98,8 @@ test('the approval shows the template, the path, the parameters by role, the bal
     'Path | Who can take it | the holder of FAUCET_KEY',
     'Parameters | Dripped asset [asset] | tSEQ (b2e1)',
     'Your balance change | This wallet | 500.00000000 tSEQ',
-    'Where the coins go | The contract | -500.00000581 tSEQ',
-    'Where the coins go | Network fee | 0.00000581 tSEQ (581 vB)',
+    'Where the UTXOs go | The contract | -500.00000581 tSEQ',
+    'Where the UTXOs go | Network fee | 0.00000581 tSEQ (581 vB)',
     'Checked before signing | 4. Shown | this screen; it signs digest ' + 'cd'.repeat(32)
   ]) assert.ok(rows.includes(want), want + '\n' + rows.join('\n'))
   // An unregistered template says what it calls itself, and that no registry checked it.
@@ -122,7 +122,7 @@ test('funding from the wallet adds its own explicit coins for what the inputs mi
   // A coin the request names already is not picked twice, and too little is refused.
   const named = fundFromWallet({ ...req, inputs: [{ is: 'contract' }, { is: 'wallet', txid: 'b', vout: 1, asset: 'yy', amount: 50 }] }, coins, 'ert1qchange')
   assert.equal(named.inputs.filter(i => i.txid === 'b').length, 1)
-  assert.throws(() => fundFromWallet(req, coins.slice(0, 1), 'x'), /holds too little of yy in explicit coins/)
+  assert.throws(() => fundFromWallet(req, coins.slice(0, 1), 'x'), /holds too little of yy in explicit UTXOs/)
 })
 
 test('the chain\'s record of an output, and of every foreign coin a request names', async () => {
@@ -148,7 +148,7 @@ test('the approval shows every input by what it is, the contract an output opens
   for (const want of [
     'What it spends | Input 1 | a coin that is neither the contract\'s nor this wallet\'s: 1 BEACON, recreated at output 2',
     'What it spends | Input 1, as the request calls it | the oracle\'s beacon coin (the request\'s word, not checked)',
-    'What it spends | Input 1, checked against the chain | yes: the chain\'s record of the coin is what the request says',
+    'What it spends | Input 1, checked against the chain | yes: the chain\'s record of the UTXO is what the request says',
     'What it spends | Input 2 | this wallet\'s coin, 2.00000000 YDEBT, signed with its funding key m/84h/1h/0h/0/3',
     'Output 0 opens a contract | Borrower\'s payout script [script_hash] | ab (SHA-256 of this wallet\'s script 0014)',
     'Values the spender chose | PATH | Left(Left(()))',

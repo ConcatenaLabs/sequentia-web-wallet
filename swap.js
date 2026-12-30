@@ -7463,7 +7463,7 @@ function isGen2PlacedRecord(rec, payoutOverride){
 // covenant asset A is never the fee asset here, so the reclaimed A is returned whole.
 // The fee of taking an order's coins back, paid as every other transaction of the page pays it:
 // in the asset the person chose for fees when the wallet holds enough of it, else in the locked
-// asset itself out of the coins coming back when the network accepts it for fees, else in any
+// asset itself out of the funds coming back when the network accepts it for fees, else in any
 // accepted asset the wallet holds enough of. Never silently in one privileged asset.
 //   -> { asset, atoms }; throws, in words, when no asset can pay it
 function refundFee(lockedAsset, locked){
@@ -7474,7 +7474,7 @@ function refundFee(lockedAsset, locked){
   for (const h of [S.feeAsset, lockedAsset, ...feeAssetOptions().map(o => o.hex)]){
     const atoms = can(h); if (atoms != null) return { asset: h, atoms };
   }
-  throw new Error(`No asset this wallet holds can pay the network fee for taking ${lockedAsset ? 'back these ' + C.assetMeta(lockedAsset).ticker : 'the coins back'}: receive a little of an asset the network accepts for fees, and Reclaim can take them back at once. The coins stay in the order until then.`);
+  throw new Error(`No asset this wallet holds can pay the network fee for taking ${lockedAsset ? 'back these ' + C.assetMeta(lockedAsset).ticker : 'the funds back'}: receive a little of an asset the network accepts for fees, and Reclaim can take them back at once. The funds stay in the order until then.`);
 }
 function refundHooksFor(fee){
   fee = fee || refundFee(null, 0n);
@@ -7674,7 +7674,7 @@ async function reconcileUnfundedPlaced(){
 function staleMakerError(e){
   const m = String((e && e.message) || e);
   if (!/bad-txns-inputs-missingorspent|missing-inputs|txn-mempool-conflict/.test(m)) return e;
-  return new Error('The other side of that offer signed with a coin that is already spent, usually because the offer is out of date. Nothing was sent; take another offer.');
+  return new Error('The other side of that offer signed with a UTXO that is already spent, usually because the offer is out of date. Nothing was sent; take another offer.');
 }
 // The resting asks a market walk takes, best first, as takeMarketWalk selects them: the directly
 // settleable rows, never this wallet's own.
@@ -7743,7 +7743,7 @@ function blindedConsent(card){
   box.innerHTML = '<label><input type="checkbox"> <b>Receive at a blinded address of this wallet</b></label>'
     + '<div class="sub">Unticked, you receive at your usual address and the amount and asset are public on chain, like any transfer. '
     + 'Ticked, a maker who completes the swap blinds the output that pays you: on chain its amount and asset are hidden. '
-    + 'The coins stay in this wallet: they count in your balance, spend like any other and come back with your recovery phrase, '
+    + 'The funds stay in this wallet: they count in your balance, spend like any other and come back with your recovery phrase, '
     + 'and you can bring them to your usual address at any time by sending them to yourself. '
     + '<a href="#" data-help="faq-blinded">What a blinded address means</a></div>';
   const actions = card.querySelector('.row'); card.insertBefore(box, actions || null);
@@ -10800,7 +10800,7 @@ async function renderMyOrders(){
       <span class="mono">give ${esc(C.fmtAtoms(rest, give.precision))} ${esc(give.ticker)}${rest < BigInt(r.sellAtoms) ? ' (the rest was filled)' : ''}${wantText} · ${statusWord} · ${locked
         ? `locked on-chain until ${esc(ls.until)}, ${esc(lockLeftText(ls))} from now`
         : 'its lock has expired: reclaim it'}</span>
-      <button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}"${locked ? ' disabled title="The covenant returns the coins only once its lock has passed."' : ''}>${locked ? 'Reclaim later' : 'Reclaim'}</button></div>`;
+      <button type="button" class="ghost swcancel" data-id="${esc(r.offerId)}"${locked ? ' disabled title="The covenant returns the funds only once its lock has passed."' : ''}>${locked ? 'Reclaim later' : 'Reclaim'}</button></div>`;
   }).join('');
   scanLostOrders().catch(() => {});   // an order whose record is gone (#708): at most every ten minutes
   const lostRows = devModeNow() ? lostRowsHtml() + (_lostAsked ? (_lostLocks.length ? '' : `<div class="swbook-row myorder"><span class="mono">${_lostScanning ? 'Looking…' : 'This wallet paid nothing to a script it holds no order for.'}</span></div>`)
@@ -11209,7 +11209,7 @@ async function reclaimPlaced(rec, tipNow, confirm){
     if (gen !== _signerGen) return { cancelled: true };
     savePlaced();
     if (st === 'done' || st === 'spending'){ if (st === 'done') archivePlaced(rec, 'done'); return { done: true }; }
-    if (st !== 'resting') throw new Error('The order\'s coins could not be read just now. Nothing was sent: they stay in the order, and Reclaim reads them afresh each time it is pressed.');
+    if (st !== 'resting') throw new Error('The order\'s funds could not be read just now. Nothing was sent: they stay in the order, and Reclaim reads them afresh each time it is pressed.');
     const locked = BigInt(rec.restAtoms);
     const fee = refundFee(rec.pay, locked);
     if (attempt === 0 && confirm && !(await confirm({ ...fee, locked }))) return { cancelled: true };
@@ -11242,7 +11242,7 @@ function confirmReclaim(rec, fee){
     const back = fee.asset === rec.pay ? fee.locked - fee.atoms : fee.locked;
     const { m, ok } = C.modalRows({ title: 'Take back ' + C.fmtAtoms(back, give.precision) + ' ' + give.ticker, kv: [
       ['You get back', C.fmtAtoms(back, give.precision) + ' ' + give.ticker],
-      ['Network fee', C.fmtAtoms(fee.atoms, fm.precision) + ' ' + fm.ticker + (fee.asset === rec.pay ? ', out of the coins coming back' : '')],
+      ['Network fee', C.fmtAtoms(fee.atoms, fm.precision) + ' ' + fm.ticker + (fee.asset === rec.pay ? ', out of the funds coming back' : '')],
     ] });
     const cancel = m.querySelector('button.ghost');
     if (cancel) cancel.addEventListener('click', () => resolve(false));

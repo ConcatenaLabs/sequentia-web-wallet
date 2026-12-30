@@ -167,7 +167,7 @@ test('each row of R4 on the card: its words and its buttons, in the order the ta
   assert.strictEqual(W.joinLate, 'This join was not included in time. You can join again.')
   assert.strictEqual(W.stepHeld('leave', 'Pool P'), 'Leaving Pool P: waiting for a block.')
   assert.strictEqual(W.stepUnseen('move') + ' ' + W.stepAgain, 'The network has not shown this move. You can do it again: only one can go through.')
-  assert.strictEqual(W.earlierHeld, 'The network is already holding an earlier step from this wallet that uses these coins. This screen shows where you stand once it reaches a block.')
+  assert.strictEqual(W.earlierHeld, 'The network is already holding an earlier step from this wallet that uses these UTXOs. This screen shows where you stand once it reaches a block.')
   // What each button does.
   c.sb.set(rows[8][0]); c.sb.render()
   await c.click(W.joinAgain)
@@ -191,7 +191,7 @@ test('the card says a send\'s answer while it holds, and each once-sentence once
   const W = STAKE_WORDS, c = card()
   c.sb.set({ state: 'rejoin', row: 9, family: { signer: 'P', txids: [] }, answer: W.notTaken('join', W.reasonSpent) }); c.sb.render()
   assert.deepStrictEqual(c.lines(), ['⚠ ' + W.notTaken('join', W.reasonSpent)])
-  assert.strictEqual(W.notTaken('join', W.reasonSpent), 'The network did not take this join: a coin it spends is already spent, or not known to the network yet.')
+  assert.strictEqual(W.notTaken('join', W.reasonSpent), 'The network did not take this join: a UTXO it spends is already spent, or not known to the network yet.')
   c.sb.set({ state: 'none', row: 10 })
   c.give([{ kind: 'used', txid: 'f1' }]); c.sb.render()
   c.give([{ kind: 'used', txid: 'f1' }]); c.sb.render()

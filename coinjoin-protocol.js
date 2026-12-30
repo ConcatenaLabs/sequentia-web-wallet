@@ -69,7 +69,7 @@ export async function runRound({ hooks, assetId, maxCredentials }) {
   // ---- 1. coins ------------------------------------------------------------
   const sel = await selectInputs({ asset: assetId, denom, coordFee, maxCredentials: cap });
   const inputs = sel.inputs || [];
-  if (!inputs.length) throw new Error('no transparent coins of that asset to mix');
+  if (!inputs.length) throw new Error('no transparent UTXOs of that asset to mix');
   const total = inputs.reduce((s, i) => s + BigInt(i.atoms), 0n);
   const k = Number(total / (denom + coordFee)) > cap ? cap : Number(total / (denom + coordFee));
   if (k < 1) throw new Error(`need at least ${denom + coordFee} atoms to mix one denomination; have ${total}`);

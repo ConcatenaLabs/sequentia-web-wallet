@@ -71,7 +71,7 @@ export function readTx (hex) {
 // -> null when it passes, else the reason.
 export function checkTrade (tx, coins, side) {
   if (tx.locktime !== 0) return `the trade has lock time ${tx.locktime}, not 0`
-  if (coins.length !== tx.inputs.length) return `the trade names ${coins.length} coins for ${tx.inputs.length} inputs`
+  if (coins.length !== tx.inputs.length) return `the trade names ${coins.length} UTXOs for ${tx.inputs.length} inputs`
   const ours = (s) => !!s && (side.ours || []).some((o) => o && o.toLowerCase() === String(s).toLowerCase())
   const offered = new Map()
   const into = new Map()
@@ -80,12 +80,12 @@ export function checkTrade (tx, coins, side) {
   for (const [i, ti] of tx.inputs.entries()) {
     if (ti.sequence !== FINAL_SEQUENCE && ti.sequence !== 0xfffffffe) return `input ${i} has sequence ${ti.sequence.toString(16)}, which signals replacement or a relative lock`
     const k = key(ti.txid, ti.vout)
-    if (key(coins[i].txid, coins[i].vout) !== k) return `input ${i} spends ${k}, and its coin is named ${key(coins[i].txid, coins[i].vout)}`
+    if (key(coins[i].txid, coins[i].vout) !== k) return `input ${i} spends ${k}, and its UTXO is named ${key(coins[i].txid, coins[i].vout)}`
     if (offered.has(k)) { offered.delete(k); continue }
-    if (side.walletOwns && side.walletOwns.has(k)) return `the trade spends ${k}, a coin of ours not offered`
+    if (side.walletOwns && side.walletOwns.has(k)) return `the trade spends ${k}, a UTXO of ours not offered`
     if (ours(coins[i].script)) return `the trade spends ${k} at a script of ours, not offered`
   }
-  if (offered.size) return 'the trade leaves out coins we offered'
+  if (offered.size) return 'the trade leaves out UTXOs we offered'
   const back = new Map(); const fee = new Map()
   for (const o of tx.outputs) {
     if (o.asset == null || o.value == null || o.nonce) return 'the trade carries a confidential output'
@@ -127,7 +127,7 @@ export function checkSigned (before, after, offeredInputs) {
   for (const [i, ti] of after.inputs.entries()) {
     const had = (before.inputs[i].witness || []).join(',')
     const has = (ti.witness || []).join(',')
-    if (has !== had && !may.has(i)) return `the wallet would sign input ${i}, a coin not offered`
+    if (has !== had && !may.has(i)) return `the wallet would sign input ${i}, a UTXO not offered`
   }
   for (const i of may) if (!(after.inputs[i].witness || []).length) return `the wallet did not sign input ${i}`
   return null
@@ -140,9 +140,9 @@ export function checkSigned (before, after, offeredInputs) {
 // sellerInputs: [index] }
 export function dvpLayout (d) {
   if (d.feeAsset === d.asset) throw new Error('the fee is never paid in the restricted asset')
-  const sum = (cs, a) => cs.reduce((n, c) => { if (c.asset !== a) throw new Error(`coin ${c.txid}:${c.vout} is not ${a}`); return n + big(c.value) }, 0n)
+  const sum = (cs, a) => cs.reduce((n, c) => { if (c.asset !== a) throw new Error(`UTXO ${c.txid}:${c.vout} is not ${a}`); return n + big(c.value) }, 0n)
   const A = sum(d.sellerCoins, d.asset); const B = sum(d.buyerCoins, d.assetB); const F = sum(d.feeCoins, d.feeAsset)
-  if (A < big(d.value) || B < big(d.price) || F < big(d.fee)) throw new Error(`the coins hold ${A} of ${d.value}, ${B} of ${d.price}, ${F} of the fee ${d.fee}`)
+  if (A < big(d.value) || B < big(d.price) || F < big(d.fee)) throw new Error(`the UTXOs hold ${A} of ${d.value}, ${B} of ${d.price}, ${F} of the fee ${d.fee}`)
   const outputs = [{ asset: d.asset, value: big(d.value), script: d.buyerEnclave }, { asset: d.assetB, value: big(d.price), script: d.sellerRecv }]
   if (A > big(d.value)) outputs.push({ asset: d.asset, value: A - big(d.value), script: d.sellerEnclave })
   if (B > big(d.price)) outputs.push({ asset: d.assetB, value: B - big(d.price), script: d.buyerChange })
@@ -403,14 +403,14 @@ export async function takeDvP (host, entry, { feeAsset, onTxid }) {
     const m = await c.recv('dvp_coins', STEP_MS)
     const theirs = await host.coinsAt((m.dvp_coins || []).map((x) => ({ txid: x.Txid ?? x.txid, vout: x.Vout ?? x.vout })))
     for (const t of theirs) {
-      if (owns.has(key(t.txid, t.vout)) || t.script === mine.script) { await c.fail('bad_terms', 'the maker\'s coins include ours'); throw refusal('the maker named a coin of ours') }
+      if (owns.has(key(t.txid, t.vout)) || t.script === mine.script) { await c.fail('bad_terms', 'the maker\'s UTXOs include ours'); throw refusal('the maker named a UTXO of ours') }
     }
     const sameAsset = makerSells && feeAsset === assetB
     const feeCoins = sameAsset ? [] : await host.walletCoins(feeAsset, fee)
     const feeChange = await host.newScript()
     let plan; let side
     if (makerSells) {
-      if (theirs.some((t) => t.asset !== asset || t.script !== makerEnclave)) throw refusal('the maker\'s coins are not its enclave\'s')
+      if (theirs.some((t) => t.asset !== asset || t.script !== makerEnclave)) throw refusal('the maker\'s UTXOs are not its enclave\'s')
       const pay = await host.walletCoins(assetB, sameAsset ? price + fee : price)
       const change = await host.newScript()
       plan = { asset, value, assetB, price, sellerCoins: theirs, sellerEnclave: makerEnclave, sellerRecv: await host.scriptOf(r.maker_recv_address || r.makerRecvAddress),
@@ -419,7 +419,7 @@ export async function takeDvP (host, entry, { feeAsset, onTxid }) {
       side = { offered: sameAsset ? pay : [...pay, ...feeCoins], walletOwns: owns, ours: [mine.script, change, feeChange],
         gives: { [assetB]: price + (sameAsset ? fee : 0n), ...(sameAsset ? {} : { [feeAsset]: fee }) }, gets: [{ asset, value, script: mine.script }] }
     } else {
-      if (theirs.some((t) => t.asset !== assetB)) throw refusal('the maker\'s coins are not the price\'s asset')
+      if (theirs.some((t) => t.asset !== assetB)) throw refusal('the maker\'s UTXOs are not the price\'s asset')
       if (!m.dvp_change) throw refusal('the maker named no change script')
       const held = await host.enclaveCoins(asset, policyUrl)
       const sell = []; let sum = 0n
@@ -479,7 +479,7 @@ export async function takeDvP (host, entry, { feeAsset, onTxid }) {
 function sharedLayout (d) {
   const A = d.sellerCoins.reduce((n, c) => n + big(c.value), 0n)
   const P = d.feeCoins.reduce((n, c) => n + big(c.value), 0n)
-  if (A < d.value || P < d.price + d.fee) throw new Error(`the coins hold ${A} of ${d.value}, ${P} of ${d.price + d.fee}`)
+  if (A < d.value || P < d.price + d.fee) throw new Error(`the UTXOs hold ${A} of ${d.value}, ${P} of ${d.price + d.fee}`)
   const outputs = [{ asset: d.asset, value: d.value, script: d.buyerEnclave }, { asset: d.assetB, value: d.price, script: d.sellerRecv }]
   if (A > d.value) outputs.push({ asset: d.asset, value: A - d.value, script: d.sellerEnclave })
   if (P > d.price + d.fee) outputs.push({ asset: d.assetB, value: P - d.price - d.fee, script: d.buyerChange })
@@ -502,7 +502,7 @@ export async function takeGated (host, entry, { receive, feeAsset, onTxid }) {
   // The order's script is the one its terms build (the page's wasm, when it has it).
   if (host.gatedScript) {
     const want = await host.gatedScript(g)
-    if (want && want.toLowerCase() !== String(order.script).toLowerCase()) throw refusal('the order\'s coin is not at the script its terms build')
+    if (want && want.toLowerCase() !== String(order.script).toLowerCase()) throw refusal('the order\'s UTXO is not at the script its terms build')
   }
   const f = gatedFill(g, order.value, receive)
   const mine = await host.enclave(asset, g.policy_server || g.policyServer)

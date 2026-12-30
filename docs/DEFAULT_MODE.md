@@ -68,15 +68,15 @@ In practice:
   history, so finding everything it holds takes a few minutes. Nothing has moved, and it opens by
   itself once it has." After thirty, far longer than any history should take, it reads "Syncing…
   finding everything this wallet holds is taking far longer than it should. Nothing has moved,
-  and your coins are still yours. Reload the page to start again.", and a payment or trade still
+  and your funds are still yours. Reload the page to start again.", and a payment or trade still
   waiting reads "Your wallet is taking far longer than it should to find everything it holds, so
-  nothing has moved. Reload the page to start again; your coins are still yours." Once it has opened, the
+  nothing has moved. Reload the page to start again; your funds are still yours." Once it has opened, the
   wallet checks the coins its history gave up a little at a time while nobody is asking it for
   anything, so a receive code, a price or a payment asked meanwhile waits a second at most. If the service that holds its coins for instant payments does not answer, the
-  wallet is never shown empty: the line reads "Syncing… the service that holds your coins for
+  wallet is never shown empty: the line reads "Syncing… the service that holds your funds for
   instant payments is not answering, so this wallet has not found them yet. They are still
   yours, and show here once it answers.", the wallet asks again every half minute, and a trade,
-  or a payment that what it holds elsewhere does not cover, reads "The service that holds your coins
+  or a payment that what it holds elsewhere does not cover, reads "The service that holds your funds
   for instant payments is not answering, so this wallet has not found them yet. Nothing has
   moved. They are still yours: they show in your balance once it answers, and can be sent from
   then." A wallet that is not finding what it holds and has not opened within three minutes reads
@@ -155,10 +155,10 @@ answering, the coins are still the wallet's, and the wallet can take them home t
 address from what it holds and the chain alone, without the service.
 
 - While the service does not answer, Balance shows one card above the list: "The service that
-  holds your coins for instant payments is not answering. Your coins are still yours: wait for
-  it to come back, or take them home to your own address now." and one button, **Take my coins
+  holds your funds for instant payments is not answering. Your funds are still yours: wait for
+  it to come back, or take them home to your own address now." and one button, **Take my funds
   home**. The figures stay as they are. The card goes once the service answers again.
-- The button opens a review, **"Take your coins home?"**, with one line for each asset:
+- The button opens a review, **"Take your funds home?"**, with one line for each asset:
   "<amount> <TICKER>, network fees about <fee> <TICKER>", the fees being what the holder pays,
   in the asset taken home, then "They reach your own
   address in about <hours> hours, and cannot be sent until then. Open this wallet again after
@@ -708,7 +708,7 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
   see: a join whose answer never came is offered again at once. When the network refuses a step it
   says so once, until the next block: "The network did not take this join: <reason>." with the
   reason in plain words; when it refuses one because it holds an earlier step that uses the same
-  coins: "The network is already holding an earlier step from this wallet that uses these coins.
+  coins: "The network is already holding an earlier step from this wallet that uses these UTXOs.
   This screen shows where you stand once it reaches a block." **Send all my tSEQ to myself** opens
   the Send tab's ordinary review of all of the wallet's tSEQ to its own address on the chain; once
   that payment is in a block, no earlier join can go through, and while the network still holds an
@@ -716,7 +716,7 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
   available in every row. When the last reading held a membership or a waiting join, the figures
   keep it for ten minutes, with "Until it can be read again, your balance counts the pool
   membership as it was read at <time>." A join whose coins went to another payment of this wallet
-  is said once: "This join did not go through: its coins were used by another payment from this
+  is said once: "This join did not go through: its UTXOs were used by another payment from this
   wallet." A join an earlier version of the
   wallet kept: "A join started by an earlier version of this wallet did not finish. Nothing more
   was sent, and your balance shows what this wallet holds." Each is said for the wallet whose
@@ -731,13 +731,13 @@ once the coins it made can be spent. Past that time by two minutes it reads "Tak
   kept with the pool, and a fee no higher than shown (a leave, a take-back and a return show it
   "at most", since they pay the fee for the size built). When the network's fee has moved or a
   coin is gone, nothing is sent and the review opens again: "Something changed since this was
-  shown: the network’s fee, or a coin it uses. Nothing was sent. Here it is again with today’s
+  shown: the network’s fee, or a UTXO it uses. Nothing was sent. Here it is again with today’s
   figures." Until the wallet has read today's network fees, the Stake tab's buttons wait:
   "Reading today’s network fees. Joining, moving, leaving and taking back wait until they are
   read."; a failed read says "Today’s network fees could not be read, so joining, moving, leaving
   and taking back wait. Nothing was done." with **Try again**. A step the network refuses says
   so in plain words: "The network did not take this step: its fee is less than the network asks
-  for today. Nothing moved; your coins are where they were. Open the step again to see today’s
+  for today. Nothing moved; your funds are where they were. Open the step again to see today’s
   figures." A join whose record the network refuses after its payment went out says so at once:
   "The network did not take the membership, and this step sent nothing more. Your balance shows
   what this wallet holds." A move that
@@ -1243,7 +1243,7 @@ A site that trades through a wallet (SeqDEX) offers every wallet it can reach, i
 - A site that only needs to know the wallet is yours (Emissio, to link a wallet to an account)
   asks it to sign a message instead, with no connection: **Connect your web wallet** on the site
   (**Connect your wallet** where it offers more than one), then in the wallet **Sign a message for
-  <site>?**, "This proves the wallet is yours. It moves no coins.", the rows Site, Message (the
+  <site>?**, "This proves the wallet is yours. It moves no funds.", the rows Site, Message (the
   exact text) and Signed by (the wallet's address), and **Approve** or **Reject**. The site says,
   while it waits, "Approve in your wallet."; when the web wallet is not open, it opens it and
   says "Your web wallet is opening in a new tab. Unlock it there, then press Connect again.";
@@ -1256,8 +1256,8 @@ A site that trades through a wallet (SeqDEX) offers every wallet it can reach, i
   transaction then shows **Sign a transaction for <site>?**, "<site> built this transaction. This
   is what it does to your wallet; approve it only if it is what you asked for there.", the rows
   **You pay**, **You receive**, **Network fee** and **Asked by**, and **Approve** or **Reject**.
-  When it needs coins on the chain that the wallet holds in the Ark, it first asks **Get coins
-  ready for <site>?**, "<site> needs coins on the chain for what you asked there. The wallet moves
+  When it needs coins on the chain that the wallet holds in the Ark, it first asks **Get funds
+  ready for <site>?**, "<site> needs funds on the chain for what you asked there. The wallet moves
   them to your own address; they stay yours, and only the fee for the move is paid.", with
   **Moves**, **Fee for the move** and **Asked by**; once approved, the wallet says "Getting
   <amount> <TICKER> ready to be used on <site>." while it waits, as Stake does.

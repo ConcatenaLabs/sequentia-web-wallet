@@ -226,7 +226,7 @@ export function makeCovenantHooks(ctx){
           });
           sum += BigInt(u.unblinded().value());
         }
-        if (sum < feeAtoms) throw new Error(`The wallet holds too little ${ctx.tickerOf ? ctx.tickerOf(feeAsset) : 'of the fee asset'} for the fee of taking the coins back.`);
+        if (sum < feeAtoms) throw new Error(`The wallet holds too little ${ctx.tickerOf ? ctx.tickerOf(feeAsset) : 'of the fee asset'} for the fee of taking the funds back.`);
       }
 
       const genesisHex = await genesisHash();

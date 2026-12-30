@@ -56,8 +56,8 @@ export const PSET_WORDS = Object.freeze({
   askedBy: 'Asked by',
   nothingOfYours: 'this wallet holds none of the inputs in that transaction',
   unreadable: 'this wallet cannot read that transaction, so it signs nothing',
-  moveTitle: (name) => 'Get coins ready for ' + name + '?',
-  moveText: (name) => name + ' needs coins on the chain for what you asked there. The wallet moves them to your own address; they stay yours, and only the fee for the move is paid.',
+  moveTitle: (name) => 'Get funds ready for ' + name + '?',
+  moveText: (name) => name + ' needs funds on the chain for what you asked there. The wallet moves them to your own address; they stay yours, and only the fee for the move is paid.',
   move: 'Moves',
   moveFee: 'Fee for the move',
 })
@@ -312,7 +312,7 @@ export function mountPageApi (ctx) {
         if (plan.until != null) rows.push(['Request lapses', new Date(plan.until * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC') + ' (median time)'])
         await approved({
           title: 'Pay from your leaves?',
-          text: 'A payment of a receive request from your leaves, out of round: no transaction, and nothing paid to the operator. The coins spent keep a margin of the same asset for the fees of taking them on-chain.',
+          text: 'A payment of a receive request from your leaves, out of round: no transaction, and nothing paid to the operator. The VTXOs spent keep a margin of the same asset for the fees of taking them on-chain.',
           rows,
         })
         return await leaves.command('send', { request: text, asset: plan.asset, amount: plan.amount })
@@ -329,8 +329,8 @@ export function mountPageApi (ctx) {
         if (fee) args.fee_asset = fee
         const q = await leaves.command('board_quote', args)
         await approved({
-          title: 'Board a coin into your leaves?',
-          text: 'One transaction from the leaf wallet’s on-chain coins to the operator’s tree. The coin is a leaf once the transaction is final.',
+          title: 'Board a UTXO into your leaves?',
+          text: 'One transaction from the leaf wallet’s on-chain UTXOs to the operator’s tree. The UTXO becomes a leaf once the transaction is final.',
           rows: [['Asset', asset(a)], ['Amount boarded', amount(n, a)],
             ['Fee', amount(q.fee.amount, q.fee.asset) + ' (the node’s floor now, in the fee asset’s own atoms)'],
             ['Transaction', q.vsize + ' vB, spending ' + q.inputs + ' coin(s)']],
@@ -465,7 +465,7 @@ export function mountPageApi (ctx) {
         return oneAtATime(async () => {
           site.attention && site.attention()
           const name = siteName(pageKey)
-          await approved({ title: 'Sign a message for ' + name + '?', text: 'This proves the wallet is yours. It moves no coins.',
+          await approved({ title: 'Sign a message for ' + name + '?', text: 'This proves the wallet is yours. It moves no funds.',
             rows: [['Site', pageKey], ['Message', message], ['Signed by', site.account().address]] })
           return await site.signMessage(message)
         })

@@ -134,10 +134,10 @@ test('a chain of three under a spent send: the row names the send at the root an
   const sb = run(fn1('function parentWords(') + '\nthis.words = parentWords;', {})
   const X = 'x'.repeat(64), A = 'a'.repeat(64), B = 'b'.repeat(64), C = 'c'.repeat(64)
   const plan = [{ id: A, why: 'spent', by: X, byHeight: null }, { id: B, why: 'parent', by: A }, { id: C, why: 'parent', by: B }]
-  assert.equal(sb.words(plan[2], plan), 'Another transaction is spending the coins of aaaaaaaa…, on which this payment is built: xxxxxxxx…')
-  assert.equal(sb.words(plan[1], plan), 'Another transaction is spending the coins of aaaaaaaa…, on which this payment is built: xxxxxxxx…')
+  assert.equal(sb.words(plan[2], plan), 'Another transaction is spending the UTXOs of aaaaaaaa…, on which this payment is built: xxxxxxxx…')
+  assert.equal(sb.words(plan[1], plan), 'Another transaction is spending the UTXOs of aaaaaaaa…, on which this payment is built: xxxxxxxx…')
   plan[0].byHeight = 7
-  assert.equal(sb.words(plan[2], plan), 'Replaced by xxxxxxxx… in a block: it spent the coins of aaaaaaaa…, on which this payment is built')
+  assert.equal(sb.words(plan[2], plan), 'Replaced by xxxxxxxx… in a block: it spent the UTXOs of aaaaaaaa…, on which this payment is built')
 })
 
 test('the wallet\'s own payment is named by what it is: its fee bump faster, a replacement new, else later or earlier', () => {

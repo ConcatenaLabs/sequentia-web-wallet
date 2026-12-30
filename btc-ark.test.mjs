@@ -506,8 +506,8 @@ import { arkRefused } from './btc-ark.js'
 test("the ark's server refusing is recognised, including HTLC send-expiry refusals, and default mode never says 'ark'", async () => {
   const live = `An error occurred while communicating with the server: code: 'Client specified an invalid argument', message: "bad user input: fee rate too low: provided = 7500, minimum = 25000"`
   const sendExpiryRefusals = [
-    `refused: a payment from the ark could hold the wallet's coins longer than the 288 blocks and the exit delay it allows`,
-    `refused: a payment from the ark may now hold the wallet's coins 400 blocks, more than the 278 the trade allowed`,
+    `refused: a payment from the ark could hold the wallet's VTXOs longer than the 288 blocks and the exit delay it allows`,
+    `refused: a payment from the ark may now hold the wallet's VTXOs 400 blocks, more than the 278 the trade allowed`,
     `refused: a payment from the ark may lock for 300 blocks, more than the 288 allowed`,
     `refused: the ark did not name a send expiry within the blocks the wallet allows`,
     `refused: the payment names no send expiry the wallet allows`,

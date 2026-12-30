@@ -82,7 +82,7 @@ test('coins at blinded outputs that an order cannot take are named, with the way
 test('a supervised fee asset refused beside blinded coins says why, and what to do', () => {
   const t = nodeRejectText('sendrawtransaction RPC error: {"code":-26,"message":"bad-txns-supervised-blinded"}');
   assert.match(t, /supervised asset cannot pay the fee/);
-  assert.match(t, /coins held at a blinded address/);
+  assert.match(t, /UTXOs held at a blinded address/);
   assert.match(t, /Nothing was sent: pay the fee in another asset/);
   assert.ok(!/bad-txns/.test(t));
 });

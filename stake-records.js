@@ -178,15 +178,15 @@ function requireRates(ctx){
 // keeps with the pool, a fee no higher than the one shown. When that can no longer be done (the
 // network's fee moved, or a coin it used is gone), nothing is sent and the page shows the review
 // again with today's figures.
-export const STEP_CHANGED = 'Something changed since this was shown: the network\u2019s fee, or a coin it uses. '
+export const STEP_CHANGED = 'Something changed since this was shown: the network\u2019s fee, or a UTXO it uses. '
   + 'Nothing was sent. Here it is again with today\u2019s figures.';
 function stepChanged(why){ const e = new Error(STEP_CHANGED); e.code = 'step-changed'; e.why = why; throw e; }
 
 // The network's refusal of a step, in plain words: what happened to the coins, and what to do.
 // The node's own words never reach the page.
 export const REFUSED_FEE = 'The network did not take this step: its fee is less than the network asks for today. '
-  + 'Nothing moved; your coins are where they were. Open the step again to see today\u2019s figures.';
-export const REFUSED_OTHER = 'The network did not take this step. Nothing moved; your coins are where they were. '
+  + 'Nothing moved; your funds are where they were. Open the step again to see today\u2019s figures.';
+export const REFUSED_OTHER = 'The network did not take this step. Nothing moved; your funds are where they were. '
   + 'Try again in a few minutes.';
 const FEE_REFUSAL = /min relay fee not met|insufficient fee|rejecting replacement|not enough additional fees|\bdust\b|mempool min fee|insufficient priority/i;
 // For a step outside the pool rules (taking a stake back, returning it): the words, chosen by what
@@ -656,23 +656,23 @@ function recordsSpentBy(ctx, tx, mine){
 }
 
 function parseScripthashUtxos(list){
-  if (!Array.isArray(list)) throw new Error('the explorer\u2019s coin list is not a list');
+  if (!Array.isArray(list)) throw new Error('the explorer\u2019s UTXO list is not a list');
   const out = [];
   for (const u of list){
-    if (!u || typeof u !== 'object') throw new Error('a coin in the explorer\u2019s list is not an object');
+    if (!u || typeof u !== 'object') throw new Error('a UTXO in the explorer\u2019s list is not an object');
     if (typeof u.txid !== 'string' || !HEX64.test(u.txid))
-      throw new Error('a coin in the explorer\u2019s list has an invalid txid');
+      throw new Error('a UTXO in the explorer\u2019s list has an invalid txid');
     if (!Number.isInteger(u.vout) || u.vout < 0)
-      throw new Error('a coin in the explorer\u2019s list has no vout');
+      throw new Error('a UTXO in the explorer\u2019s list has no vout');
     if (!Number.isSafeInteger(u.value) || u.value < 0)
-      throw new Error('a coin in the explorer\u2019s list has no value');
+      throw new Error('a UTXO in the explorer\u2019s list has no value');
     const st = u.status;
     if (!st || typeof st !== 'object' || typeof st.confirmed !== 'boolean')
-      throw new Error('a coin in the explorer\u2019s list has no confirmed status');
+      throw new Error('a UTXO in the explorer\u2019s list has no confirmed status');
     let height = null;
     if (st.confirmed){
       if (!Number.isInteger(st.block_height) || st.block_height < 0)
-        throw new Error('a confirmed coin in the explorer\u2019s list has no block height');
+        throw new Error('a confirmed UTXO in the explorer\u2019s list has no block height');
       height = st.block_height;
     }
     out.push({ txid: u.txid, vout: u.vout, atoms: BigInt(u.value), height });
@@ -1018,7 +1018,7 @@ async function findWhereItStands(ctx, { needWaiting = false, mine: mineArg = nul
           if (!m) continue;
           if (m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break; }
           if (m.kind === 'ended') endedAt = endedAt == null ? m.height : Math.max(endedAt, m.height);
-          else if (m.kind === 'not-in-block') throw new Error('the explorer\u2019s coin list and its transaction disagree');
+          else if (m.kind === 'not-in-block') throw new Error('the explorer\u2019s UTXO list and its transaction disagree');
         } else {
           noteWaiting(rec);
         }
@@ -1124,7 +1124,7 @@ async function findWhereItStands(ctx, { needWaiting = false, mine: mineArg = nul
             if (!m) continue;
             if (m.kind === 'in-force'){ live = { record: m.record, mempoolSpend: m.mempoolSpend }; break probes; }
             if (u.height != null && m.kind === 'not-in-block')
-              throw new Error('the explorer\u2019s coin list and its transaction disagree');
+              throw new Error('the explorer\u2019s UTXO list and its transaction disagree');
           }
         }
       }
@@ -1269,7 +1269,7 @@ function buildCreate(ctx, { coinTxHex, coinVout, coinAtoms, signer, tip, fee }){
     tipHeight: tip,
     expiryHeight: statementExpiry(ctx, tip),
   }, ctx.network);
-  if (built.changeValue !== '0') throw new Error('the coin set aside for joining holds more than the record and its fee');
+  if (built.changeValue !== '0') throw new Error('the UTXO set aside for joining holds more than the record and its fee');
   noStatementRefused(built);
   return built;
 }
@@ -1442,7 +1442,7 @@ export async function executeJoin(ctx, plan){
   const coinAtoms = plan.recordAtoms + plan.createFee;
   for (const c of plan.must || []){
     const os = await json(ctx, `/tx/${c.txid}/outspend/${c.vout}`);
-    if (!os) throw new Error('no answer for a coin this join spends');
+    if (!os) throw new Error('no answer for a UTXO this join spends');
     if (os.spent && ((os.status && os.status.confirmed) || !(plan.familyTxids || []).includes(os.txid))) stepChanged('coin');
   }
   const auth = ctx.signPlannedAuthorization

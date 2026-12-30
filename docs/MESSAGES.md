@@ -70,12 +70,12 @@ These appear without anybody pressing a button.
 | “Your stake is not making blocks” | See [the idle stake question](#the-idle-stake-question) | Question, until answered | Join, Take back, or Not now |
 | “Your stake’s lock has passed.” | The owner chose “Take back when it unlocks” and the lock has now passed | Question, at most once per opening of the page | Take back now opens the review; Keep staked drops the reminder |
 | “Your stake can return to your wallet.” | The two weeks after taking a stake back are over | Question, at most once per opening of the page | Return to wallet opens the review; Not now asks at the next opening |
-| “The wallet is open in another tab” | A second tab of the same wallet. Two tabs could spend the same coin twice | Card in place of the wallet, until this tab is reloaded | Use the other tab, or close it and reload this one |
+| “The wallet is open in another tab” | A second tab of the same wallet. Two tabs could spend the same UTXO twice | Card in place of the wallet, until this tab is reloaded | Use the other tab, or close it and reload this one |
 | “Opening your … Lightning channel in the background. We’ll let you know when it’s open.” | A move to Lightning was sent to the background | Strip at the bottom, until ✕ or until the channel opens | ✕ hides it; the opening goes on |
 | “A payment of … … may have gone before the page closed: check Activity before sending it again.” | The page closed while a payment was being sent, and the wallet cannot tell whether it left | Long notice at the next opening | OK |
 | “… … was not sent: nothing left your wallet.” | The same, and the wallet knows it did not leave | Notice at the next opening | No |
 | “Your payment of … … to … did not arrive. Report a problem, so it can be put right.” | A payment was made and then undone before reaching the address | Long notice, and its row in History | OK |
-| “The service that holds your coins for instant payments is not answering. Your coins are still yours: wait for it to come back, or take them home to your own address now.” | The Ark operator has been silent past the wallet's patience | Balance, while it lasts | Take my coins home prices it first and asks again |
+| “The service that holds your funds for instant payments is not answering. Your funds are still yours: wait for it to come back, or take them home to your own address now.” | The Ark operator has been silent past the wallet's patience | Balance, while it lasts | Take my funds home prices it first and asks again |
 | “Found a sale under way. It goes on by itself.” · “Found … sales under way. They go on by themselves.” | The wallet was opened from its phrase, or on another device, while a sale of BTC on the chain was open. It was rebuilt from the chain and from a sealed note left with the completion services | Short notice after the first sync, once per sale; its card on Swap says “Found again from your recovery phrase.” | No |
 | Leave page? (the browser's own words) | Closing the page between confirming a BTC purchase and its payment being sent | Browser question | Stay: the swap needs the page for a minute or two |
 
@@ -148,7 +148,7 @@ Error lines under the form, until the next try, unless noted.
 | “Up to date.” | The last sync finished | Balance, until the next |
 | “Syncing… finding everything this wallet holds.” | First opening in this browser. Figures would be wrong before it ends | In place of the date of the figures |
 | “Syncing… this wallet has a long history, so finding everything it holds takes a few minutes. Nothing has moved, and it opens by itself once it has.” | The same, after two minutes | Same place |
-| “Syncing… finding everything this wallet holds is taking far longer than it should. Nothing has moved, and your coins are still yours. Reload the page to start again.” | The same, after thirty minutes | Same place |
+| “Syncing… finding everything this wallet holds is taking far longer than it should. Nothing has moved, and your funds are still yours. Reload the page to start again.” | The same, after thirty minutes | Same place |
 | “Your wallet is still reading the chain since you opened it. Try again once it finishes; Balance shows your last known balance meanwhile.” | A payment tried before the first sync ended | Error line |
 | “… … arriving, in about a minute” | Money seen but not in a block: its sender can still replace it | Under the figure |
 | “… … moved out of the Ark to keep it safe while you were away” | The wallet had to act on its own while closed | Under the figure |
@@ -156,6 +156,25 @@ Error lines under the form, until the next try, unless noted.
 | “Not in the asset registry. Anyone can issue an asset with any ticker. Verify the issuer before trusting or trading it.” | An asset nobody has verified | Tooltip on its badge |
 | “Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule.” | What the asset is, not a fault | Tooltip on its badge |
 | “Price feed not reached this session; shown values use cached rates of unknown age.” | The values in dollars may be old; the balances are not | Tooltip |
+
+## Your UTXOs and consolidating them
+
+Settings, **Your UTXOs** (in developer mode also **UTXOs…** in the BTC row of Balance) lists what the
+wallet holds on the chain, piece by piece with its address, and joins the BTC ones into one. The words
+are `UTXO_WORDS` in `utxos.js`, the same in Ambra.
+
+| Message | When | Where and how long |
+|---|---|---|
+| “Reading your UTXOs…” | The list is being read | In the window, until read |
+| “Your Bitcoin UTXOs could not be read just now. Check your connection and try again in a minute.” | An explorer does not answer: the list would be short, so none is shown | In the window |
+| “Nothing to consolidate: you need at least two confirmed UTXOs.” | None or one is confirmed | Under the list; the button is off |
+| “Nothing to consolidate: these UTXOs are worth less than the network fee to join them.” | Too small to be worth it | The same |
+| “A swap is about to pay with your BTC. You can consolidate once its payment is sent.” | A purchase with the payment lock is confirmed and its payment not sent yet: consolidating would take the UTXOs it pays with | The same, and again on the button of the review |
+| “You also hold … BTC in the Ark, as VTXOs. They are not listed here and need no consolidating.” | BTC is in the Bitcoin ark | Under the list |
+| “Consolidate … UTXOs into one” | The review: how many, the new address, the fee, what is left | Until confirmed or cancelled |
+| “… still waiting for confirmation” · “… worth less than the network fee to spend” · “… over the most one transaction joins: consolidate again afterwards” | What the consolidation leaves out, and why | “Left out”, in the review |
+| “Not sent: …” | The network refused it, with the reason | In the review; the button can be pressed again |
+| “Sent. Your … UTXOs become one with the next Bitcoin confirmation. You can close this.” | Sent | In the review, until closed |
 
 ## Send
 
@@ -266,7 +285,7 @@ Red line under it (`swErr`), until the amount is edited:
 | “This amount is smaller than the offer accepts. Enter a larger one.” | Under the offer's minimum |
 | “The time to confirm ran out. Try again to get a fresh price.” | The review stayed open past two and a half minutes |
 | “Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.” | Buying with BTC on the chain: checked before the seller is asked to lock anything |
-| “Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation.” | The same check: the payment would take more than seven UTXOs, and its proof would not fit the fee it was priced for |
+| “Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or join them first: open Settings, Your UTXOs, and press Consolidate UTXOs. You can swap after one Bitcoin confirmation.” | The same check: the payment would take more than seven UTXOs, and its proof would not fit the fee it was priced for |
 | “The service that keeps your asset safe did not answer, so the sale did not start. Try again in a minute.” | Selling: the wallet leaves its way back with that service before it locks anything |
 | “The seller could not set the asset aside just now. Try again in a minute.” | The maker's UTXOs were busy |
 | “The order book cannot be reached just now. Check your connection and try again.” | The relay does not answer |
@@ -313,7 +332,7 @@ Cancel, a reload or a closed tab at this point commit nothing. A double click co
 | “Waiting for the seller to lock the asset” | Buyer | After Confirm | No |
 | “Looking for the seller's lock on the chain” | Buyer | The connection to the seller dropped: the wallet looks on the chain instead | No |
 | “Checking the seller's lock. This takes about a minute” | Buyer | The lock must be in a certified block before any payment | No |
-| “Preparing your payment: … Trying again” | Buyer | Something failed on the way (an explorer, coins still arriving); tried again while there is time | No |
+| “Preparing your payment: … Trying again” | Buyer | Something failed on the way (an explorer, funds still arriving); tried again while there is time | No |
 | “Reaching the service that completes the swap” | Buyer | It does not answer: the wallet waits rather than pay | No |
 | “Payment sent. Waiting for a Bitcoin block” | Buyer | About 10 minutes; blocks can be slower | Yes |
 | “Paid. Collecting the asset” | Buyer | The payment is in a block | Yes |
@@ -364,7 +383,7 @@ Used with makers without the payment lock. Developer mode; a card with numbered 
 | “: you would now pay only up to … …, and receive about … … (…% less). Nothing was filled. Confirm again to accept it.” | The book moved during the review | In the review; asks again |
 | “Order cancelled · reclaimed on-chain (……).” | Cancel done | Short notice |
 | “This order was filled: nothing is left in it to take back.” | Cancel came too late, which is good news | Short notice |
-| “Order delisted. The locked … is reclaimable on-chain after ….” | Off the book; the coins come back when the lock opens | Short or long notice |
+| “Order delisted. The locked … is reclaimable on-chain after ….” | Off the book; the funds come back when the lock opens | Short or long notice |
 | “Cancel failed: …” · “Re-post failed: …” | Nothing changed; try again | Notice |
 | “Recovering … interrupted trades - keep this tab open until it settles or refunds.” | Opening the wallet with trades left halfway | Short notice |
 
@@ -430,7 +449,7 @@ Every step opens a review; nothing is signed before Confirm.
 | “Today’s network fees could not be read, so joining, moving, leaving and taking back wait. Nothing was done.” | The network did not answer; Try again beside it | Line on the tab |
 | “Joining …: waiting for a block.” | The step was sent | On the card, about a minute |
 | “This join was not included in time. You can join again.” | It missed its blocks. Nothing is lost | On the card |
-| “The network did not take this …: ….” | Refused, with the reason: the fee, a spent coin, a rule | In the review and on the card until the next block |
+| “The network did not take this …: ….” | Refused, with the reason: the fee, a spent UTXO, a rule | In the review and on the card until the next block |
 | “No answer came from the network, so this wallet cannot tell yet whether this step went out. This screen shows where you stand.” | The connection dropped at the wrong moment: wait, do not repeat | In the review |
 | “With your stake in it, this pool would hold … of all stake: a third or more.” | A pool that large can stop the network | In the review, before joining |
 | “This pool has announced a change to what it pays, from about … (in … blocks): … If you do not accept it, leave the pool before then.” | The pool changed its terms | On the card, until it takes effect |

@@ -1316,8 +1316,8 @@
     <section data-panel="mix" class="hide">
       <div class="card">
         <label class="lbl">Mix</label>
-        <p class="sub" style="margin:0 0 10px">A mix spends your coins into one transaction together with other people's, so that
-          nobody watching the chain can say which coin came out of which. On Sequentia the amounts are hidden as well:
+        <p class="sub" style="margin:0 0 10px">A mix spends your UTXOs into one transaction together with other people's, so that
+          nobody watching the chain can say which UTXO came out of which. On Sequentia the amounts are hidden as well:
           every output of the mix, your change included, is blinded. That is the part Bitcoin cannot do,
           and it is why the change output here is not the give-away it is there.</p>
         <div class="status" id="cjStatus">Looking for a coordinator…</div>
@@ -1325,11 +1325,11 @@
           <summary>What a mix does and does not hide</summary>
           <p class="sub"><b>Hidden from the chain:</b> every amount in the round, and which asset each output holds.
             An observer sees a transaction with many inputs and many blinded outputs.</p>
-          <p class="sub"><b>Hidden from the coordinator:</b> which of your coins paid for which of your mixed outputs.
+          <p class="sub"><b>Hidden from the coordinator:</b> which of your UTXOs paid for which of your mixed outputs.
             That is what the blind signatures buy, and it is all they buy.</p>
-          <p class="sub"><b>Not hidden from the coordinator:</b> your amounts, and the link between your coins and your
+          <p class="sub"><b>Not hidden from the coordinator:</b> your amounts, and the link between your UTXOs and your
             change. It is not a stranger to you.</p>
-          <p class="sub"><b>Not hidden by this page at all:</b> your IP address. Registering your coins and your mixed
+          <p class="sub"><b>Not hidden by this page at all:</b> your IP address. Registering your UTXOs and your mixed
             addresses from the same browser hands the coordinator back the link the blind signature just removed.
             A web page cannot route those two steps over separate Tor circuits &mdash; the desktop client, Seqognito, exists
             for exactly that. Treat this tab as a working demonstration, not as protection against someone watching
@@ -1470,7 +1470,7 @@
         <div id="acSettings" style="display:none">
           <div class="field"><label class="lbl">Convert into</label>
             <select id="acTarget" class="mono"></select>
-            <p class="sub" style="margin:6px 0 0">Bitcoin is the parent chain's own coin, delivered to this wallet's Bitcoin address. Any other choice is a Sequentia asset, delivered here.</p>
+            <p class="sub" style="margin:6px 0 0">Bitcoin is the parent chain's own currency, delivered to this wallet's Bitcoin address. Any other choice is a Sequentia asset, delivered here.</p>
           </div>
           <div class="field" style="margin-top:10px"><label class="lbl">Convert once a batch is worth at least</label>
             <input id="acMin" class="mono" placeholder="0.0001">
@@ -1658,7 +1658,7 @@
         <details id="faq-refused"><summary>Why was my transaction refused?</summary>
           <p>When the network refuses a transaction, nothing is sent, and the wallet says why in a sentence. The usual reasons:</p>
           <ul class="ln-help">
-            <li>a coin it spends was already spent, usually by another payment from this wallet: refresh and try again;</li>
+            <li>a UTXO it spends was already spent, usually by another payment from this wallet: refresh and try again;</li>
             <li>it conflicts with a payment still waiting for a block: wait for that one, or speed it up;</li>
             <li>the fee is under the minimum, or the fee asset is not accepted: raise the rate or pick another asset;</li>
             <li>an amount is too small to send (dust);</li>
@@ -1673,15 +1673,15 @@
         <details id="faq-rescue"><summary>What do Bump fee, Replace and Speed up do?</summary>
           <ul class="ln-help">
             <li><b>Bump fee</b> sends the same payment again at a higher fee, in any accepted asset, and replaces the original. A replacement must pay at least the old fee plus the network's increment for its own size; the dialog says the least it must pay.</li>
-            <li><b>Replace</b> spends the same coins with new recipients or amounts, to correct a payment that has not confirmed.</li>
+            <li><b>Replace</b> spends the same UTXOs with new recipients or amounts, to correct a payment that has not confirmed.</li>
             <li><b>Speed up</b> sends a small payment to yourself that spends the stuck one and pays enough for the two together, since a producer takes them as a pair. It works on a payment you received too. It cannot change the asset the stuck one paid its fee in: if that asset is the problem, use Replace.</li>
           </ul>
           <p>Each one checks, just before you sign, that the stuck transaction has not confirmed in the meantime.</p>
         </details>
-        <details id="faq-blinded"><summary>What is a blinded address, and can I bring those coins back to my usual address?</summary>
+        <details id="faq-blinded"><summary>What is a blinded address, and can I bring those funds back to my usual address?</summary>
           <p>Every address of this wallet has two forms. The usual one, starting tb1, receives in the clear: anyone can see on the explorer how much of which asset arrived. The blinded one, starting tsqb1, hides the amount and the asset from everyone but you. Both belong to this wallet and to the same recovery phrase.</p>
-          <p>Coins received at a blinded address count in your balance, spend like any other and come back with your recovery phrase. An explorer shows that a payment happened, not how much or of what. Transactions that carry hidden amounts are a little larger, because each hidden amount comes with a proof, so they cost a slightly higher network fee.</p>
-          <p>To bring them back to your usual address, send them to yourself: in Send, paste your tb1 address from Receive and the amount. That one transaction makes them visible again; sending the whole balance of that asset also gathers its coins into one.</p>
+          <p>Funds received at a blinded address count in your balance, spend like any other and come back with your recovery phrase. An explorer shows that a payment happened, not how much or of what. Transactions that carry hidden amounts are a little larger, because each hidden amount comes with a proof, so they cost a slightly higher network fee.</p>
+          <p>To bring them back to your usual address, send them to yourself: in Send, paste your tb1 address from Receive and the amount. That one transaction makes them visible again; sending the whole balance of that asset also joins its UTXOs into one.</p>
           <p>Swaps receive at your usual address unless you turn on <i>Receive this swap at a blinded address</i>, or tick <i>Receive at a blinded address of this wallet</i> in the review of a swap with a counterparty who completes it: they then blind the output that pays you. Unticked, it pays your usual address in the clear, like any transfer.</p>
         </details>
         <details id="faq-final"><summary>When is a payment final?</summary>
@@ -1691,8 +1691,8 @@
       <!-- History's status words link here (statusHelp): what each means, in default mode's words. -->
       <div class="card faq" id="faqHistory">
         <label class="lbl">Your payments in History</label>
-        <details id="faq-replaced"><summary>What do "Another transaction is spending the same coins" and "Replaced by" mean?</summary>
-          <p>A payment and another transaction spend the same coins: a payment made from another device with this wallet, or another payment of your own (a fee bump, a replacement). Only one of them can go into a block. While neither is in a block, the row says <b>Another transaction is spending the same coins</b>, or, for one of your own payments, <b>Your faster payment</b> (its fee bump), <b>Your new payment</b> (a replacement), <b>Your later payment</b> or <b>Your earlier payment</b> <b>is spending the same coins</b>, and names it. A payment built on one of these says whose coins are being spent. From the next sync the balance counts only one of them: the one the explorer shows. Of your own payments the explorer shows none of, it takes the newest first: it counts a payment when no payment it already counts is spending any of its coins, and when the payments of yours it is built on can be counted with it by the same test, and are; a payment it cannot count is left out, with every payment built on it. The row of a payment left out shows what it takes from your balance and what it brings in, as this wallet counted it when the payment was made; where that is not known here, it says so, and shows the fee where it can read it. Once a block holds the other one, the row says <b>Replaced by</b> it, <i>in a block</i>. The balance follows the blocks: if the other one is gone without going into a block, or a Bitcoin reorganisation takes its block back, this payment counts again once the explorer shows it, or before that while this page still holds its copy (for an hour after it was made, until the page is reloaded).</p>
+        <details id="faq-replaced"><summary>What do "Another transaction is spending the same UTXOs" and "Replaced by" mean?</summary>
+          <p>A payment and another transaction spend the same UTXOs: a payment made from another device with this wallet, or another payment of your own (a fee bump, a replacement). Only one of them can go into a block. While neither is in a block, the row says <b>Another transaction is spending the same UTXOs</b>, or, for one of your own payments, <b>Your faster payment</b> (its fee bump), <b>Your new payment</b> (a replacement), <b>Your later payment</b> or <b>Your earlier payment</b> <b>is spending the same UTXOs</b>, and names it. A payment built on one of these says whose UTXOs are being spent. From the next sync the balance counts only one of them: the one the explorer shows. Of your own payments the explorer shows none of, it takes the newest first: it counts a payment when no payment it already counts is spending any of its UTXOs, and when the payments of yours it is built on can be counted with it by the same test, and are; a payment it cannot count is left out, with every payment built on it. The row of a payment left out shows what it takes from your balance and what it brings in, as this wallet counted it when the payment was made; where that is not known here, it says so, and shows the fee where it can read it. Once a block holds the other one, the row says <b>Replaced by</b> it, <i>in a block</i>. The balance follows the blocks: if the other one is gone without going into a block, or a Bitcoin reorganisation takes its block back, this payment counts again once the explorer shows it, or before that while this page still holds its copy (for an hour after it was made, until the page is reloaded).</p>
           <p>A payment the explorer does not show stays <b>Waiting for a block</b>: the explorer can be behind, or the server it reads from can have lost a payment that others still hold, and a block can still take it in. Do not make the same payment again another way while the first may still go into a block: both could.</p>
         </details>
         <details id="faq-st-arriving"><summary>What does Arriving mean?</summary>
@@ -1734,7 +1734,7 @@
         <label class="lbl">Lightning</label>
         <details id="faq-ln-keys"><summary>Where is my Lightning balance, and who holds the keys?</summary>
           <p>Each asset you move to Lightning is in a channel of a Lightning node the service hosts for you. That node holds no keys. Your browser derives them from your recovery phrase and signs every channel update after checking it, and it approves each payment only within a daily payment limit set on it. The node takes requests only from your browser: each one is signed with a key of your phrase.</p>
-          <p>The service cannot move your coins on its own, with one exception. An operator who runs both your hosted node and the node your channel is with could, together, publish an old state of the channel. Keep on Lightning what you would trust the service with.</p>
+          <p>The service cannot move your funds on its own, with one exception. An operator who runs both your hosted node and the node your channel is with could, together, publish an old state of the channel. Keep on Lightning what you would trust the service with.</p>
           <p>Keep one tab of the wallet open at a time: two tabs are two signers for the same channels.</p>
         </details>
         <details id="faq-ln-move"><summary>How do I move an asset to Lightning, and back?</summary>
@@ -1743,7 +1743,7 @@
         </details>
         <details id="faq-ln-sides"><summary>Why can I send over Lightning but not receive?</summary>
           <p>A channel is one balance split between its two sides. You can send what is on your side. You can receive only up to what is on the other side, because a payment to you moves value from that side to yours. A channel you open with Move to Lightning has everything on your side: it can send, not receive.</p>
-          <p>To receive, the other side of a channel needs room, and the service sells it: it opens a channel to you with its own coins on its side.</p>
+          <p>To receive, the other side of a channel needs room, and the service sells it: it opens a channel to you with its own funds on its side.</p>
           <div id="roomStepper" class="room-stepper"></div>
         </details>
         <details id="faq-room"><summary>What does room to receive cost, and what is guaranteed?</summary>
@@ -1756,11 +1756,11 @@
             <li>1,000 USDX for 3 months: a quarter of 5% of 1,000 USDX, so <b>12.50 USDX</b>.</li>
             <li>100 USDX for 1 month: a twelfth of 5 USDX is 0.42 USDX, under the minimum, so <b>1 USDX</b>.</li>
           </ul>
-          <p>The dialog does this calculation with the service's real percentage before you pay. Why it is priced this way: what the service gives up is its own coins, held in your channel for that time, so the price grows with the amount and with the months. The percentage differs by asset because a coin that would earn something elsewhere, lent out or staked, costs more to hold than one that would not.</p>
+          <p>The dialog does this calculation with the service's real percentage before you pay. Why it is priced this way: what the service gives up is its own funds, held in your channel for that time, so the price grows with the amount and with the months. The percentage differs by asset because one that would earn something elsewhere, lent out or staked, costs more to hold than one that would not.</p>
           <p>What is guaranteed is the channel, kept open for the months paid for, not a fixed amount of room. Receiving uses room up and spending makes it again. When the time is over the service may close the channel: what is on your side then comes back to you on chain. To keep receiving, buy room again.</p>
           <p>You can ask for room when you move an asset to Lightning: its fee travels in the same transaction, and the service opens its channel as soon as that transaction confirms.</p>
           <p>Room to receive BTC is bought on its own, with Add room to receive, and needs no BTC channel of yours first. Its fee is paid in BTC on Bitcoin testnet4, and the service opens the channel once a Bitcoin block confirms that payment, often ten minutes or more. A swap that pays you BTC over Lightning makes the room itself, as described under the next question but one.</p>
-          <p>Room to receive BTC is usable as soon as the service opens it, before any Bitcoin block confirms the channel. Until one does, you trust the service not to double-spend the coins that fund it. Your node accepts this from the service's own BTC node only; a channel from anyone else waits for its block.</p>
+          <p>Room to receive BTC is usable as soon as the service opens it, before any Bitcoin block confirms the channel. Until one does, you trust the service not to double-spend the UTXOs that fund it. Your node accepts this from the service's own BTC node only; a channel from anyone else waits for its block.</p>
         </details>
         <details id="faq-room-full"><summary>I need more room to receive, or more to send. What can I do?</summary>
           <p>Add capacity on the side you need, without giving up any you have:</p>
@@ -1793,8 +1793,8 @@
           <p><b>Why the last three are not available.</b> When one side settles on-chain and the other over Lightning, a Bitcoin reorganisation can undo the on-chain side while the Lightning payment stands, and one party loses. Making that safe means waiting until the on-chain side is buried under several Bitcoin blocks, longer than the times shown. Swaps here settle in a minute or less, or in one Bitcoin block, so these combinations are not offered. Settle both sides on-chain, or both over Lightning.</p>
         </details>
         <details id="faq-testnet4"><summary>Why does a swap with bitcoin take so long?</summary>
-          <p>The bitcoin here is Bitcoin <b>testnet4</b>, a public test network, not Sequentia. A swap that moves bitcoin on chain waits for a testnet4 block, and testnet4 blocks come irregularly: sometimes several in a few minutes, sometimes none for hours. People also flood it with transactions, so its fee estimates can climb to hundreds of sat/vB for coins worth nothing. On Bitcoin itself a block comes about every ten minutes.</p>
-          <p>While a trade waits, its row in Active trades says how long ago the last testnet4 block was found. You can close the wallet: the trade resumes when you open it again, and if the other side never completes, your coins come back to you after the timeout shown in the review.</p>
+          <p>The bitcoin here is Bitcoin <b>testnet4</b>, a public test network, not Sequentia. A swap that moves bitcoin on chain waits for a testnet4 block, and testnet4 blocks come irregularly: sometimes several in a few minutes, sometimes none for hours. People also flood it with transactions, so its fee estimates can climb to hundreds of sat/vB for BTC worth nothing. On Bitcoin itself a block comes about every ten minutes.</p>
+          <p>While a trade waits, its row in Active trades says how long ago the last testnet4 block was found. You can close the wallet: the trade resumes when you open it again, and if the other side never completes, your funds come back to you after the timeout shown in the review.</p>
           <p>Swaps between Sequentia assets, and swaps whose bitcoin moves over Lightning, do not wait for testnet4 blocks.</p>
         </details>
         <details id="faq-ln-swap"><summary>Why does a swap ask me for room to receive?</summary>
@@ -1862,6 +1862,11 @@
         <div class="kv"><span class="k">Policy asset (tSEQ)</span><span class="v" id="setPolicy"></span></div>
       </div>
       <div class="card hide" id="setNameCard"></div>
+      <div class="card" id="utxoCard">
+        <label class="lbl" id="utxoCardTitle"></label>
+        <p class="sub" id="utxoCardText" style="margin:0 0 10px"></p>
+        <div class="row"><button id="btnUtxos"></button></div>
+      </div>
       <div class="card" id="vaultCard">
         <label class="lbl">Wallet encryption</label>
         <p class="sub" id="vaultStatusText" style="margin:0 0 10px"></p>
@@ -2039,6 +2044,7 @@ import { esc, multiTxTrades, lnTradeHistory, initSwap, renderSwap, scanLostOrder
 import { initXswap, renderXswap, fetchXmarkets, fetchXquote, fetchXbook, openFromComposer, hasInFlight } from './xswap.js';
 import { mountPayLock } from './paylock-view.js';
 import { createRecovery } from './paylock-recover.js';
+import { openUtxos, signConsolidation, UTXO_WORDS } from './utxos.js';
 import { bitcoinSide, sequentiaSide, browserStore, exclusively, feeEstimate, ownSpends } from './paylock-host.js';
 import { initXrswap, fetchRQuote, openReverseFromComposer, hasInFlight as hasReverseInFlight, renderReverse, driveReverse } from './xrswap.js';
 import { initXmaker, startForwardMaker, startReverseMaker, liveMakerOffers, resumeMakerSwaps } from './xmaker.js';
@@ -2338,7 +2344,7 @@ function supervisionBadge(hex){
   if(!assetSupervised(hex)) return null;
   const b=el('span'); b.textContent='⊘';
   b.title='Supervised asset: its issuer can freeze holdings at ordinary addresses, by consensus rule. '
-        + 'Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your coins. '
+        + 'Funds in a Lightning channel or another shared contract are out of reach, and the issuer can never spend your funds. '
         + 'This is part of the asset\'s identity and cannot be added or removed later.';
   b.setAttribute('aria-label','supervised');
   b.style.cssText='color:var(--amber2,#e0a800);margin-left:5px;font-size:11px;cursor:help';
@@ -3082,12 +3088,33 @@ async function btcGatherUtxos(strict){   // strict: an address that could not be
   const lists = await Promise.all(jobs.map(async([internal,i])=>{
     const node=btcNode(internal,i); const p=btc.p2wpkh(node.publicKey, btc.TEST_NETWORK);
     const us=await fetch(`${T4_API}/address/${p.address}/utxo`).then(r=>{ if(strict && !r.ok) throw new Error('the Bitcoin explorer answered '+r.status); return r.json(); }).catch((e)=>{ if(strict) throw e; return []; });
-    return us.map(u=>({txid:u.txid, vout:u.vout, value:BigInt(u.value), address:p.address, script:p.script, priv:node.privateKey, confirmed:!!(u.status && u.status.confirmed)}));
+    return us.map(u=>({txid:u.txid, vout:u.vout, value:BigInt(u.value), address:p.address, script:p.script, priv:node.privateKey, internal, index:i, confirmed:!!(u.status && u.status.confirmed)}));
   }));
   // A board just sent spends its coins even where the read has not seen it yet.
   const h=_btcBoardHold;
   return lists.flat().filter(u=> !h || !h.inputs.has(u.txid+':'+u.vout));
 }
+
+// The wallet's UTXOs, and joining the Bitcoin ones into one (utxos.js).
+function showUtxos(){
+  btcPersonNow();
+  const others = new Map();
+  try{ for(const u of wollet.utxos()){
+    const sec=u.unblinded(), hex=sec.asset().toString(), op=u.outpoint(), hidden=!!sec.isExplicit && !sec.isExplicit();
+    let address=null; try{ address=(hidden ? u.address() : u.address().toUnconfidential()).toString(); }catch{}
+    if(!others.has(hex)) others.set(hex, []);
+    others.get(hex).push({ txid:op.txid().toString(), vout:op.vout(), value:BigInt(sec.value()), address, confirmed:u.height()!=null, label: hidden ? UTXO_WORDS.blinded : UTXO_WORDS.own });
+  } }catch(e){ console.warn('[utxos]', e?.message ?? e); }
+  return openUtxos({ el, fmtAtoms, modalRows, link: txLink, short: (a)=> a.slice(0,12)+'…'+a.slice(-6),
+    btcUtxos: ()=>btcGatherUtxos(true), arkSats: ()=>{ const a=btcArkAtoms(); return a>0n ? a : 0n; },
+    otherUtxos: ()=>[...others].map(([hex, list])=>{ const m=assetMeta(hex); return { ticker:m.ticker, precision:m.precision, list }; }),
+    swapPaying: ()=> !!payLock && payLock.engine.active().some(s=> s.role==='buyer' && (s.status==='agreed' || s.status==='paying')),
+    rate: btcFeeRate, size: (n)=>btcVbytes(n, 1), newAddress: ()=>btcAddr(true, btcChangeNext),
+    sign: (plan, to)=>signConsolidation(btc, plan, to, btc.TEST_NETWORK), send: btcBroadcastHex, why: (e)=>plainErr(e),
+    sent: (txid, fee)=>{ btcChangeNext++; _btcSentAt=Date.now(); noteBtcSent(txid, -fee); renderBtcHistory().catch(()=>{}); renderBalance(); sync().catch(()=>{}); } });
+}
+$('utxoCardTitle').textContent=UTXO_WORDS.card; $('utxoCardText').textContent=UTXO_WORDS.cardText; $('btnUtxos').textContent=UTXO_WORDS.open;
+$('btnUtxos').onclick=()=>showUtxos();
 
 // vbytes of one output to `address`: value (8), script length (1) and the script itself. A P2WPKH
 // output is 31, a P2TR or P2WSH one 43; an address that does not decode counts as the largest.
@@ -6761,9 +6788,9 @@ function rememberOwnLnLeg(leg){ if(!leg) return; const s=new Set(ownLnLegs()); i
 // moves the line instead of freezing it, so a future phase degrades to vague rather than to a lie.
 const LN_MOVE_PHASE = {
   'starting':        'Asking your Lightning node to start the channel…',
-  'completing':      'Your node and its peer are signing the way back before any coin moves…',
+  'completing':      'Your node and its peer are signing the way back before any funds move…',
   'broadcasting':    'Signing and sending the channel funding…',
-  'consolidating':   'Moving the coins on your Lightning node to its own address first…',
+  'consolidating':   'Moving the funds on your Lightning node to its own address first…',
   'deposit-address': 'Getting your hosted node deposit address…',
   'sending':         'Signing and sending the on-chain deposit…',
   'sent':            'Sent; waiting for it to confirm…',
@@ -6773,7 +6800,7 @@ const LN_MOVE_PHASE = {
   'connecting':      'Connecting your node to the routing peer (your device co-signs the handshake)…',
   'opening':         'Opening the Lightning channel (your device is co-signing the funding)…',
   'awaiting_lockin': 'Channel funding broadcast; waiting for it to confirm…',
-  'reconnecting':    'Connection hiccup — reconnecting (your coins are safe; this will finish)…',
+  'reconnecting':    'Connection hiccup — reconnecting (your funds are safe; this will finish)…',
   'active':          'Channel active.',
 };
 // The line for a phase, or null to leave the current line alone. 'failed' returns null on purpose:
@@ -8134,11 +8161,11 @@ async function lnWalletCloseDestination(leg){
 async function btcArkExitDialog(){
   const m=el('div','modal'); const c=el('div','card');
   c.appendChild(el('label','lbl','Exit from the Bitcoin ark'));
-  c.appendChild(el('div','sub','Takes coins to your Bitcoin address without the ark server: every transaction above each coin is broadcast, a block at a time, and its fee is paid by a child from your Bitcoin address\'s confirmed BTC. After the exit delay the coin is claimed to your address. Use it when the ark refuses you or is down; while it answers, sending to your Bitcoin address costs far less.'));
-  const list=el('div','sub'); list.style.marginTop='8px'; list.textContent='Pricing each coin…';
+  c.appendChild(el('div','sub','Takes your VTXOs to your Bitcoin address without the ark server: every transaction above each VTXO is broadcast, a block at a time, and its fee is paid by a child from your Bitcoin address\'s confirmed BTC. After the exit delay the VTXO is claimed to your address. Use it when the ark refuses you or is down; while it answers, sending to your Bitcoin address costs far less.'));
+  const list=el('div','sub'); list.style.marginTop='8px'; list.textContent='Pricing each VTXO…';
   const st=el('div','sub'); st.style.marginTop='8px';
   const row=el('div','row'); row.style.marginTop='10px';
-  const go=el('button','primary','Exit the coins worth it'); const cancel=el('button','ghost','Close');
+  const go=el('button','primary','Exit the VTXOs worth it'); const cancel=el('button','ghost','Close');
   go.disabled=true; cancel.onclick=()=>m.remove();
   row.appendChild(go); row.appendChild(cancel); c.appendChild(list); c.appendChild(st); c.appendChild(row); m.appendChild(c); document.body.appendChild(m);
   try{
@@ -8147,7 +8174,7 @@ async function btcArkExitDialog(){
     const live=(s.exits||[]).filter(x=>!['claimed','canceled','spent_elsewhere'].includes(x.state));
     for(const x of live) list.appendChild(el('div',null,'Exiting '+x.id.slice(0,12)+'…: '+x.state.replace(/_/g,' ')+(x.claimable_height ? ', claimable at block '+x.claimable_height : '')));
     for(const k of (e.coins||[])) list.appendChild(el('div',null, fmtAtoms(BigInt(k.amount),8)+' BTC, '+k.blocks_left+' blocks to expiry, exit costs '+(k.cost!=null ? fmtAtoms(BigInt(k.cost),8)+' BTC' : 'unknown')+(k.worth ? '' : ' — '+(k.why_not||'not worth its exit'))));
-    if(!(e.coins||[]).length && !live.length) list.textContent='No coin in the ark to exit.';
+    if(!(e.coins||[]).length && !live.length) list.textContent='No VTXO in the ark to exit.';
     const w=e.worth;
     if(w){
       st.textContent='Together: '+fmtAtoms(BigInt(w.cost),8)+' BTC in fees ('+w.transactions+' transactions), paid from '+e.address+', which holds '+fmtAtoms(BigInt(e.funding_confirmed),8)+' BTC confirmed. '+(w.fundable ? '' : 'That is not enough for the whole walk: receive more BTC there first.');
@@ -8155,7 +8182,7 @@ async function btcArkExitDialog(){
     }
     go.onclick=async()=>{
       go.disabled=true; st.textContent='Starting the exit…';
-      try{ const r=await btcArk.exitStart(w.vtxos); st.textContent='Exit started for '+r.started.length+' coin(s): '+fmtAtoms(BigInt(r.amount),8)+' BTC to '+e.address+', about '+fmtAtoms(BigInt(r.cost),8)+' BTC in fees. It moves on by itself every minute while this page is open.'; btcArk.exitCheck(true).catch(()=>{}); }
+      try{ const r=await btcArk.exitStart(w.vtxos); st.textContent='Exit started for '+r.started.length+' VTXO(s): '+fmtAtoms(BigInt(r.amount),8)+' BTC to '+e.address+', about '+fmtAtoms(BigInt(r.cost),8)+' BTC in fees. It moves on by itself every minute while this page is open.'; btcArk.exitCheck(true).catch(()=>{}); }
       catch(err){ st.textContent=String(err?.message||err); go.disabled=false; }
     };
   }catch(err){ list.textContent='The exit could not be priced: '+String(err?.message||err); }
@@ -9441,7 +9468,10 @@ function renderBalance(){
     // side by side.
     const arkPart = kind==='BTC' ? arkAtoms : leafAtoms;
     const arkJoined = kind==='BTC' ? !!(btcArk && btcArk.isOpen()) : !!(leavesApi && leavesApi.isOpen());
-    if(dm && (hasLn || arkPart>0n || arkJoined || staked>0n)) blk('On-chain', amt(on));
+    if(dm && (hasLn || arkPart>0n || arkJoined || staked>0n || (kind==='BTC' && on>0n))){
+      const o=blk('On-chain', amt(on));
+      if(kind==='BTC' && on>0n){ const acts=el('div','bt-acts'); button(acts, 'UTXOs…', 'See your UTXOs and their addresses, and consolidate them', ()=>showUtxos()); o.appendChild(acts); }
+    }
     if(dm && lnOn && leg && hasLn){
       const l=blk('Lightning', amt(lnAtoms));
       if(opening) l.appendChild(el('div','bt-dim','channel opening'));
@@ -9471,7 +9501,7 @@ function renderBalance(){
       const k=blk('Ark', amt(arkPart));
       k.title = kind==='BTC' ? 'Bitcoin Ark (Bark): BTC on an ark on Bitcoin itself' : 'Sequentia Ark (Arca): '+ticker+' in the operator’s tree';
       // The exit by hand, BTC on the Bitcoin ark only (#501).
-      if(kind==='BTC' && arkAtoms>0n){ const acts=el('div','bt-acts'); button(acts, 'Exit…', 'Take coins out of the Bitcoin ark to your Bitcoin address without the ark server, paying the Bitcoin fees from that address', ()=>btcArkExitDialog()); k.appendChild(acts); }
+      if(kind==='BTC' && arkAtoms>0n){ const acts=el('div','bt-acts'); button(acts, 'Exit…', 'Take your VTXOs out of the Bitcoin ark to your Bitcoin address without the ark server, paying the Bitcoin fees from that address', ()=>btcArkExitDialog()); k.appendChild(acts); }
     }
     { const arr = parts && kind==='BTC' && btcArk && btcArk.isOpen() && !(movingAtoms > 0n) ? btcArk.figures().arriving : 0n;
       if(arr>0n){ const ar=el('div','bt-arriving', DEFAULT_WORDS.arriving(amt(arr), ticker)); ar.style.cssText='color:var(--dim);font-size:12px;margin-top:2px'; a.appendChild(ar); } }
@@ -10324,7 +10354,7 @@ function prettyErrWords(e, spend){
   // seqdex_swap.rs). A wallet whose coins of the asset sit at a blinded address is refused before
   // anything is sent.
   if(/transparent receive spends only explicit coins/i.test(m))
-    return 'The coins that would pay for this swap are held at a blinded address, and a swap that pays you at your usual address spends coins held in the clear. Send them to your usual address first, or tick "Receive at a blinded address of this wallet" - nothing was sent.';
+    return 'The funds that would pay for this swap are held at a blinded address, and a swap that pays you at your usual address spends funds held in the clear. Send them to your usual address first, or tick "Receive at a blinded address of this wallet" - nothing was sent.';
   // The maker's co-signed swap was not the one this wallet proposed (swap.js checkMakerAnswer): it
   // paid less, paid elsewhere, changed the form of an output or touched another coin. Refused before
   // any signature.
@@ -10852,7 +10882,7 @@ function drainFee(pset){
   return n;
 }
 // Said in a review whose Max amount was read again (the wallet's coins or the fee changed since Max).
-const MAX_CHANGED = 'The amount changed since you pressed Max, because the wallet\u2019s coins or the fee changed. It is still all of it, less the fee.';
+const MAX_CHANGED = 'The amount changed since you pressed Max, because the wallet\u2019s funds or the fee changed. It is still all of it, less the fee.';
 // What a drained payment pays its address: the tSEQ of the outputs to that address's script.
 function drainedAtoms(pset, addr){
   const spk = new Address(addr).scriptPubkey().toString();
@@ -12002,7 +12032,7 @@ async function cjSendAsset({address, asset, atoms}){
   const pset=await withWollet(()=>b.finish(wollet));
   return new Promise((res,rej)=>{
     try{
-      reviewBroadcast(pset, 'Send mixed coins to the bridge', (txid)=>res(String(txid)), feeHex,
+      reviewBroadcast(pset, 'Send mixed funds to the bridge', (txid)=>res(String(txid)), feeHex,
         { rows:[{hex:asset, atoms, addr:address}] });
     }catch(e){ rej(e); }
   });
@@ -12137,19 +12167,19 @@ async function renderMix(){
 function cjSay(phase, detail){
   const d=detail||{};
   switch(phase){
-    case 'selecting':          return 'Choosing coins…';
-    case 'registering-inputs': return `Registering ${d.inputs} coin(s) for ${d.denominations} denomination(s)…`;
+    case 'selecting':          return 'Choosing UTXOs…';
+    case 'registering-inputs': return `Registering ${d.inputs} UTXO(s) for ${d.denominations} denomination(s)…`;
     case 'waiting':            return d.phase==='output' ? 'Waiting for the mix to take the new addresses…'
                                 : d.phase==='signing' ? 'Waiting for the mix\'s transaction…'
                                 : 'Waiting for other participants…';
     case 'registering-outputs':return `Registering mixed address ${d.registered} of ${d.of} (anonymously)…`;
     case 'verifying':          return 'Checking the round pays exactly what it promised…';
-    case 'signing':            return 'Signing my own coins…';
+    case 'signing':            return 'Signing my own UTXOs…';
     case 'signed':             return 'Signed. Waiting for everyone else…';
     case 'pegging-in':         return 'Sending Bitcoin to be pegged as SBTC…';
     case 'waiting-for-peg-in': return 'Waiting for the SBTC to be credited (Bitcoin confirmations)…';
     case 'pegged-in':          return 'SBTC credited. Joining a round…';
-    case 'pegging-out':        return 'Sending the mixed coins back as Bitcoin…';
+    case 'pegging-out':        return 'Sending the mixed funds back as Bitcoin…';
     case 'pegged-out':         return 'Done: Bitcoin sent to a fresh address of yours.';
     default:                   return phase;
   }
@@ -13360,9 +13390,9 @@ function parentWords(q, plan){
   const s = (x)=>String(x).slice(0,8)+'…';
   let root = q; const seen = new Set();
   while(root && root.why==='parent' && !seen.has(root.id)){ seen.add(root.id); root = plan.find(x => x.id===root.by); }
-  if(!root || !root.by || root.why==='parent') return 'Another transaction is spending the coins of '+s(q.by)+', on which this payment is built';
-  if(root.why==='spent' && root.byHeight) return 'Replaced by '+s(root.by)+' in a block: it spent the coins of '+s(root.id)+', on which this payment is built';
-  return 'Another transaction is spending the coins of '+s(root.id)+', on which this payment is built: '+s(root.by);
+  if(!root || !root.by || root.why==='parent') return 'Another transaction is spending the UTXOs of '+s(q.by)+', on which this payment is built';
+  if(root.why==='spent' && root.byHeight) return 'Replaced by '+s(root.by)+' in a block: it spent the UTXOs of '+s(root.id)+', on which this payment is built';
+  return 'Another transaction is spending the UTXOs of '+s(root.id)+', on which this payment is built: '+s(root.by);
 }
 // The sends noted as pending that the replay does not apply now (another transaction spends their
 // coins): the balance leaves them out of its pending figure, as History draws them apart.
@@ -13376,7 +13406,7 @@ function notAppliedNow(){
 function spendingWords(by, height, own){
   const s = String(by).slice(0,8)+'…', mine = own ? 'your '+own+' payment ' : '';
   if(height) return 'Replaced by '+mine+s+' in a block';
-  return own ? 'Your '+own+' payment '+s+' is spending the same coins' : 'Another transaction is spending the same coins: '+s;
+  return own ? 'Your '+own+' payment '+s+' is spending the same UTXOs' : 'Another transaction is spending the same UTXOs: '+s;
 }
 // Why an unconfirmed transaction is still waiting (wait-reason.js), from what the explorer says
 // about it and about the next block. An explorer that does not show it says nothing about whether a

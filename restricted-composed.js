@@ -151,7 +151,7 @@ export async function composedAdvance (R, rec, E) {
       const c = await E.stepCoin(step(rec.first) || { id: rec.first })
       if (c.gone) return endVia('spent')
       if (c.merged) return endVia('merged')
-      if (!c.coin) return wait('its coin is in a round')
+      if (!c.coin) return wait('its UTXO is in a round')
       rec.viaCoin = c.coin.leaf_id
       const address = await R.address()
       let q
