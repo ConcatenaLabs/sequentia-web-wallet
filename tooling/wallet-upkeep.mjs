@@ -17,6 +17,32 @@ import { createSwapSweep, OFFER_TTL_MS } from './swap-sweep.mjs'
 
 export const UPKEEP_SYNC_MS = 60_000
 export const UPKEEP_REFRESH_MS = 120_000
+export const UPKEEP_COMPACT_MS = 6 * 3600_000
+export const MIN_COMPACT_INTERVAL_MS = 60_000
+export const MIN_COMPACT_RETAIN_SECONDS = 3600
+
+const UNSUPPORTED_CMD_RE = /\bno command\b/i
+
+export function validateCompactOptions ({
+  compactIntervalMs,
+  compactVacuum,
+  compactRetainSeconds,
+} = {}) {
+  if (compactIntervalMs != null && (!Number.isSafeInteger(compactIntervalMs) || (compactIntervalMs !== 0 && compactIntervalMs < MIN_COMPACT_INTERVAL_MS))) {
+    throw new Error(`compact_interval_ms must be 0 or an integer >= ${MIN_COMPACT_INTERVAL_MS}`)
+  }
+  if (compactRetainSeconds != null && (!Number.isSafeInteger(compactRetainSeconds) || compactRetainSeconds < MIN_COMPACT_RETAIN_SECONDS)) {
+    throw new Error(`compact_retain_seconds must be an integer >= ${MIN_COMPACT_RETAIN_SECONDS}`)
+  }
+  if (compactVacuum != null && typeof compactVacuum !== 'boolean') {
+    throw new Error('compact_vacuum must be a boolean')
+  }
+  const intervalMs = compactIntervalMs == null ? UPKEEP_COMPACT_MS : compactIntervalMs
+  const args = {}
+  if (compactRetainSeconds != null) args.retain_seconds = compactRetainSeconds
+  if (typeof compactVacuum === 'boolean') args.vacuum = compactVacuum
+  return { intervalMs, args }
+}
 
 // Schedules `tick` onto `serial` with at most one run in flight or queued, so
 // a slow round or anchor stall never piles up overlapping ticks behind a
@@ -48,9 +74,27 @@ export function createUpkeepRunner ({ tick, serial }) {
   }
 }
 
-export function createUpkeep ({ command, now = () => Date.now(), log = () => {}, offerTtlMs = OFFER_TTL_MS }) {
-  const state = { sync: null, refresh: null }
+export function createUpkeep ({
+  command,
+  now = () => Date.now(),
+  log = () => {},
+  offerTtlMs = OFFER_TTL_MS,
+  compactIntervalMs,
+  compactVacuum,
+  compactRetainSeconds,
+  isIdle = () => true,
+  yieldIdle = () => new Promise((r) => setImmediate(r)),
+}) {
+  const { intervalMs: compactEvery, args: compactArgs } = validateCompactOptions({
+    compactIntervalMs,
+    compactVacuum,
+    compactRetainSeconds,
+  })
+  const state = { sync: null, refresh: null, compact: null }
   const sweep = createSwapSweep({ command, now, log, ttlMs: offerTtlMs })
+  let lastCompact = now()
+  let compactUnsupported = false
+
   async function tick () {
     const t = now()
     if (!state.sync || t - state.sync.at >= UPKEEP_SYNC_MS) {
@@ -70,6 +114,46 @@ export function createUpkeep ({ command, now = () => Date.now(), log = () => {},
       } catch (e) { state.refresh = { at: t, error: String(e && e.message) }; log('[upkeep] refresh_received:', e && e.message) }
     }
     try { await sweep.pass() } catch (e) { log('[upkeep] swaps:', e && e.message) }
+    if (compactEvery > 0 && !compactUnsupported && !(state.sync && state.sync.error)) {
+      const checkTime = now()
+      if (checkTime < lastCompact) {
+        lastCompact = checkTime
+      } else if (checkTime - lastCompact >= compactEvery && isIdle()) {
+        await yieldIdle()
+        const ct = now()
+        if (ct < lastCompact) {
+          lastCompact = ct
+        } else if (ct - lastCompact >= compactEvery && !(state.sync && state.sync.error) && isIdle()) {
+          lastCompact = ct
+          try {
+            const v = await command('compact', { ...compactArgs })
+            const obj = v && typeof v === 'object' ? v : null
+            const freed = obj && typeof obj.bytes_freed === 'number' ? obj.bytes_freed : null
+            const vacErr = obj && obj.vacuum_error ? String(obj.vacuum_error) : null
+            state.compact = {
+              at: ct,
+              ...(obj && typeof obj.bytes_before === 'number' ? { bytes_before: obj.bytes_before } : {}),
+              ...(obj && typeof obj.bytes_after === 'number' ? { bytes_after: obj.bytes_after } : {}),
+              ...(freed !== null ? { bytes_freed: freed } : {}),
+              ...(obj && typeof obj.vacuumed === 'boolean' ? { vacuumed: obj.vacuumed } : {}),
+              ...(vacErr ? { vacuum_error: vacErr } : {}),
+            }
+            const vacNote = vacErr ? ` (vacuum_error: ${vacErr})` : ''
+            log(`[upkeep] compacted store${freed !== null ? ` (freed ${freed} bytes)` : ''}${vacNote}`)
+          } catch (e) {
+            const msg = String(e && e.message)
+            if (UNSUPPORTED_CMD_RE.test(msg)) {
+              compactUnsupported = true
+              state.compact = { at: ct, unsupported: true }
+              log('[upkeep] compact unsupported by library; disabling periodic compaction')
+            } else {
+              state.compact = { at: ct, error: msg }
+              log('[upkeep] compact:', msg)
+            }
+          }
+        }
+      }
+    }
   }
   return { tick, state }
 }

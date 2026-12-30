@@ -1,7 +1,16 @@
 // node --test tooling/wallet-upkeep.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createUpkeep, createUpkeepRunner, UPKEEP_SYNC_MS, UPKEEP_REFRESH_MS } from './wallet-upkeep.mjs'
+import {
+  createUpkeep,
+  createUpkeepRunner,
+  validateCompactOptions,
+  UPKEEP_SYNC_MS,
+  UPKEEP_REFRESH_MS,
+  UPKEEP_COMPACT_MS,
+  MIN_COMPACT_INTERVAL_MS,
+  MIN_COMPACT_RETAIN_SECONDS,
+} from './wallet-upkeep.mjs'
 import { createSwapSweep, OFFER_TTL_MS, SLOW_LIST_MS, RELIST_MS } from './swap-sweep.mjs'
 import { libraryQueue } from './leaf-node.mjs'
 
@@ -326,4 +335,152 @@ test('createUpkeepRunner releases guard on sync tick throw, sync serial throw, a
   releaseTick2()
   await new Promise((r) => setImmediate(r))
   assert.equal(tNoClobber(), true)
+})
+
+test('periodic compaction validates options strictly, gates on yield+idle+sync, logs vacuum_error, and handles opt-out/unsupported/backoff', async () => {
+  // Option validation parity with leaf-maker
+  assert.deepEqual(validateCompactOptions(), { intervalMs: UPKEEP_COMPACT_MS, args: {} })
+  assert.deepEqual(validateCompactOptions({ compactIntervalMs: null, compactVacuum: null, compactRetainSeconds: null }), { intervalMs: UPKEEP_COMPACT_MS, args: {} })
+  assert.deepEqual(validateCompactOptions({ compactIntervalMs: 0, compactVacuum: false, compactRetainSeconds: MIN_COMPACT_RETAIN_SECONDS }), { intervalMs: 0, args: { retain_seconds: MIN_COMPACT_RETAIN_SECONDS, vacuum: false } })
+  for (const bad of [-1, NaN, Infinity, '60000', 'abc', 1, 1.5, MIN_COMPACT_INTERVAL_MS - 1, true]) {
+    assert.throws(() => validateCompactOptions({ compactIntervalMs: bad }), /compact_interval_ms/)
+  }
+  for (const bad of [-1, 0, MIN_COMPACT_RETAIN_SECONDS - 1, 3600.5, '3600', false]) {
+    assert.throws(() => validateCompactOptions({ compactRetainSeconds: bad }), /compact_retain_seconds/)
+  }
+  for (const bad of ['false', 'true', 1, 0, {}]) {
+    assert.throws(() => validateCompactOptions({ compactVacuum: bad }), /compact_vacuum/)
+  }
+
+  let t = 1_000_000
+  let idle = false
+  let failSync = false
+  let flipBusyOnYield = false
+  const logs = []
+  const compactCalls = []
+  const u = createUpkeep({
+    command: async (name, args) => {
+      if (name === 'sync' && failSync) throw new Error('sync down')
+      if (name === 'compact') {
+        compactCalls.push([t, args])
+        if (compactCalls.length === 1) return { bytes_before: 1000, bytes_after: 400, bytes_freed: 600, vacuumed: true }
+        if (compactCalls.length === 2) return { bytes_freed: 0, vacuumed: false, vacuum_error: 'disk full' }
+        return null
+      }
+      return {}
+    },
+    now: () => t,
+    log: (...a) => logs.push(a.join(' ')),
+    compactIntervalMs: UPKEEP_COMPACT_MS,
+    compactVacuum: false,
+    compactRetainSeconds: 3600,
+    isIdle: () => idle,
+    yieldIdle: async () => { if (flipBusyOnYield) idle = false },
+  })
+  await u.tick()
+  assert.equal(compactCalls.length, 0, 'not due on initial tick')
+  t += UPKEEP_COMPACT_MS
+  await u.tick()
+  assert.equal(compactCalls.length, 0, 'skipped while busy')
+  // Arriving busy during the macrotask yield cancels compaction
+  idle = true
+  flipBusyOnYield = true
+  await u.tick()
+  assert.equal(compactCalls.length, 0, 'skipped when request arrives during yield')
+  // Failed sync blocks compaction
+  flipBusyOnYield = false
+  idle = true
+  failSync = true
+  t += UPKEEP_SYNC_MS
+  await u.tick()
+  assert.equal(compactCalls.length, 0, 'skipped after failed sync')
+  // Healthy sync + idle runs compaction
+  failSync = false
+  t += UPKEEP_SYNC_MS
+  await u.tick()
+  assert.deepEqual(compactCalls, [[1_000_000 + UPKEEP_COMPACT_MS + UPKEEP_SYNC_MS * 2, { retain_seconds: 3600, vacuum: false }]])
+  assert.deepEqual(u.state.compact, {
+    at: 1_000_000 + UPKEEP_COMPACT_MS + UPKEEP_SYNC_MS * 2,
+    bytes_before: 1000,
+    bytes_after: 400,
+    bytes_freed: 600,
+    vacuumed: true,
+  })
+  // Backward clock re-anchors without compacting
+  const anchorBefore = 1_000_000 + UPKEEP_COMPACT_MS + UPKEEP_SYNC_MS * 2
+  t = anchorBefore - 5000
+  await u.tick()
+  assert.equal(compactCalls.length, 1, 'backward clock re-anchors')
+  t = anchorBefore - 5000 + UPKEEP_COMPACT_MS - 1
+  await u.tick()
+  assert.equal(compactCalls.length, 1, 'waits full interval from re-anchored clock')
+  // Second run reports vacuum_error cleanly
+  t += 1
+  await u.tick()
+  assert.equal(compactCalls.length, 2)
+  assert.deepEqual(u.state.compact, { at: t, bytes_freed: 0, vacuumed: false, vacuum_error: 'disk full' })
+  assert.ok(logs.some((l) => l.includes('vacuum_error: disk full')))
+  // Third run handles non-object / null result cleanly
+  t += UPKEEP_COMPACT_MS
+  await u.tick()
+  assert.equal(compactCalls.length, 3)
+  assert.deepEqual(u.state.compact, { at: t })
+
+  // Opt-out via compactIntervalMs: 0
+  let disabledCalls = 0
+  let td = 0
+  const uOff = createUpkeep({
+    command: async (name) => { if (name === 'compact') disabledCalls++; return {} },
+    now: () => td,
+    compactIntervalMs: 0,
+  })
+  td = UPKEEP_COMPACT_MS * 10
+  await uOff.tick()
+  assert.equal(disabledCalls, 0)
+  assert.equal(uOff.state.compact, null)
+
+  // Older library without compact command disables further retries after first refusal
+  let unsupCalls = 0
+  let tu = 0
+  const uUnsup = createUpkeep({
+    command: async (name) => { if (name === 'compact') { unsupCalls++; throw new Error('no command compact') } return {} },
+    now: () => tu,
+    compactIntervalMs: MIN_COMPACT_INTERVAL_MS,
+  })
+  tu = MIN_COMPACT_INTERVAL_MS
+  await uUnsup.tick()
+  assert.equal(unsupCalls, 1)
+  assert.deepEqual(uUnsup.state.compact, { at: MIN_COMPACT_INTERVAL_MS, unsupported: true })
+  tu = MIN_COMPACT_INTERVAL_MS * 5
+  await uUnsup.tick()
+  assert.equal(unsupCalls, 1, 'does not keep retrying unsupported compact')
+
+  // Ordinary transient error does NOT disable retries; backs off for one full interval
+  let errCalls = 0
+  let te = 0
+  let failCompact = true
+  const uErr = createUpkeep({
+    command: async (name) => {
+      if (name === 'compact') {
+        errCalls++
+        if (failCompact) throw new Error('sqlite busy')
+        return { bytes_freed: 128, vacuumed: true }
+      }
+      return {}
+    },
+    now: () => te,
+    compactIntervalMs: MIN_COMPACT_INTERVAL_MS,
+  })
+  te = MIN_COMPACT_INTERVAL_MS
+  await uErr.tick()
+  assert.equal(errCalls, 1)
+  assert.deepEqual(uErr.state.compact, { at: MIN_COMPACT_INTERVAL_MS, error: 'sqlite busy' })
+  te = MIN_COMPACT_INTERVAL_MS * 2 - 1
+  failCompact = false
+  await uErr.tick()
+  assert.equal(errCalls, 1)
+  te = MIN_COMPACT_INTERVAL_MS * 2
+  await uErr.tick()
+  assert.equal(errCalls, 2)
+  assert.deepEqual(uErr.state.compact, { at: te, bytes_freed: 128, vacuumed: true })
 })
