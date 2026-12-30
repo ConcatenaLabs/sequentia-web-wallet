@@ -9,6 +9,7 @@ Cases (PAYLOCK_WEB_CASES, all by default); none needs another, so they can run a
 with their own --tmpdir and --portseed:
   buy      buys part of an offer; the asset arrives and the maker is paid;
   closed   the page closes once the payment is out: the service delivers the asset;
+  gone     the same, and the payment does not confirm in time: the service takes it back;
   resumed  the page closes before it pays, and opens again: the swap goes on and pays once;
   alone    the service dies once the payment is out: the page claims the asset by itself;
   late     the payment does not confirm in time: the wallet takes it back;
@@ -37,10 +38,11 @@ from decimal import Decimal
 
 sys.path.insert(0, os.environ["PAYLOCK_SEQDEX_TEST"])
 from paylock_seqdex import COIN, SATS, WHOLE, PayLockSeqdex  # noqa: E402
+from test_framework.authproxy import JSONRPCException  # noqa: E402
 from test_framework.util import assert_equal, get_auth_cookie, rpc_port  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CASES = os.environ.get("PAYLOCK_WEB_CASES", "buy,closed,resumed,alone,late,sell,refund,older,lost,lostpaid,lostback,noservice").split(",")
+CASES = os.environ.get("PAYLOCK_WEB_CASES", "buy,closed,gone,resumed,alone,late,sell,refund,older,lost,lostpaid,lostback,noservice").split(",")
 MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
 
@@ -129,6 +131,26 @@ class PayLockWebWallet(PayLockSeqdex):
         self.advance(1)
         self.bought(WHOLE, SATS)
         self.ended(self.web("again", cmd="resume"), "done")
+
+    def case_gone(self):
+        self.start_maker("maker", "sell")
+        code, out = self.end(self.web("web", cmd="run", side="buy", offer=self.offer, stopAt="paid"))
+        assert code == 0 and "PAGE CLOSED" in out, out[-2500:]
+        pay = self.paid()
+        self.btc().prioritisetransaction(pay, 0, -COIN)      # no miner takes it
+        s = self.swap()
+        cancel = s["payment"]["cancel_txid"]
+        try:
+            self.btc().sendrawtransaction(s["payment"]["cancel"], 0)
+            raise AssertionError("Bitcoin took the cancel before its time")
+        except JSONRPCException as e:
+            assert "non-final" in e.error["message"], e.error
+        self.advance(s["terms"]["deadline"] - 2 - self.btc().getblockcount())
+        self.wait_until(lambda: cancel in self.btc().getrawmempool(), timeout=60)
+        self.advance(1)
+        b = self.ask("balance")
+        assert self.start["btc"] - 5000 < b["btc"] < self.start["btc"], b
+        self.ended(self.web("again", cmd="resume"), "cancelled")
 
     def case_resumed(self):
         self.start_maker("maker", "sell")

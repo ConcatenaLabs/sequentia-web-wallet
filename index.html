@@ -12836,11 +12836,11 @@ async function confirmReveal(){
 $('btnRevealConfirm').onclick=confirmReveal;
 $('revealPass').addEventListener('keydown', (e)=>{ if(e.key==='Enter') confirmReveal(); });
 $('btnRevealCancel').onclick=()=>{ $('revealPass').value=''; $('revealErr').textContent=''; show('revealPassBox', false); $('btnReveal').classList.remove('hide'); };
-// A purchase paid too late is taken back by this browser alone; a sale is found again from the phrase.
+// A purchase needs this browser until its payment is sent; a sale is found again from the phrase.
 function swapUnderWay(){
   const l = payLock ? payLock.engine.active() : [];
   return !l.length ? '' : (l.some(s=>s.role==='buyer')
-    ? 'You are buying with BTC right now. Wait for the swap to finish: if the payment is slow to confirm, only this browser can take it back.'
+    ? 'You are buying with BTC right now. Wait until its payment is sent: from then on the swap goes on without this browser, and what you bought, or your BTC, comes to this same phrase.'
     : 'You have a sale under way. It goes on without this browser: import the same phrase again to follow it.') + '\n\n';
 }
 $('btnLock').onclick=()=>{ if(confirm(swapUnderWay()+'Remove this wallet from the browser? Make sure you have your recovery phrase.')){

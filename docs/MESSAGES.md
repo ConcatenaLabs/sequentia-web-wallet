@@ -138,7 +138,7 @@ Error lines under the form, until the next try, unless noted.
 | “Wallet encrypted. Your recovery phrase is no longer stored in plain text.” | Done. Green line |
 | “Password updated.” | Done. Green line |
 | “Remove this encrypted wallet from the browser? Make sure you have your recovery phrase backed up.” | Browser question. Without the phrase, the money is lost |
-| “You are buying with BTC right now. Wait for the swap to finish: if the payment is slow to confirm, only this browser can take it back.” | Browser question, removing a wallet during a purchase |
+| “You are buying with BTC right now. Wait until its payment is sent: from then on the swap goes on without this browser, and what you bought, or your BTC, comes to this same phrase.” | Browser question, removing a wallet during a purchase |
 | “You have a sale under way. It goes on without this browser: import the same phrase again to follow it.” | Browser question, removing a wallet during a sale |
 
 ## Balance and sync

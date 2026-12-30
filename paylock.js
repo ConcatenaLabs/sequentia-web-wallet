@@ -354,7 +354,7 @@ export function createPayLock(ctx){
       C.wasm.payLockCheckPayment(T, p.hex);
       const values = BigUint64Array.from(p.inputs.map((i) => BigInt(i.value)));
       // Three times the payment's fee, so it is mined in the blocks left to it.
-      const back = p.signCancel(C.wasm.payLockCancel(p.hex, values, C.btc.newSpk(), BigInt(p.sats_fee) * 3n));
+      const back = p.signCancel(C.wasm.payLockCancel(p.hex, values, C.btc.newSpk(), BigInt(p.sats_fee) * 3n, s.terms.deadline));
       // Signing took time, and a payment sent cannot be taken back once mined: look again.
       const why = await lockReasons(s);
       if (why.length) throw new Error('the lock stopped being payable: ' + why.join('; '));
@@ -372,11 +372,13 @@ export function createPayLock(ctx){
     }
   }
 
-  // Gives the services the claims and the payment, and sends the payment. From here on it may be
+  // Gives the services the claims, the payment and its cancel, and sends the payment. Bitcoin takes
+  // the cancel from nobody before two blocks below the deadline, so a service cannot undo a payment
+  // that has time left; from there it takes back one that did not confirm, this page closed or not. From here on it may be
   // out, whatever an error says. It waits for one service: without any, only this page would
   // complete the claim.
   async function handOver(s){
-    const body = { terms: s.terms, lock: lockName(s), claims: s.claims, payment_hex: s.payment.hex };
+    const body = { terms: s.terms, lock: lockName(s), claims: s.claims, payment_hex: s.payment.hex, cancel: s.payment.cancel };
     for (;;){
       if (halted(s)) throw new Halted();
       if (await tooLate(s)){
