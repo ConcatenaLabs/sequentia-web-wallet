@@ -8,9 +8,11 @@
 //   node tooling/user-mode-wallet.mjs --dir DIR --port PORT --config CONFIG.json
 //
 // CONFIG: { operator: {server, node_url, node_user, node_password}, makers: [url], relay: url,
-//           pairs_file: path, genesis, exit_delay_units?, btc_rpc?, onchain?, upkeep? }
+//           pairs_file: path, genesis, exit_delay_units?, btc_rpc?, onchain?, upkeep?,
+//           compact_interval_ms?, compact_vacuum?, compact_retain_seconds? }
 // upkeep (on unless false) keeps the wallet as the page keeps one in user mode (wallet-upkeep.mjs):
-// a sync every minute and what it received given up in the next round every two, between trades.
+// a sync every minute, what it received given up in the next round every two, and periodic idle
+// store compaction (default every 6 h, compact_interval_ms: 0 to disable).
 // The drill and the drive turn it off: they count every coin a trade moves.
 // btc_rpc names the socket of the wallet's Bitcoin Lightning node, for BTC trades (cln-rpc.mjs).
 // onchain { esplora, policy_asset } gives it on-chain coins of its own, as the page has, for
@@ -104,7 +106,15 @@ const serial = (f) => {
 
 // The upkeep (wallet-upkeep.mjs), between trades, unless CONFIG turns it off.
 // Guarded so a slow sync/refresh never piles up redundant ticks in `serial`.
-const upkeep = createUpkeep({ command: (name, args) => w.command(name, args), log })
+// Periodic idle compaction runs only when no HTTP request is queued behind the tick.
+const upkeep = createUpkeep({
+  command: (name, args) => w.command(name, args),
+  log,
+  ...(cfg.compact_interval_ms !== undefined ? { compactIntervalMs: cfg.compact_interval_ms } : {}),
+  ...(cfg.compact_vacuum !== undefined ? { compactVacuum: cfg.compact_vacuum } : {}),
+  ...(cfg.compact_retain_seconds !== undefined ? { compactRetainSeconds: cfg.compact_retain_seconds } : {}),
+  isIdle: () => serialDepth <= 1,
+})
 const upkeepOn = cfg.upkeep !== false
 const triggerUpkeep = createUpkeepRunner({ tick: upkeep.tick, serial })
 if (upkeepOn) setInterval(triggerUpkeep, 15_000)

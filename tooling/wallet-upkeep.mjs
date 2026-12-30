@@ -17,6 +17,9 @@ import { createSwapSweep, OFFER_TTL_MS } from './swap-sweep.mjs'
 
 export const UPKEEP_SYNC_MS = 60_000
 export const UPKEEP_REFRESH_MS = 120_000
+export const UPKEEP_COMPACT_MS = 6 * 3600_000
+
+const UNSUPPORTED_CMD_RE = /\b(no command|unknown command)\b/i
 
 // Schedules `tick` onto `serial` with at most one run in flight or queued, so
 // a slow round or anchor stall never piles up overlapping ticks behind a
@@ -48,9 +51,24 @@ export function createUpkeepRunner ({ tick, serial }) {
   }
 }
 
-export function createUpkeep ({ command, now = () => Date.now(), log = () => {}, offerTtlMs = OFFER_TTL_MS }) {
-  const state = { sync: null, refresh: null }
+export function createUpkeep ({
+  command,
+  now = () => Date.now(),
+  log = () => {},
+  offerTtlMs = OFFER_TTL_MS,
+  compactIntervalMs = UPKEEP_COMPACT_MS,
+  compactVacuum = true,
+  compactRetainSeconds = null,
+  isIdle = () => true,
+}) {
+  const state = { sync: null, refresh: null, compact: null }
   const sweep = createSwapSweep({ command, now, log, ttlMs: offerTtlMs })
+  const compactEvery = Number(compactIntervalMs)
+  const compactArgs = { vacuum: Boolean(compactVacuum) }
+  if (compactRetainSeconds != null) compactArgs.retain_seconds = compactRetainSeconds
+  let lastCompact = now()
+  let compactUnsupported = false
+
   async function tick () {
     const t = now()
     if (!state.sync || t - state.sync.at >= UPKEEP_SYNC_MS) {
@@ -70,6 +88,36 @@ export function createUpkeep ({ command, now = () => Date.now(), log = () => {},
       } catch (e) { state.refresh = { at: t, error: String(e && e.message) }; log('[upkeep] refresh_received:', e && e.message) }
     }
     try { await sweep.pass() } catch (e) { log('[upkeep] swaps:', e && e.message) }
+    if (Number.isFinite(compactEvery) && compactEvery > 0 && !compactUnsupported) {
+      const ct = now()
+      if (ct < lastCompact) {
+        lastCompact = ct
+      } else if (ct - lastCompact >= compactEvery && isIdle()) {
+        lastCompact = ct
+        try {
+          const v = await command('compact', compactArgs)
+          const freed = v && typeof v.bytes_freed === 'number' ? v.bytes_freed : null
+          state.compact = {
+            at: ct,
+            ...(v && typeof v.bytes_before === 'number' ? { bytes_before: v.bytes_before } : {}),
+            ...(v && typeof v.bytes_after === 'number' ? { bytes_after: v.bytes_after } : {}),
+            ...(freed !== null ? { bytes_freed: freed } : {}),
+            ...(v && typeof v.vacuumed === 'boolean' ? { vacuumed: v.vacuumed } : {}),
+          }
+          log(`[upkeep] compacted store${freed !== null ? ` (freed ${freed} bytes)` : ''}`)
+        } catch (e) {
+          const msg = String(e && e.message)
+          if (UNSUPPORTED_CMD_RE.test(msg)) {
+            compactUnsupported = true
+            state.compact = { at: ct, unsupported: true }
+            log('[upkeep] compact unsupported by library; disabling periodic compaction')
+          } else {
+            state.compact = { at: ct, error: msg }
+            log('[upkeep] compact:', msg)
+          }
+        }
+      }
+    }
   }
   return { tick, state }
 }
