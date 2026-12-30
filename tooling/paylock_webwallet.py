@@ -79,7 +79,7 @@ class PayLockWebWallet(PayLockSeqdex):
         self.miner.sendtoaddress(self.btc().decodescript(spk["btc"])["address"], 2)
         t = self.w["maker"].sendtoaddress(address=self.node.decodescript(spk["seq"])["address"], amount=100,
                                           assetlabel=self.gold, fee_asset_label="bitcoin")
-        self.wait_until(lambda: self.height_of(t), timeout=60)
+        self.wait_until(lambda: self.mined(t), timeout=60)
         self.advance(8)     # under seven Bitcoin blocks, so a buyer accepts a lock funded from it
         tip = self.btc().getblockcount()
         self.wait_until(lambda: self.node.getblockheader(self.node.getbestblockhash())["anchorheight"] >= tip, timeout=60)

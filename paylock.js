@@ -489,7 +489,7 @@ export function createPayLock(ctx){
   async function lockAsset(s){
     const { scriptPubkey } = C.wasm.payLockScripts(JSON.stringify(s.terms), C.btcNetwork);
     const refused = async (txids) => {
-      const r = await ask(C.services[0] || {}, 'POST', '/check-funding', { txids });
+      const r = await ask(C.services[0] || {}, 'POST', '/check-funding', { txids, asset: s.terms.asset });
       return new Set(Object.keys(r.refused || {}));
     };
     const l = await C.seq.buildLock({ spk: scriptPubkey, asset: s.terms.asset, atoms: BigInt(s.terms.atoms), refused });
