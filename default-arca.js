@@ -72,6 +72,9 @@ export const DEFAULT_WORDS = Object.freeze({
   // Receive's one card: the QR code, this one line, and Copy; the rest behind More options.
   receiveLine: 'Scan or share to get paid in BTC or any asset.',
   copy: 'Copy',
+  // More options: the code's address by itself, the same on both chains.
+  bareAddress: 'Or copy the address here. It takes BTC and any Sequentia asset.',
+  copyAddress: 'Copy address',
   moreOptions: 'More options',
   fewerOptions: 'Fewer options',
   // A payment coming in while Receive is open (receive-watch.js); once it counts, faucetReceived's
