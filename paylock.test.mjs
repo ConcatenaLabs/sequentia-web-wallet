@@ -19,7 +19,7 @@ const want = { asset: ASSET, atoms: 1000n, sats: 50000n, buyer: TERMS.buyer };
 function world(over = {}){
   const did = [], w = { did, tip: 100, saved: [], payable: { payable: true, lock_anchor: 100, anchor_hash: 'h100' }, claimed: false, paid: false,
     reply: { type: 'pay_lock_terms', pay_lock: { terms: TERMS } }, wallet: 'w1', saveFails: false, ...over };
-  w.session = { sent: [], failed: [], send: async (m) => { w.session.sent.push(m); did.push('send ' + m.type); }, close(){},
+  w.session = { maker: '02ab', sent: [], failed: [], send: async (m) => { w.session.sent.push(m); did.push('send ' + m.type); }, close(){},
     fail: async (c) => { w.session.failed.push(c); },
     recv: async (types) => { if ([].concat(types).includes('pay_lock_locked')) return { type: 'pay_lock_locked', pay_lock: { txid: LOCK } }; if (w.reply instanceof Error) throw w.reply; return w.reply; } };
   w.ctx = {
@@ -32,6 +32,7 @@ function world(over = {}){
     btc: { ensure: async () => { if (w.poor) throw Object.assign(new Error('not enough'), { noFunds: true }); }, tipHeight: async () => w.tip, blockHash: async (h) => 'h' + h, newSpk: () => '00', feeRate: () => 1,
       txStatus: async (t) => (t === PAY ? { known: w.paid, confirmed: w.paid, height: 101, block_hash: 'x' } : { known: false, confirmed: false }),
       outspend: async () => (w.taken ? { known: true, spent: true, confirmed: true, txid: CANCEL } : { known: true, spent: false }),
+      setAside: async (o) => { w.set = o; if (w.none) throw new Error('nothing left'); did.push('set aside'); return { coins: [{ txid: '11', vout: 0, sig: 'mine' }], release: () => did.push('free') }; },
       build: async (o) => { did.push('sign payment'); w.built = o; return { hex: 'pay', txid: PAY, inputs: [{ txid: '11', vout: 0, value: 9n }], sats_fee: 100n, release: () => did.push('release'), signCancel: () => ({ hex: 'cancel', txid: CANCEL }) }; },
       broadcast: async (h) => { did.push('broadcast ' + h); if (h === 'pay') w.claimed = true; if (h === 'cancel') w.taken = true; } },
     seq: { txStatus: async () => ({ known: true, confirmed: true, anchor_height: 100 }), txHex: async () => 'rawlock', findLock: async () => [], genesis: async () => 'g',
@@ -92,6 +93,84 @@ test('BTC split into too many pieces (UTXOs) is refused before the seller is ask
   await side(coins(7, 10000n)).ensure(60000n);
   await assert.rejects(side(coins(9, 10000n)).ensure(75000n), (e) => e.noFunds && /too many pieces \(UTXOs\)/.test(e.message));
   await assert.rejects(side(coins(9, 10000n)).ensure(200000n), (e) => e.noFunds && /does not cover/.test(e.message));
+});
+
+const ASKS = { type: 'pay_lock_terms', pay_lock: { terms: TERMS, notice: true } };
+test('a seller that asks is told which UTXOs will pay before it locks, and those pay', async () => {
+  const w = world({ reply: ASKS });
+  assert.equal((await w.buy()).status, 'done');
+  assert.deepEqual(w.session.sent.find((m) => m.type === 'pay_lock_accept').pay_lock, { coins: [{ txid: '11', vout: 0, sig: 'mine' }] });
+  assert.ok(at(w, 'save agreed') < at(w, 'send pay_lock_accept'), 'written down before it is said');
+  assert.deepEqual([w.built.aside, w.set.sats], [[{ txid: '11', vout: 0 }], 50000n]);
+  // One that does not ask is told nothing.
+  const old = world(); await old.buy();
+  assert.deepEqual(old.session.sent.find((m) => m.type === 'pay_lock_accept').pay_lock, {});
+  const none = world({ reply: ASKS, none: true });
+  await assert.rejects(none.buy(), /nothing left/);
+  assert.deepEqual([none.saved, none.session.failed], [[], ['cancelled']]);
+});
+
+test('a seller\'s refusal is said in words the user can act on, and spends nothing', async () => {
+  for (const [code, re] of [['utxo_busy', /set aside for another swap/], ['utxo_unpaid', /not paid in time/], ['utxo_unknown', /held for longer/], ['utxo_spent', /one confirmation/], ['lock_failed', /could not lock/]]){
+    const w = world({ reply: ASKS });
+    const recv = w.session.recv;
+    w.session.recv = async (types) => { if ([].concat(types).includes('pay_lock_locked')) throw new Error('peer failed the lift: ' + code + ' said the maker'); return recv(types); };
+    await assert.rejects(w.buy(), (e) => re.test(e.message) && /nothing was spent/i.test(e.message), code);
+    assert.equal(w.saved[0].status, 'cancelled');
+    assert.match(describe(w.saved[0]).text, code === 'lock_failed' ? /did not go through/ : re, 'the card says why');
+    assert.equal(at(w, 'sign payment'), -1);
+    const next = world({ reply: ASKS, saved: w.saved }); await next.buy();
+    assert.equal(next.set.busy.size, 0, 'no lock was made for it: the BTC is free');
+  }
+});
+
+test('UTXOs of an open purchase, or of one given up after the seller locked, are not offered again', async () => {
+  const w = world({ reply: ASKS, payable: { payable: false, reasons: ['no'] } });
+  const first = w.buy();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(w.saved[0].status, 'agreed');
+  const during = world({ reply: ASKS, saved: w.saved.map((r) => ({ ...r, id: 'other' })) });
+  during.engine = createPayLock({ ...during.ctx, exclusive: (_id, f) => f() }); await during.buy();   // another tab's lock is not this test's
+
+  assert.deepEqual([...during.set.busy], [['11:0', 0]]);
+  w.tip = 103; await assert.rejects(first, /was not made/);
+  const until = w.saved[0].aside_until;
+  assert.ok(Math.abs(until - Date.now() - (24 * 60 + 30) * 60000) < 60000, 'a day after the deadline');
+  const after = world({ reply: ASKS, saved: w.saved.map((r) => ({ ...r, id: 'other' })) }); await after.buy();
+  assert.deepEqual([...after.set.busy], [['11:0', until]]);
+  const later = world({ reply: ASKS, saved: w.saved.map((r) => ({ ...r, id: 'other', aside_until: Date.now() - 1 })) }); await later.buy();
+  assert.equal(later.set.busy.size, 0);
+});
+
+test('the UTXOs set aside are the wallet\'s largest free ones, each signed by its key', async () => {
+  const priv = new Uint8Array(32).fill(7), own = btc.p2wpkh(secp256k1.getPublicKey(priv, true), btc.TEST_NETWORK);
+  const utxo = (n, value, confirmed = true) => ({ txid: String(n).repeat(64), vout: 0, value, confirmed, script: own.script, address: own.address, priv });
+  const side = bitcoinSide('http://x', { gather: async () => [utxo(1, 40000n), utxo(2, 90000n), utxo(3, 60000n), utxo(4, 900000n, false)],
+    feeRate: () => 1, changeAddress: () => own.address }, btc.TEST_NETWORK);
+  // What SWK gives to sign: version 0, one input of a transaction that does not exist, no value.
+  const toSign = '0000000001' + 'ab'.repeat(32) + '00000000' + '00' + '00000000' + '01' + '0000000000000000' + '016a' + '00000000';
+  const ask = (o) => side.setAside({ notice: (txid) => ({ message: 'for ' + txid, tx: toSign }), signature: (m, script, hex) => {
+    const t = btc.RawTx.decode(Uint8Array.from(Buffer.from(hex, 'hex')));
+    assert.deepEqual([t.version, t.witnesses[0].length, t.outputs[0].amount, script], [0, 2, 0n, Buffer.from(own.script).toString('hex')]);
+    return m;
+  }, ...o });
+  const names = (r) => r.coins.map((c) => c.txid[0]).join('');
+  const one = await ask({ sats: 50000n });
+  assert.deepEqual([names(one), one.coins[0].sig], ['2', 'for ' + '2'.repeat(64)]);
+  const two = await ask({ sats: 50000n });
+  assert.equal(names(two), '3', 'the first is held until its record is written');
+  one.release(); two.release();
+  const busy = new Map([['2'.repeat(64) + ':0', 0]]);
+  assert.equal(names(await ask({ sats: 70000n, busy }).then((r) => (r.release(), r))), '31');
+  for (const f of [ask, (o) => side.ensure(o.sats, o.busy)]){
+    await assert.rejects(f({ sats: 150000n, busy }), (e) => e.noFunds && /still open/.test(e.message));
+    await assert.rejects(f({ sats: 150000n, busy: new Map([['2'.repeat(64) + ':0', Date.now() + 3600000]]) }), (e) => e.noFunds && /again until .*other BTC/.test(e.message));
+    await assert.rejects(f({ sats: 500000n, busy }), /does not cover|not enough/);
+  }
+  // The payment spends what was set aside, and other UTXOs only when that is gone.
+  const pays = async (o) => (await side.build({ address: own.address, sats: 30000n, lockTime: 100, ...o }).then((p) => (p.release(), p))).inputs.map((i) => i.txid[0]).join('');
+  assert.equal(await pays({ aside: [{ txid: '1'.repeat(64), vout: 0 }] }), '1');
+  assert.equal(await pays({ aside: [{ txid: '9'.repeat(64), vout: 0 }], busy }), '3');
 });
 
 test('the cancel is signed with the lock time SWK gave it', async () => {

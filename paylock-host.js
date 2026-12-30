@@ -74,11 +74,27 @@ export function feeEstimate(base, fetchFn){
 // one of more than seven of the wallet's coins.
 const MOST_COINS = 7;
 const tooMany = () => Object.assign(new Error('Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation.'), { noFunds: true });
+const nameOf = (u) => u.txid + ':' + u.vout;
+// `busy` maps the UTXOs set aside for this wallet's other purchases to when they are free again (ms), or
+// to 0 while the purchase is open.
+const setAside = (until) => Object.assign(new Error(until
+  ? 'You did not pay for an earlier swap in time, so sellers do not accept the same BTC again until ' + new Date(until).toLocaleString([], { weekday: 'long', hour: '2-digit', minute: '2-digit' }) + '. You can swap with other BTC.'
+  : 'Your BTC is set aside for a swap that is still open. Try again when it ends, or swap a smaller amount.'), { noFunds: true });
 export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
   const x = esplora(base, fetchFn);
   const held = new Set();             // coins of a payment signed and not yet sent
   const vbytes = (nin, spks) => Math.ceil(10.75 + 68 * nin + spks.reduce((s, k) => s + 9 + k.length, 0));
   const spkOf = (address) => btc.OutScript.encode(btc.Address(network).decode(address));
+  const big = (a, b) => (a.value < b.value ? 1 : a.value > b.value ? -1 : 0);
+  // The wallet's confirmed UTXOs a purchase may spend, the largest first.
+  const usable = async (busy = new Map()) => (await wallet.gather()).filter((u) => u.confirmed && !held.has(nameOf(u)) && !busy.has(nameOf(u))).sort(big);
+  // Why the usable ones do not pay for `sats`: other purchases hold the rest, or there is no more.
+  const short = async (sats, busy, otherwise) => {
+    const all = (await wallet.gather()).filter((u) => u.confirmed && busy && busy.has(nameOf(u)));
+    if (!all.length || all.concat(await usable(busy)).reduce((s, u) => s + u.value, 0n) < sats) return otherwise;
+    const times = all.map((u) => busy.get(nameOf(u)));
+    return setAside(times.includes(0) ? 0 : Math.max(...times));
+  };
   return {
     tipHeight: x.tipHeight, blockHash: x.blockHash, header: x.header, blockTxids: x.blockTxids, txHex: x.txHex, outspend: x.outspend,
     feeRate: async () => Math.max(1, Number(await wallet.feeRate()) || 1),
@@ -102,22 +118,53 @@ export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
       try { return await x.broadcast(hex); }
       catch (e){ if (already(e)) return btc.Transaction.fromRaw(bytesOf(hex), { allowUnknownOutputs: true, allowUnknownInputs: true }).id; throw e; }
     },
-    async ensure(sats){
-      const coins = (await wallet.gather()).filter((u) => u.confirmed && !held.has(u.txid + ':' + u.vout)).sort((a, b) => (a.value < b.value ? 1 : a.value > b.value ? -1 : 0));
+    async ensure(sats, busy){
+      const coins = await usable(busy);
       const rate = await this.feeRate(); let sum = 0n, n = 0;
       // One P2WSH output (43 vB) and the wallet's inputs: what the payment weighs without change.
       for (const u of coins){ sum += u.value; n++; if (sum >= sats + BigInt(Math.ceil((10.75 + 68 * n + 43) * rate))){ if (n > MOST_COINS) throw tooMany(); return; } }
-      throw Object.assign(new Error('Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.'), { noFunds: true });
+      throw await short(sats, busy, Object.assign(new Error('Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.'), { noFunds: true }));
+    },
+    // Picks the UTXOs that will pay `sats` and signs, with the key of each, that they are set aside for
+    // one lock. `notice(txid, vout, script)` is what to sign and `signature(message, script, signed)`
+    // reads the answer: a transaction that spends nothing real, so it can move no bitcoin. The UTXOs are
+    // held until release(), called once the swap's record names them.
+    async setAside({ sats, busy, notice, signature }){
+      const coins = await usable(busy), rate = await this.feeRate();
+      const need = (n, r) => sats + BigInt(Math.ceil((10.75 + 68 * n + 43 + 31) * r));
+      const sel = []; let sum = 0n;
+      // Half as much again for the fee, which may rise before the payment is signed.
+      for (const u of coins){ if (sel.length === MOST_COINS || (sel.length && sum >= need(sel.length, rate * 1.5))) break; sel.push(u); sum += u.value; }
+      if (sum < sats) throw await short(sats, busy, coins.length > MOST_COINS ? tooMany() : new Error('not enough confirmed BTC for the amount and the network fee'));
+      for (const u of sel) held.add(nameOf(u));
+      const release = () => { for (const u of sel) held.delete(nameOf(u)); };
+      try {
+        const signed = sel.map((u) => {
+          const script = hexOf(u.script), { message, tx } = notice(u.txid, u.vout, script);
+          const t = btc.Transaction.fromRaw(bytesOf(tx), { allowUnknownOutputs: true });
+          t.updateInput(0, { witnessUtxo: { script: u.script, amount: 0n } });
+          t.sign(u.priv); t.finalize();
+          return { txid: u.txid, vout: u.vout, sig: signature(message, script, t.hex) };
+        });
+        return { coins: signed, release };
+      } catch (e){ release(); throw e; }
     },
     // Builds and signs the buyer's payment and hands back what signs its cancel. The payment
     // signals replacement, so the cancel can take it back while it waits.
-    async build({ address, sats, lockTime }){
-      const coins = (await wallet.gather()).filter((u) => u.confirmed && !held.has(u.txid + ':' + u.vout))
-        .sort((a, b) => (a.value < b.value ? 1 : a.value > b.value ? -1 : 0));
+    // It spends the UTXOs set aside for it (`aside`), or others when they are gone or the fee outgrew them:
+    // the seller has locked by then.
+    async build({ address, sats, lockTime, aside, busy }){
       const rate = await this.feeRate(), to = spkOf(address), change = wallet.changeAddress(), changeSpk = spkOf(change);
       const fee = (n, withChange) => BigInt(Math.ceil(vbytes(n, withChange ? [to, changeSpk] : [to]) * rate));
-      const sel = []; let sum = 0n;
-      for (const u of coins){ sel.push(u); sum += u.value; if (sum >= sats + fee(sel.length, true)) break; }
+      const mine = new Set((aside || []).map(nameOf));
+      const free = await usable(busy), own = free.filter((u) => mine.has(nameOf(u)));
+      const choose = (coins) => {
+        const sel = []; let sum = 0n;
+        for (const u of coins){ sel.push(u); sum += u.value; if (sum >= sats + fee(sel.length, true)) break; }
+        return { sel, sum };
+      };
+      let { sel, sum } = choose(own);
+      if (sum < sats + fee(sel.length, false)) ({ sel, sum } = choose(free));
       if (sum < sats + fee(sel.length, false)) throw new Error('not enough confirmed BTC for the amount and the network fee');
       if (sel.length > MOST_COINS) throw tooMany();
       let left = sum - sats - fee(sel.length, true);

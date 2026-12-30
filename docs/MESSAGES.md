@@ -266,6 +266,8 @@ Red line under it (`swErr`), until the amount is edited:
 | “This amount is smaller than the offer accepts. Enter a larger one.” | Under the offer's minimum |
 | “The time to confirm ran out. Try again to get a fresh price.” | The review stayed open past two and a half minutes |
 | “Your confirmed BTC does not cover this amount and the network fee. Bitcoin you received a moment ago can be used after its first confirmation.” | Buying with BTC on the chain: checked before the seller is asked to lock anything |
+| “Your BTC is set aside for a swap that is still open. Try again when it ends, or swap a smaller amount.” | Same moment: the BTC that would pay is already promised to another seller, and one UTXO pays for one swap at a time |
+| “You did not pay for an earlier swap in time, so sellers do not accept the same BTC again until …. You can swap with other BTC.” | Same moment: a seller locked its asset for this BTC and was not paid, or the payment did not confirm in time. The day of rest is counted from that swap's deadline |
 | “Your BTC is split into too many pieces (UTXOs) for one swap. Swap a smaller amount, or send all your BTC to your own address to join them and swap after one confirmation.” | The same check: the payment would take more than seven UTXOs, and its proof would not fit the fee it was priced for |
 | “The service that keeps your asset safe did not answer, so the sale did not start. Try again in a minute.” | Selling: the wallet leaves its way back with that service before it locks anything |
 | “The seller could not set the asset aside just now. Try again in a minute.” | The maker's UTXOs were busy |
@@ -285,6 +287,7 @@ sequenceDiagram
   B->>S: Place order: Contacting the seller…
   S-->>B: Review, price held for 2:30
   Note over B: Confirm. From here the swap cannot be cancelled
+  B->>S: The BTC that will pay, set aside for this swap
   S->>S: Locks the asset
   B->>B: Checks the lock (about a minute). Keep the page open
   B->>S: Pays. The page can be closed
@@ -310,7 +313,7 @@ Cancel, a reload or a closed tab at this point commit nothing. A double click co
 
 | Message | Who | When and why | May the page be closed? |
 |---|---|---|---|
-| “Waiting for the seller to lock the asset” | Buyer | After Confirm | No |
+| “Waiting for the seller to lock the asset” | Buyer | After Confirm. The wallet has told the seller which BTC will pay, with a signature that moves nothing: no message, and nothing to approve | No |
 | “Looking for the seller's lock on the chain” | Buyer | The connection to the seller dropped: the wallet looks on the chain instead | No |
 | “Checking the seller's lock. This takes about a minute” | Buyer | The lock must be in a certified block before any payment | No |
 | “Preparing your payment: … Trying again” | Buyer | Something failed on the way (an explorer, coins still arriving); tried again while there is time | No |
@@ -333,6 +336,11 @@ Cancel, a reload or a closed tab at this point commit nothing. A double click co
 | “Swap complete: the asset is in your wallet” · “Swap complete: the bitcoin is in your wallet” | Done |
 | “Nobody paid: your asset is back in your wallet” | Nothing lost but the network fees |
 | “The swap did not go through. Nothing was paid” | The seller never locked, or the time ran out before paying |
+| “The seller sees this BTC set aside for another swap that is still open. Try again when that swap ends, or swap with other BTC. Nothing was spent.” | After Confirm, before the seller locks: the same BTC pays for a swap started elsewhere (another device, say) |
+| “An earlier swap with this BTC was not paid in time, so sellers do not accept it again for a day. You can swap with other BTC. Nothing was spent.” | Same moment: that swap was not started in this browser |
+| “Many swaps are going unpaid right now, and the seller could not tell where this BTC came from. Try again later, or swap with BTC you have held for longer. Nothing was spent.” | Same moment, and rare: the seller is being flooded, and this BTC moved many times in the last hours |
+| “The seller does not see this BTC as available. If you have just received or moved it, wait for one confirmation and try again. Nothing was spent.” | Same moment: the seller's Bitcoin node knows nothing of this BTC, or sees it spent |
+| “The maker could not lock the asset - nothing was spent.” | Same moment: anything else on the seller's side |
 | “The payment did not confirm in time, so your wallet took it back. Only the network fee was spent” | The payment was replaced by a return to this wallet |
 | “The payment confirmed after the deadline, so it did not buy the asset. Only the seller can return it” | Very rare: the return and the payment raced, and the payment won late. Report a problem |
 

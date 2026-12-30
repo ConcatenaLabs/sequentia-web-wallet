@@ -42,7 +42,7 @@ from test_framework.authproxy import JSONRPCException  # noqa: E402
 from test_framework.util import assert_equal, get_auth_cookie, rpc_port  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CASES = os.environ.get("PAYLOCK_WEB_CASES", "buy,closed,gone,resumed,alone,late,sell,refund,older,lost,lostpaid,lostback,noservice").split(",")
+CASES = os.environ.get("PAYLOCK_WEB_CASES", "buy,closed,gone,resumed,alone,late,sell,refund,older,lost,lostpaid,lostback,noservice,aside,rested").split(",")
 MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
 
@@ -67,9 +67,9 @@ class PayLockWebWallet(PayLockSeqdex):
         self.procs.append(p)
         return p
 
-    def ask(self, cmd):
+    def ask(self, cmd, **kw):
         out = subprocess.run([os.environ["NODE"], os.path.join(HERE, "paylock-regtest-taker.mjs")], capture_output=True, text=True,
-                             env=dict(os.environ, PLT=json.dumps(self.params(cmd=cmd))), timeout=60)
+                             env=dict(os.environ, PLT=json.dumps(self.params(cmd=cmd, **kw))), timeout=60)
         assert out.returncode == 0, out.stderr[-1500:]
         return json.loads(out.stdout.strip().split("\n")[-1])
 
@@ -122,6 +122,50 @@ class PayLockWebWallet(PayLockSeqdex):
         self.ended(t, "done")
         self.wait_said(self.maker, "PAYMENT-LOCK SWAP SETTLED")
         self.bought(WHOLE // 4, SATS // 4)
+
+    def unpaid_lock(self):
+        """A purchase the seller locked for and nobody pays, by a browser that forgets it."""
+        self.start_maker("maker", "sell")
+        code, out = self.end(self.web("web", cmd="run", side="buy", offer=self.offer, atoms=WHOLE // 4, stopAt="locked"))
+        assert code == 0 and "PAGE CLOSED" in out, out[-2500:]
+        s = self.swap()
+        assert len(s["aside"]) == 1, s["aside"]
+        self.wait_until(lambda: self.mined(s["lock"]["txid"]), timeout=60)
+        os.remove(self.store())
+        return s
+
+    def refused(self, name, words):
+        code, out = self.end(self.web(name, cmd="run", side="buy", offer=self.offer, atoms=WHOLE // 4))
+        assert code == 1 and words in out, out[-2500:]
+        assert not self.btc().getrawmempool()
+        os.remove(self.store())
+
+    def case_aside(self):
+        self.unpaid_lock()
+        self.refused("same", "set aside for another swap that is still open")
+        # Another maker, with its own key and records, hears of it from the relay.
+        self.start_maker("maker2", "sell", True, "-maker-priv", "22" * 32, "-xstate-dir", os.path.join(self.options.tmpdir, "maker2-state"))
+        self.refused("other", "set aside for another swap that is still open")
+        for to in (1, 2):       # the same bitcoin at new addresses of the wallet
+            self.ask("move", to=to)
+            self.advance(1)
+        self.refused("moved", "set aside for another swap that is still open")
+        # Bitcoin that arrived after the lock and has nothing to do with it.
+        spk = self.ask("spk")
+        self.miner.sendtoaddress(self.btc().decodescript(spk["btc"])["address"], 3)
+        self.advance(1)
+        before = self.ask("balance")
+        t = self.web("fresh", cmd="run", side="buy", offer=self.offer, atoms=WHOLE // 4)
+        self.paid()
+        self.advance(1)
+        self.ended(t, "done")
+        assert self.ask("balance")["seq"][self.gold] > before["seq"][self.gold]
+
+    def case_rested(self):
+        s = self.unpaid_lock()
+        self.advance(s["terms"]["deadline"] - self.btc().getblockcount())
+        self.wait_said(self.maker, "refunded in", timeout=480)
+        self.refused("again", "not paid in time, so sellers do not accept it again for a day")
 
     def case_closed(self):
         self.start_maker("maker", "sell")
