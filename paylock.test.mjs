@@ -3,6 +3,7 @@
 // real nodes in tooling/paylock_webwallet.py.
 //
 // Run: node --test paylock.test.mjs
+import { btc, secp256k1 } from './btc.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HDKey } from './btc.js';
@@ -23,7 +24,7 @@ function world(over = {}){
     recv: async (types) => { if ([].concat(types).includes('pay_lock_locked')) return { type: 'pay_lock_locked', pay_lock: { txid: LOCK } }; if (w.reply instanceof Error) throw w.reply; return w.reply; } };
   w.ctx = {
     wasm: { payLockScripts: () => ({ scriptPubkey: 'spk', receiveAddress: 'addr', receiveScriptPubkey: 'rspk' }), payLockCheck: () => w.ownReasons || [],
-      payLockCheckPayment: () => {}, payLockTopFee: () => 20n, payLockCancel: () => 'unsigned', payLockComplete: () => 'complete',
+      payLockCheckPayment: () => {}, payLockTopFee: () => 20n, payLockCancel: (...a) => { w.cancelArgs = a; return 'unsigned'; }, payLockComplete: () => 'complete',
       Transaction: class { constructor(h){ this.h = h; } txid(){ return { toString: () => (this.h === 'rawlock' ? LOCK : CLAIM) }; } } },
     signer: () => ({ payLockKeys: () => ({ buyer: TERMS.buyer, seller: 'S', receiveKey: 'R' }), payLockSignClaim: () => { did.push('sign claim'); return 'claim'; } }),
     btcNetwork: 'testnet', services: [{ url: 'http://svc' }], pollMs: 1, sleep: () => new Promise((r) => setTimeout(r, 1)), walletId: () => w.wallet,
@@ -73,7 +74,8 @@ test('a purchase: the lock is checked twice before the payment is written down, 
   assert.equal(w.did.filter((d) => d === 'post /check-lock').length, 2);
   assert.ok(at(w, 'save paying') > at(w, 'sign payment') && at(w, 'save paying') < at(w, 'post /jobs') && at(w, 'save paying') < at(w, 'broadcast pay'));
   assert.equal(w.posted.payment_hex, 'pay');
-  assert.ok(!('cancel' in w.posted) && !('cancels' in w.posted), 'the cancel stays in the wallet');
+  assert.equal(w.posted.cancel, 'cancel', 'a service takes the payment back if it does not confirm, this page closed or not');
+  assert.equal(w.cancelArgs[4], TERMS.deadline, 'locked by the deadline: nobody can use it sooner');
   assert.ok(w.session.sent.every((m) => !JSON.stringify(m).includes('"pay"')), 'the maker is never handed the payment');
 });
 
@@ -90,6 +92,18 @@ test('BTC split into too many pieces (UTXOs) is refused before the seller is ask
   await side(coins(7, 10000n)).ensure(60000n);
   await assert.rejects(side(coins(9, 10000n)).ensure(75000n), (e) => e.noFunds && /too many pieces \(UTXOs\)/.test(e.message));
   await assert.rejects(side(coins(9, 10000n)).ensure(200000n), (e) => e.noFunds && /does not cover/.test(e.message));
+});
+
+test('the cancel is signed with the lock time SWK gave it', async () => {
+  const priv = new Uint8Array(32).fill(7), own = btc.p2wpkh(secp256k1.getPublicKey(priv, true), btc.TEST_NETWORK);
+  const side = bitcoinSide('http://x', { gather: async () => [{ txid: '1'.repeat(64), vout: 0, value: 100000n, confirmed: true, script: own.script, address: own.address, priv }],
+    feeRate: () => 1, changeAddress: () => own.address }, btc.TEST_NETWORK);
+  const p = await side.build({ address: own.address, sats: 50000n, lockTime: 100 });
+  const unsigned = new btc.Transaction({ lockTime: 104 });
+  unsigned.addInput({ txid: '1'.repeat(64), index: 0, sequence: 0xfffffffd }); unsigned.addOutput({ script: own.script, amount: 99000n });
+  const back = btc.RawTx.decode(Uint8Array.from(Buffer.from(p.signCancel(Buffer.from(unsigned.unsignedTx).toString('hex')).hex, 'hex')));
+  assert.equal(btc.RawTx.decode(Uint8Array.from(Buffer.from(p.hex, 'hex'))).lockTime, 100);
+  assert.deepEqual([back.lockTime, back.inputs[0].sequence, back.outputs[0].amount], [104, 0xfffffffd, 99000n]);
 });
 
 test('a user who says no commits nothing', async () => {

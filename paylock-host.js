@@ -141,9 +141,10 @@ export function bitcoinSide(base, wallet, network = btc.TEST_NETWORK, fetchFn){
         release: () => { for (const n of names) held.delete(n); },
         // SWK sets the cancel's outputs and fee; the inputs are the payment's own.
         signCancel: (unsigned) => {
-          const outs = btc.RawTx.decode(bytesOf(unsigned)).outputs;
-          const c = add(new btc.Transaction({ allowUnknownOutputs: true }));
-          for (const o of outs) c.addOutput({ script: o.script, amount: o.amount });
+          // Its lock time is SWK's too: Bitcoin takes it from nobody before the deadline is near.
+          const { outputs, lockTime: from } = btc.RawTx.decode(bytesOf(unsigned));
+          const c = add(new btc.Transaction({ lockTime: from, allowUnknownOutputs: true }));
+          for (const o of outputs) c.addOutput({ script: o.script, amount: o.amount });
           sign(c);
           return { hex: c.hex, txid: c.id };
         } };

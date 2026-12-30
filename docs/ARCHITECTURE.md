@@ -207,10 +207,11 @@ offer can be taken, and several trades run at once.
   (`POST /check-lock`: the certified child, the live chain, the lock's ancestry) and the page's own
   (the lock's script, asset and amount rebuilt from the terms, its anchor on the page's Bitcoin
   explorer). Then the page signs the claim, the payment and the payment's cancel, writes them down,
-  and hands the claim and the payment to the services, which complete the claim. While open the page
-  also completes it by itself, from the explorer's data. The cancel never leaves the page: a service
-  whose operator also sells could use it when the price moves. The page sends it two blocks before
-  `D` if the payment has not confirmed.
+  and hands them to the services, which complete the claim. While open the page also completes it by
+  itself, from the explorer's data. If the payment has not confirmed two blocks before `D`, the page
+  or a service sends the cancel, so the bitcoin comes back with the page closed too. The cancel's lock
+  time is that height: Bitcoin takes it from nobody before, so a service whose operator also sells
+  cannot use it when the price moves.
 - **Selling.** The page locks the asset with coins a buyer accepts (`POST /check-funding`), moves
   each payment to an ordinary address of its own once it confirms (the receiving script takes a
   sequence of 1, so ordinary sends cannot spend it), and sends the refund when it is due.

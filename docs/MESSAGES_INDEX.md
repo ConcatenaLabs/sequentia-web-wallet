@@ -1368,7 +1368,7 @@ the page may show other words for it, and keeps this under "Technical details".
 | Working on your Lightning channel ( | text |
 | Working on your Lightning channel (… | text |
 | Working on your Lightning channel (…)… | text |
-| You are buying with BTC right now. Wait for the swap to finish: if the payment is slow to confirm, only this browser can take it back. | text |
+| You are buying with BTC right now. Wait until its payment is sent: from then on the swap goes on without this browser, and what you bought, or your BTC, comes to this same phrase. | text |
 | You buy 100 USDX of room to receive, for 6 months | text |
 | You can already receive this much | text |
 | You can already receive this much … | text |
