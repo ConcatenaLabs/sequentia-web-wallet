@@ -34,6 +34,7 @@ import { relayBook, relayFills, lwkFrom } from './user-mode-stack.mjs'
 import { clnRpc, clnBitcoinWallet } from './cln-rpc.mjs'
 import { nodeOnchain } from './user-mode-onchain-node.mjs'
 import { createUpkeep, createUpkeepRunner } from './wallet-upkeep.mjs'
+import { HELD_COINS, liveBalanceOf, hasActiveCoins } from './held-coins.mjs'
 
 const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : null }
 const dir = arg('--dir'), port = Number(arg('--port')), cfg = JSON.parse(readFileSync(arg('--config'), 'utf8'))
@@ -83,17 +84,9 @@ const engine = createEngine({
 })
 const btc = cfg.btc_rpc ? clnBitcoinWallet(clnRpc(cfg.btc_rpc)) : null
 
-// Live atoms per asset, and how many coins are still moving (not live, not spent): a balance is
-// read for the drill's check only when none is.
-function liveBalance () {
-  const live = {}
-  let moving = 0
-  for (const c of w.command('coins') || []) {
-    if (c.state === 'live') live[c.asset] = String(BigInt(live[c.asset] || 0) + BigInt(c.value))
-    else if (!/^(spent|exited|given_up|swept|returned)$/.test(c.state)) moving++
-  }
-  return { live, moving }
-}
+// The coins it holds now, for its balance and the upkeep's idle check. A balance is read for the
+// drill's check only when none of them is moving.
+const heldCoins = () => w.command('coins', HELD_COINS)
 
 let busy = Promise.resolve()
 let serialDepth = 0
@@ -105,22 +98,18 @@ const serial = (f) => {
   return p
 }
 
-function hasActiveCoins () {
-  const coins = w.command('coins') || []
-  return coins.some((c) => c && (c.state === 'offered' || c.state === 'sending'))
-}
-
 // The upkeep (wallet-upkeep.mjs), between trades, unless CONFIG turns it off.
 // Guarded so a slow sync/refresh never piles up redundant ticks in `serial`.
 // Periodic idle compaction runs only when no HTTP request is in flight/queued
-// (after yielding a macrotask) and no coin is currently offered or sending.
+// (after yielding a macrotask) and no coin is currently offered or sending. The check answers at
+// once, not by a promise: the upkeep takes its answer as it is, and a promise would read as idle.
 const upkeep = createUpkeep({
   command: (name, args) => w.command(name, args),
   log,
   compactIntervalMs: cfg.compact_interval_ms,
   compactVacuum: cfg.compact_vacuum,
   compactRetainSeconds: cfg.compact_retain_seconds,
-  isIdle: () => serialDepth <= 1 && inFlightHttp === 0 && !hasActiveCoins(),
+  isIdle: () => serialDepth <= 1 && inFlightHttp === 0 && !hasActiveCoins(heldCoins()),
 })
 const upkeepOn = cfg.upkeep !== false
 const triggerUpkeep = createUpkeepRunner({ tick: upkeep.tick, serial })
@@ -139,7 +128,7 @@ createServer(async (req, res) => {
     if (p === '/onchain-address') return send(res, onchain ? 200 : 404, onchain ? { address: onchain.address() } : { error: 'no on-chain coins in this wallet' })
     if (p === '/balance') {
       return send(res, 200, await serial(async () => {
-        const b = liveBalance()
+        const b = liveBalanceOf(heldCoins())
         // BTC is what the wallet's Bitcoin Lightning channels can send, read as the leaves are.
         if (btc) b.live.BTC = String(await btc.balance())
         // Its on-chain coins count with its leaves; a transaction not yet in a block is moving.
