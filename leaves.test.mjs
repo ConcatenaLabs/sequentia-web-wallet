@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { waitedWords, issuerAssets, bondRefusal, holdingRefusal, BOND_WORDS, DECLINED_WORDS, UPDATE_WORDS, supervisedAssets, frozenAtoms, frozenSentence, plainRefusal, servedPairs, careDue, careSummary, careArgs, heldAssets, channelHoldMs, CHANNEL_HOLD_AFTER_MS, CHANNEL_HOLD_BTC_MS, channelArrivals, payableChannels, codeNamesChannels, CHANNEL_FAST_FOR_MS, releaseDone, plannedCoins, mountLeaves, CARE_EVERY_MS, JOINED_KEY, syncDecision, leafBalances, receiveAssets, faucetAssets, faucetRequestBody, railRows, heldCoins, inFlight, nextAskMs, when, exitSteps, LeafClient, LeafError,
+import { waitedWords, channelSides, issuerAssets, bondRefusal, holdingRefusal, BOND_WORDS, DECLINED_WORDS, UPDATE_WORDS, supervisedAssets, frozenAtoms, frozenSentence, plainRefusal, servedPairs, careDue, careSummary, careArgs, heldAssets, channelHoldMs, CHANNEL_HOLD_AFTER_MS, CHANNEL_HOLD_BTC_MS, channelArrivals, payableChannels, codeNamesChannels, CHANNEL_FAST_FOR_MS, releaseDone, plannedCoins, mountLeaves, CARE_EVERY_MS, JOINED_KEY, syncDecision, leafBalances, receiveAssets, faucetAssets, faucetRequestBody, railRows, heldCoins, inFlight, nextAskMs, when, exitSteps, LeafClient, LeafError,
   devModeOn, walletMode, setWalletMode, joinedOperator, MODE_KEY, LEGACY_DEV_MODE_KEY, MODE_WORDS } from './leaves.js'
 
 const X = '75'.repeat(32)
@@ -734,6 +734,49 @@ test('with the operator gone, developer mode still lists every leaf with its exi
   assert.ok(findId(root, 'leafSync'), 'the sync panel draws an answer whose lists came as errors')
   assert.match(findId(root, 'leafSync').innerText, /participations: the server is unreachable/)
   assert.ok(!logs.some((l) => /panel:/.test(l)), logs.join('\n'))
+  api.stop()
+})
+
+test('a channel leaf is listed with the wallet\'s side as its amount, the operator\'s named apart', async () => {
+  assert.equal(channelSides({ leaf_id: 'a1', template: 'vtxo-2', value: '10' }, []), null, 'a plain leaf is no channel')
+  assert.deepEqual(channelSides({ leaf_id: 'ch1', template: 'channel-1', value: '100050000000' }, { error: 'x' }), { yours: null, operator: null })
+  assert.deepEqual(channelSides({ leaf_id: 'ch1', template: 'channel-1', value: '100050000000' }, [{ leaf_id: 'ch1', balance: '50000000' }]), { yours: null, operator: null })
+  assert.deepEqual(channelSides({ leaf_id: 'ch1', template: 'channel-1' }, [{ leaf_id: 'ch1', balance: '50000000', operator_side: '100000000000' }]),
+    { yours: 50000000n, operator: 100000000000n })
+  const store = memStore()
+  store.setItem(JOINED_KEY + '.t', '1')
+  setWalletMode(store, 't', 'developer')
+  const coins = [{ leaf_id: 'ch1', state: 'live', kind: 'batch', asset: X, value: '100050000000', template: 'channel-1' },
+    { leaf_id: 'ch0', state: 'spent', kind: 'batch', asset: X, value: '100020000000', template: 'channel-1' },
+    { leaf_id: 'a1', state: 'live', kind: 'batch', asset: X, value: '7', template: 'vtxo-2' }]
+  const w = fakeWorker((m) => {
+    if (m.op === 'exists') return { id: m.id, ok: true, value: true }
+    if (m.op === 'open') return { id: m.id, ok: true, value: {} }
+    const c = m.args.command
+    const result = c === 'info' ? { operator: 'k' } : c === 'sync' ? { schedule: { now: 1 } } : c === 'coins' ? coins
+      : c === 'schedule' ? { now: 1, due: false, next_sync_at: null, receive_requests: [] }
+      : c === 'balance' ? { arca: { [X]: { live: '50000007' } } }
+      : c === 'channels' ? [{ leaf_id: 'ch1', asset: X, value: '100050000000', balance: '50000000', operator_side: '100000000000', coin_state: 'live', final: true }]
+      : c === 'care' ? { claims: [], planned: [], cancelled: [] } : []
+    return { id: m.id, ok: true, value: { result, start: {} } }
+  })
+  const root = fakeNode('div')
+  const api = mountLeaves({ makeWorker: () => w, store, walletTag: () => 't', mnemonic: () => 'abandon', el: fakeNode, now: () => 1_000_000,
+    assetMeta: () => ({ ticker: 'USDX', precision: 8 }), fmtAtoms: (a, p) => (Number(a) / 10 ** p).toString(), btcOnchain: () => 0n, lnFor: () => 0n, tickMs: 3_600_000 }, root, null)
+  await api.start()
+  api.render()
+  const list = findId(root, 'leafCoins')
+  assert.ok(list, 'the leaves are listed')
+  const card = (id) => list.children.find((n) => n.dataset && n.dataset.leaf === id) ||
+    list.children.flatMap((n) => n.children || []).find((n) => n.dataset && n.dataset.leaf === id)
+  const ch = card('ch1')
+  assert.ok(ch, 'the channel leaf is listed')
+  assert.equal(ch.dataset.channel, 'true')
+  assert.match(ch.innerText, /0\.5 USDX \(50000000 atoms\)/, 'its amount is the wallet\'s side')
+  assert.match(ch.innerText, /0\.5 USDX yours, 1000 USDX the operator's/)
+  assert.ok(!/^1000\.5 USDX/m.test(ch.innerText), 'the operator\'s side is not shown as the wallet\'s')
+  assert.match(card('ch0').innerText, /the wallet's side is not read/, 'a channel leaf no longer held says its side is not known')
+  assert.equal(card('a1').dataset.channel, undefined, 'a plain leaf names no channel')
   api.stop()
 })
 
