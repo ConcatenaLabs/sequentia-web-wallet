@@ -4,6 +4,7 @@
 export class Receive {
   constructor (before, rise) {
     this.low = before.counted + before.arriving
+    this.prevCounted = before.counted
     this.rise = rise
     this.arriving = this.counted = this.figure = null
   }
@@ -11,8 +12,13 @@ export class Receive {
   observe ({ counted, arriving }, at = Date.now()) {
     if (this.counted != null) return
     const total = counted + arriving
-    this.low = Math.min(this.low, total)
-    if (total - this.low < this.rise) return
+    if (this.arriving == null) {
+      this.low = Math.min(this.low, total)
+    } else if (counted < this.prevCounted) {
+      this.low -= this.prevCounted - counted
+    }
+    this.prevCounted = counted
+    if (this.arriving == null && total - this.low < this.rise) return
     this.arriving ??= at
     if (counted - this.low >= this.rise) {
       this.counted = at
@@ -35,8 +41,10 @@ export class Receive {
       const result = await sending
       const start = clickedAt ?? result.clickedAt
       for (const { balance, at } of samples) {
-        if (at < start) this.low = balance.counted + balance.arriving
-        else if (start != null) this.observe(balance, at)
+        if (at < start) {
+          this.low = balance.counted + balance.arriving
+          this.prevCounted = balance.counted
+        } else if (start != null) this.observe(balance, at)
       }
       return result
     } finally { clearInterval(timer) }

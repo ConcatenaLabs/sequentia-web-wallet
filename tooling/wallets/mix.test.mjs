@@ -66,6 +66,27 @@ test('a receive meets its bound at first sighting and still records the later ro
   assert.equal(summary.all.kinds.receive.median, 43)
 })
 
+test('a debit while a payment is arriving keeps its first sighting and lets it settle', () => {
+  for (const [after, final] of [[9.7, 10.7], [4, 5]]) {
+    const r = new Receive({ counted: 10, arriving: 0 }, 1 - 1e-9)
+    r.observe({ counted: 10, arriving: 1 }, 1000)
+    r.observe({ counted: after, arriving: 1 }, 2000)
+    assert.equal(r.outcome, 'pending')
+    r.observe({ counted: final, arriving: 0 }, 3000)
+    assert.equal(r.timing(0, 60).arriving_at, new Date(1000).toISOString())
+    assert.equal(r.counted, 3000)
+    assert.equal(r.outcome, 'settled')
+  }
+})
+
+test('a payment that vanishes from arriving without a credit stays pending', () => {
+  const r = new Receive({ counted: 10, arriving: 0 }, 1)
+  r.observe({ counted: 10, arriving: 1 }, 1000)
+  r.observe({ counted: 10, arriving: 0 }, 2000)
+  assert.equal(r.counted, null)
+  assert.equal(r.outcome, 'pending')
+})
+
 test('an old arrival settling adds nothing and a direct credit after a debit sets both times', () => {
   const r = new Receive({ counted: 4, arriving: 1 }, 1)
   r.observe({ counted: 5, arriving: 0 }, 1000)
@@ -93,6 +114,21 @@ test('the receiver can show a payment before Sent, and pre-click changes are exc
   await watching
   assert.equal(r.arriving, 2000)
   assert.equal(r.counted, null)
+})
+
+test('a pre-click debit resets the previous counted balance', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'] })
+  const r = new Receive({ counted: 10, arriving: 0 }, 1)
+  const { promise, resolve } = Promise.withResolvers()
+  const watching = r.duringSend(promise, async () => ({ counted: 4, arriving: 0 }))
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  resolve({ clickedAt: 1500 })
+  await watching
+  assert.equal(r.prevCounted, 4)
+  r.observe({ counted: 4, arriving: 1 }, 2000)
+  assert.equal(r.low, 4)
+  assert.equal(r.outcome, 'pending')
 })
 
 test('each stated time is the bound its operation is held to', () => {
@@ -141,6 +177,18 @@ test('the verdict counts within the stated time and leaves out what the drive co
   assert.equal(s.all.pctAsked, 25)
   assert.equal(s.driveErrors, 1)
   assert.equal(s.wallets.mobile.n, 1)
+})
+
+test('a pending receive is a cause and its late arrival adds no operation', () => {
+  const s = summarize([
+    { op: 'receive', outcome: 'pending', within: true, said: 'showed it arriving but never counted it' },
+    { op: 'arrival', outcome: 'settled', drive_skip: true }
+  ])
+  assert.equal(s.all.n, 1)
+  assert.equal(s.all.ended, 0)
+  assert.deepEqual(Object.keys(s.all.kinds), ['receive'])
+  assert.equal(s.all.kinds.receive.n, 1)
+  assert.deepEqual(s.causes, [['pending receive: showed it arriving but never counted it', 1]])
 })
 
 test('memory: the available figure is read, and a start waits until there is enough', async () => {
