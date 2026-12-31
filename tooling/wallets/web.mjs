@@ -17,6 +17,17 @@ import { pickExpr } from '../picker-drive.mjs'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const CODE_RE = "/^(bitcoin:|[A-Za-z0-9-]+:[0-9a-f]{40,})/i"
 
+// Read both parts of the same row in one render. With nothing counted yet, the total
+// can just say "Arriving" and only the line under the ticker has an amount.
+export async function readBalance (page, tk) {
+  const [total, arriving] = await page.eval(`(()=>{
+    const r=[...document.querySelectorAll('.bt-row')].find(r=>r.querySelector('.tk')?.textContent.trim()===${JSON.stringify(tk)})
+    return [r?.querySelector('.bt-t')?.innerText || '', r?.querySelector('.bt-arriving')?.textContent || '']
+  })()`)
+  const amount = (text) => Number(text.replace(/,/g, '').match(/[0-9]+(\.[0-9]+)?/)?.[0] || 0)
+  return { counted: amount(total), arriving: amount(arriving) }
+}
+
 export class WebWallet {
   constructor (browser, { name, base, phrase }) { Object.assign(this, { browser, name, base, phrase, kind: 'web' }) }
 
@@ -77,12 +88,12 @@ export class WebWallet {
   }
 
   // `quiet`: read from the balance as drawn, without opening its tab (for a watch beside a step).
-  async figure (tk, { quiet = false } = {}) {
+  async balance (tk, { quiet = false } = {}) {
     if (!quiet) { await this.tab('balance'); await sleep(800) }
-    const t = await this.page.eval(`(()=>{ const r=[...document.querySelectorAll('.bt-row')].find(r=>r.querySelector('.tk')?.textContent.trim()===${JSON.stringify(tk)}); return r ? (r.querySelector('.bt-t')?.innerText||'') : '' })()`)
-    const m = String(t).replace(/,/g, '').match(/[0-9]+(\.[0-9]+)?/)
-    return m ? Number(m[0]) : 0
+    return readBalance(this.page, tk)
   }
+
+  async figure (tk, options) { return (await this.balance(tk, options)).counted }
 
   async send (to, tk, amount) {
     const p = this.page
