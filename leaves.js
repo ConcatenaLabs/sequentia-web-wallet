@@ -797,6 +797,17 @@ export function heldCoins (coins) { return (coins || []).filter((c) => HELD.has(
 // A list of the library's answer, or none: a part the library could not read comes as `{ error }`
 // in its list's place (a sync with the operator gone answers `participations` so), never a list.
 export function listOf (v) { return Array.isArray(v) ? v : [] }
+
+// A channel leaf (`channel-1`) holds a balance for the wallet and one for the operator: the
+// library's `coins` names the leaf's whole value, its `channels` the wallet's side (`balance`: its
+// latest balance and every credit not yet folded, what `balance` counts) and the operator's
+// (`operator_side`). Null for a coin that is no channel leaf; each side null for a channel leaf
+// `channels` does not list (no longer held, or not read yet).
+export function channelSides (coin, channels) {
+  if (!coin || coin.template !== 'channel-1') return null
+  const ch = listOf(channels).find((c) => c && c.leaf_id === coin.leaf_id && c.balance != null && c.operator_side != null)
+  return ch ? { yours: bigOf(ch.balance), operator: bigOf(ch.operator_side) } : { yours: null, operator: null }
+}
 // That part's refusal, in the library's words, or null.
 export function partError (v) {
   if (!v || Array.isArray(v) || typeof v !== 'object' || v.error == null) return null
@@ -3382,8 +3393,18 @@ export function mountLeaves (ctx, root, settingsRoot) {
     const head = el('div', 'arow-head')
     head.appendChild(el('span', 'tk', tick(co.asset)))
     head.appendChild(el('span', 'grow mono-inline', short(co.leaf_id)))
-    head.appendChild(el('span', 'amt', amt(co.asset, co.value)))
+    // A channel leaf shows the wallet's side as its amount, the operator's named apart.
+    const sides = channelSides(co, S.channels)
+    const mine = sides && sides.yours != null
+    head.appendChild(el('span', 'amt', mine ? amt(co.asset, sides.yours) : amt(co.asset, co.value)))
     d.appendChild(head)
+    if (sides) {
+      d.dataset.channel = 'true'
+      const of = (a) => `${ctx.fmtAtoms(a, prec(co.asset))} ${tick(co.asset)}`
+      d.appendChild(kv('Channel', mine
+        ? `${of(sides.yours)} yours, ${of(sides.operator)} the operator's (the leaf's whole value is ${amt(co.asset, co.value)})`
+        : `the leaf's whole value, the operator's side with it; the wallet's side is not read`))
+    }
     d.appendChild(kv('State', co.standing && co.standing !== co.state ? `${co.state} (${co.standing === 'spent_elsewhere' ? 'held aside' + (co.spent_elsewhere_until != null ? ', until ' + when(co.spent_elsewhere_until, s.now) : '') : co.standing})` : co.state))
     d.appendChild(kv('Kind', co.kind + (co.rests_on_board ? ', rests on a board' : '')))
     d.appendChild(kv('Expiry', when(co.expiry, s.now)))
