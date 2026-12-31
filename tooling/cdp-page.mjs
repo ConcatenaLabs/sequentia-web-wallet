@@ -28,11 +28,11 @@ const FAUCET_ORIGIN = process.env.FAUCET_ORIGIN || 'https://sequentiatestnet.com
 export class Page {
   // `ext`: an unpacked extension's directory, loaded in this browser (Ambra browser beside the
   // page, for drives that use both); without it extensions are off.
-  constructor (bin = chromium(), { profile, ext } = {}) {
+  constructor (bin = chromium(), { profile, ext, separateWindows = false } = {}) {
     if (!bin) throw new Error('no Chromium found: set CHROMIUM')
     this.dir = profile ? null : mkdtempSync(join(tmpdir(), 'wallet-drive-'))
     this.profile = profile || join(this.dir, 'profile')
-    this.bin = bin; this.ext = ext
+    this.bin = bin; this.ext = ext; this.separateWindows = separateWindows
     this.next = 1; this.pending = new Map(); this.errors = []; this.console = []
   }
 
@@ -63,6 +63,14 @@ export class Page {
   // Another tab of the same browser (the same profile, so the same origin's storage and
   // channels), driven like this one. -> a Page; its stop() closes only the tab.
   async tab (url) {
+    // The mix lane needs every wallet visible at once for its block watcher to run.
+    if (this.separateWindows) {
+      const { targetId } = await this.send('Target.createTarget', { url, newWindow: true })
+        .catch((e) => { throw new Error('Cannot open a separate wallet window: ' + e.message) })
+      const page = await this.target((t) => t.id === targetId)
+      page.targetId = targetId
+      return page
+    }
     const t = await (await fetch(`http://127.0.0.1:${this.port}/json/new?${encodeURI(url)}`, { method: 'PUT' })).json()
     const p = new Page(this.bin, { profile: this.profile })
     p.port = this.port; p.tabOf = this; p.targetId = t.id
@@ -70,7 +78,12 @@ export class Page {
     return p
   }
 
-  // A target of this browser that is not a page (an extension's service worker), driven like one:
+  async assertVisible (name) {
+    const state = await this.eval('document.visibilityState')
+    if (state !== 'visible') throw new Error(`${name}: document.visibilityState is ${state}, expected visible for block sync`)
+  }
+
+  // An existing target of this browser (including an extension's service worker), driven like a page:
   // eval, and the faucet token on its requests. `pick(target)` chooses it; waits up to `ms`.
   async target (pick, ms = 60000) {
     const until = Date.now() + ms

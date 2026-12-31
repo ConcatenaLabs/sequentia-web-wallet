@@ -1,9 +1,135 @@
 // The reliability run's plan, the time each operation is held to, and its verdict.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { runInNewContext } from 'node:vm'
+import { Page } from '../cdp-page.mjs'
+import { WebWallet } from './web.mjs'
+import { Receive } from './receive.mjs'
 import { availableMb, boundOf, memoryFor, plan, summarize, unfinished } from './mix.mjs'
 
 const W = [{ name: 'w', kind: 'web' }, { name: 'b', kind: 'browser' }, { name: 'm', kind: 'mobile' }]
+
+test('wallet windows attach by target id and a hidden page fails the visibility check', async () => {
+  const browser = new Page('unused', { profile: 'unused', separateWindows: true })
+  browser.send = async (method, params) => {
+    assert.equal(method, 'Target.createTarget')
+    assert.deepEqual(params, { url: 'about:blank', newWindow: true })
+    return { targetId: 'wallet' }
+  }
+  browser.target = async (pick) => {
+    assert.ok(!pick({ id: 'other' }) && pick({ id: 'wallet' }))
+    return new Page('unused', { profile: 'unused' })
+  }
+  const page = await browser.tab('about:blank')
+  assert.equal(page.targetId, 'wallet')
+  const document = { visibilityState: 'visible' }
+  page.eval = (expr) => runInNewContext(expr, { document })
+  await page.assertVisible('web')
+  document.visibilityState = 'hidden'
+  await assert.rejects(page.assertVisible('web'), /web.*visibilityState.*hidden/)
+  browser.send = async () => { throw new Error('unsupported') }
+  await assert.rejects(browser.tab('about:blank'), /separate wallet window.*unsupported/)
+})
+
+test('the web balance reads arriving under the matching ticker and keeps figure counted only', async () => {
+  const row = (ticker, total, arriving) => ({
+    querySelector: (sel) => ({ '.tk': { textContent: ticker }, '.bt-t': { innerText: total }, '.bt-arriving': arriving && { textContent: arriving } })[sel]
+  })
+  const rows = [row('GOLD', 'Total 1,234.5 GOLD'), row('USDX', 'Arriving', '1,000.25 USDX arriving, in about a minute')]
+  const document = { querySelectorAll: (sel) => sel === '.bt-row' ? rows : [] }
+  const w = new WebWallet(null, { name: 'w' })
+  w.page = { eval: (expr) => runInNewContext(expr, { document }) }
+  const quiet = { quiet: true }
+  assert.deepEqual(await w.balance('USDX', quiet), { counted: 0, arriving: 1000.25 })
+  assert.equal(await w.figure('USDX', quiet), 0)
+  assert.deepEqual(await w.balance('GOLD', quiet), { counted: 1234.5, arriving: 0 })
+  assert.deepEqual(await w.balance('EURX', quiet), { counted: 0, arriving: 0 })
+})
+
+test('a receive meets its bound at first sighting and still records the later round', () => {
+  const start = Date.parse('2026-11-18T06:27:22Z')
+  const r = new Receive({ counted: 5, arriving: 0 }, 1)
+  r.observe({ counted: 5, arriving: 1 }, start + 43000)
+  r.observe({ counted: 5, arriving: 1 }, start + 75000)
+  assert.equal(r.outcome, 'pending')
+  assert.equal(r.timing(start, 60).counted_seconds, null)
+  r.observe({ counted: 6, arriving: 0 }, start + 109000)
+  assert.equal(r.outcome, 'settled')
+  const timing = r.timing(start, 60)
+  assert.deepEqual(timing, {
+    arriving_at: '2026-11-18T06:28:05.000Z', arriving_seconds: 43,
+    counted_at: '2026-11-18T06:29:11.000Z', counted_seconds: 109,
+    seconds: 43, bound: 60, within: true
+  })
+  const summary = summarize([{ op: 'receive', outcome: r.outcome, ...timing }])
+  assert.equal(summary.all.within, 1)
+  assert.equal(summary.all.kinds.receive.median, 43)
+})
+
+test('a debit while a payment is arriving keeps its first sighting and lets it settle', () => {
+  for (const [after, final] of [[9.7, 10.7], [4, 5]]) {
+    const r = new Receive({ counted: 10, arriving: 0 }, 1 - 1e-9)
+    r.observe({ counted: 10, arriving: 1 }, 1000)
+    r.observe({ counted: after, arriving: 1 }, 2000)
+    assert.equal(r.outcome, 'pending')
+    r.observe({ counted: final, arriving: 0 }, 3000)
+    assert.equal(r.timing(0, 60).arriving_at, new Date(1000).toISOString())
+    assert.equal(r.counted, 3000)
+    assert.equal(r.outcome, 'settled')
+  }
+})
+
+test('a payment that vanishes from arriving without a credit stays pending', () => {
+  const r = new Receive({ counted: 10, arriving: 0 }, 1)
+  r.observe({ counted: 10, arriving: 1 }, 1000)
+  r.observe({ counted: 10, arriving: 0 }, 2000)
+  assert.equal(r.counted, null)
+  assert.equal(r.outcome, 'pending')
+})
+
+test('an old arrival settling adds nothing and a direct credit after a debit sets both times', () => {
+  const r = new Receive({ counted: 4, arriving: 1 }, 1)
+  r.observe({ counted: 5, arriving: 0 }, 1000)
+  r.observe({ counted: 2, arriving: 0.1 }, 2000)
+  r.observe({ counted: 2, arriving: 0 }, 3000)
+  assert.equal(r.timing(0, 60).arriving_at, null)
+  r.observe({ counted: 3, arriving: 0 }, 61000)
+  const timing = r.timing(0, 60)
+  assert.equal(timing.arriving_seconds, 61)
+  assert.equal(timing.counted_seconds, 61)
+  assert.equal(timing.within, false)
+  assert.equal(r.timing(0, null).within, null)
+})
+
+test('the receiver can show a payment before Sent, and pre-click changes are excluded', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'] })
+  const r = new Receive({ counted: 1, arriving: 0 }, 1)
+  const { promise, resolve } = Promise.withResolvers()
+  const watching = r.duringSend(promise, async () => ({ counted: 2, arriving: Date.now() >= 2000 ? 1 : 0 }))
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  resolve({ clickedAt: 1500 })
+  await watching
+  assert.equal(r.arriving, 2000)
+  assert.equal(r.counted, null)
+})
+
+test('a pre-click debit resets the previous counted balance', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'] })
+  const r = new Receive({ counted: 10, arriving: 0 }, 1)
+  const { promise, resolve } = Promise.withResolvers()
+  const watching = r.duringSend(promise, async () => ({ counted: 4, arriving: 0 }))
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  resolve({ clickedAt: 1500 })
+  await watching
+  assert.equal(r.prevCounted, 4)
+  r.observe({ counted: 4, arriving: 1 }, 2000)
+  assert.equal(r.low, 4)
+  assert.equal(r.outcome, 'pending')
+})
 
 test('each stated time is the bound its operation is held to', () => {
   assert.equal(boundOf('Send 1 USDX? It arrives in seconds.'), 60)
@@ -51,6 +177,18 @@ test('the verdict counts within the stated time and leaves out what the drive co
   assert.equal(s.all.pctAsked, 25)
   assert.equal(s.driveErrors, 1)
   assert.equal(s.wallets.mobile.n, 1)
+})
+
+test('a pending receive is a cause and its late arrival adds no operation', () => {
+  const s = summarize([
+    { op: 'receive', outcome: 'pending', within: true, said: 'showed it arriving but never counted it' },
+    { op: 'arrival', outcome: 'settled', drive_skip: true }
+  ])
+  assert.equal(s.all.n, 1)
+  assert.equal(s.all.ended, 0)
+  assert.deepEqual(Object.keys(s.all.kinds), ['receive'])
+  assert.equal(s.all.kinds.receive.n, 1)
+  assert.deepEqual(s.causes, [['pending receive: showed it arriving but never counted it', 1]])
 })
 
 test('memory: the available figure is read, and a start waits until there is enough', async () => {

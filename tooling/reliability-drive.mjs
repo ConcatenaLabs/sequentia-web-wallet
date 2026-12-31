@@ -8,7 +8,8 @@
 //   lane `pay`    A pays B, then B pays A back, in --asset: each payment is two operations, the
 //                 payer's (Send, its review and "Sent") and the receiver's (the balance showing
 //                 it). The review says when it arrives ("in seconds", "in a few minutes"): seconds
-//                 are held to 60 s from the click to the receiver's figure, minutes to 10 min.
+//                 are held to 60 s from the click to first sighting, minutes to 10 min. The receive
+//                 records both arriving and counted times, as in the mix lane.
 //   lane `trade`  A trades --trade of --asset for --get in the Trade tab, then sells what it got
 //                 back: each trade one operation, from Trade to Received, Settled or Returned. A
 //                 trade states no time; after 10 minutes it tells its user that settling "is
@@ -58,6 +59,8 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { Page, chromium } from './cdp-page.mjs'
 import { pickExpr } from './picker-drive.mjs'
+import { readBalance } from './wallets/web.mjs'
+import { Receive } from './wallets/receive.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (n, d) => { const i = argv.indexOf(n); if (i < 0) return d; const v = argv[i + 1]; argv.splice(i, 2); return v }
@@ -99,16 +102,11 @@ async function open (who) {
   await page.waitFor("document.querySelector('#app') && getComputedStyle(document.querySelector('#app')).display !== 'none'", 300000)
   await tab(page, 'receive')
   await page.waitFor("(()=>{ const a=document.querySelector('#addr'); return a && a.classList.contains('recv-code') })()", 300000)
+  await page.assertVisible(who)
   return page
 }
 const click = (page, sel) => page.eval(`(()=>{ const b=document.querySelector(${JSON.stringify(sel)}); if(!b) throw new Error('no ${sel}'); b.click(); return true })()`)
 const tab = (page, t) => click(page, `#tabs button[data-tab="${t}"]`)
-// The asset's figure in the balance, as a number (its text without separators).
-const figure = async (page, tk) => {
-  const t = await page.eval(`(()=>{ const r=[...document.querySelectorAll('.bt-row')].find(r=>r.querySelector('.tk')?.textContent.trim()===${JSON.stringify(tk)}); return r ? (r.querySelector('.bt-t')?.innerText||'') : '' })()`)
-  const m = String(t).replace(/,/g, '').match(/[0-9]+(\.[0-9]+)?/)
-  return m ? Number(m[0]) : 0
-}
 
 async function pay (n, from, to, fromName, toName) {
   const t0 = Date.now()
@@ -117,7 +115,6 @@ async function pay (n, from, to, fromName, toName) {
   await click(to, '#btnNewAddr')
   const code = await to.waitFor(`(()=>{ const t=document.querySelector('#addr').textContent; return /^(bitcoin:|[A-Za-z0-9-]+:[0-9a-f]{40,})/i.test(t) && t!==${JSON.stringify(old)} ? t : false })()`, 300000)
   await tab(to, 'balance'); await sleep(1500)
-  const before = await figure(to, ASSET)
   await tab(from, 'send')
   await from.waitFor(`[...document.querySelectorAll('#recipients .rec .rasset option')].some(o=>o.textContent.trim().split(/\\s/)[0]===${JSON.stringify(ASSET)})`, 180000)
   await from.eval(`(()=>{ const r=document.querySelector('#recipients .rec'); r.querySelector('.raddr').value=${JSON.stringify(code)}; r.querySelector('.raddr').dispatchEvent(new Event('input'));
@@ -131,9 +128,13 @@ async function pay (n, from, to, fromName, toName) {
     return
   }
   const bound = /in seconds/i.test(review) ? 60 : /few minutes/i.test(review) ? 600 : null
+  const read = () => readBalance(to, ASSET)
+  const before = await read()
+  const receive = new Receive(before, Number(PAY) - 1e-9)
   const tClick = Date.now()
   await from.eval("document.querySelector('.modal button.primary').click()")
-  const status = await from.waitFor("(()=>{ const st=document.querySelector('.modal .status'); const t=st?st.textContent:''; return t && !/Sending/.test(t) ? t : false })()", 1800000).catch(() => 'no answer in 30 min')
+  const sending = from.waitFor("(()=>{ const st=document.querySelector('.modal .status'); const t=st?st.textContent:''; return t && !/Sending/.test(t) ? t : false })()", 1800000).catch(() => 'no answer in 30 min')
+  const status = await receive.duringSend(sending, read, tClick)
   const sentS = (Date.now() - tClick) / 1000
   await from.eval("(()=>{ const m=document.querySelector('.modal'); const c=m && [...m.querySelectorAll('button')].find(b=>/close|done|ok/i.test(b.textContent)); if(c) c.click(); else if(m) m.remove(); return true })()").catch(() => {})
   if (!/^Sent/.test(status)) {
@@ -142,15 +143,14 @@ async function pay (n, from, to, fromName, toName) {
   }
   record({ n, op: 'payment', from: fromName, to: toName, outcome: 'settled', said: flat + ' → ' + status, seconds: sentS, bound, within: bound ? sentS <= bound : null })
   // The receiver's figure, up to an hour.
-  let seen = null
   const until = Date.now() + 3600000
-  while (Date.now() < until) {
-    const now = await figure(to, ASSET)
-    if (now >= before + Number(PAY) - 1e-6) { seen = now; break }
-    await sleep(2000)
+  while (receive.counted == null && Date.now() < until) {
+    receive.observe(await read())
+    if (receive.counted == null) await sleep(2000)
   }
-  const recvS = (Date.now() - tClick) / 1000
-  record({ n: n + 1, op: 'receive', from: fromName, to: toName, outcome: seen != null ? 'settled' : 'failed', said: seen != null ? `${toName} shows ${seen} ${ASSET} (was ${before})` : `${toName} never showed it in an hour (was ${before})`, seconds: recvS, bound, within: seen != null && bound ? recvS <= bound : (seen != null ? null : false) })
+  record({ n: n + 1, op: 'receive', from: fromName, to: toName, outcome: receive.outcome,
+    said: receive.counted != null ? `${toName} shows ${receive.figure} ${ASSET} (was ${before.counted})` : `${toName} ${receive.arriving != null ? 'showed it arriving but never counted it' : 'never showed it'} in an hour (was ${before.counted})`,
+    ...receive.timing(tClick, bound) })
 }
 
 async function trade (n, page, pay, get, amount) {
@@ -231,7 +231,7 @@ async function main () {
         if (!back) { await trade(n + 1, a, ASSET, GET, TRADE); back = true } else {
           // Sell back a part of what was bought: the figure of GET shown, a tenth of it at most.
           await tab(a, 'balance'); await sleep(1500)
-          const held = await figure(a, GET)
+          const held = (await readBalance(a, GET)).counted
           const amt = held > 0 ? String(Number((held / 10).toPrecision(2))) : '0'
           if (Number(amt) > 0) await trade(n + 1, a, GET, ASSET, amt); else record({ n: n + 1, op: 'trade', pair: `${GET}→${ASSET}`, outcome: 'refused', said: `no ${GET} shown to sell`, seconds: 0 })
           back = null

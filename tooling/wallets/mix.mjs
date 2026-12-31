@@ -1,7 +1,7 @@
 // The reliability run's `mix` lane: default-mode operations across the three wallets at once (the
 // web wallet, Ambra browser, Ambra mobile), in the proportions a tester's day has, each followed to
 // its end and held to the time the wallet told its user. One browser (the web wallet's page and
-// Ambra browser's popup as two of its tabs) and one device; up to three operations run at a time,
+// Ambra browser's popup in separate windows) and one device; up to three operations run at a time,
 // never two on one wallet.
 //
 // Operations (each a line of <work>/reliability-mix.jsonl):
@@ -11,7 +11,7 @@
 //   payment   Send to another wallet's fresh receive code (`code`), to the BTC invoice its receive
 //   receive   code carries for an amount (`invoice`, over Lightning), or to its bare address
 //             (`address`): the payer's operation from Send to "Sent", the receiver's from Send
-//             to its figure showing it. Held to what the review said: "in seconds" 60 s,
+//             to its first showing as arriving or counted. Held to what the review said: "in seconds" 60 s,
 //             "after the next block, in about a minute" 180 s, "in a few minutes" 600 s ("in
 //             about N minutes" 2N), "after a Bitcoin block" 3600 s.
 //   closed    `code` paid into Ambra mobile while the app is closed (sent home, its process ended):
@@ -25,6 +25,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { join } from 'node:path'
 import { Page, chromium } from '../cdp-page.mjs'
 import { WebWallet } from './web.mjs'
+import { Receive } from './receive.mjs'
 import { AmbraBrowser } from './ambra-browser.mjs'
 import { AmbraMobile } from './ambra-mobile.mjs'
 
@@ -161,7 +162,7 @@ export async function runMix ({ work, specs, ops, ext, base, phrases, seed, say,
   const phraseOf = (name) => { const f = join(phrases, name + '.phrase'); return existsSync(f) ? readFileSync(f, 'utf8').trim() : null }
   const keep = (w) => { if (w.created && w.phrase) writeFileSync(join(phrases, w.name + '.phrase'), w.phrase + '\n', { mode: 0o600 }) }
 
-  const browser = new Page(chromium(), { profile: join(work, 'profiles', 'mix'), ext })
+  const browser = new Page(chromium(), { profile: join(work, 'profiles', 'mix'), ext, separateWindows: true })
   await browser.open()
   writeFileSync(join(work, 'browser.pid'), String(browser.proc.pid))
   // A browser that dies (the out-of-memory guard's usual pick) ends the run at once, with a code
@@ -187,6 +188,8 @@ export async function runMix ({ work, specs, ops, ext, base, phrases, seed, say,
           : kind === 'mobile' ? new AmbraMobile({ name }) : null
       if (!w) throw new Error('no wallet kind ' + kind)
       await w.open(); keep(w); wallets.push(w)
+      // Opening the popup can hide an earlier page even when the popup itself is visible.
+      for (const wallet of wallets) if (wallet.page) await wallet.page.assertVisible(wallet.name)
       if (w.logTo) await w.logTo(join(work, `console-${name}.log`))
       say(`${kind} ${name} open`)
     }
@@ -360,12 +363,18 @@ async function run (o, W, record, trace, later, got, lock, watched) {
     const code = await S('code ' + o.to, to.code())
     recipient = (o.how === 'address' || o.how === 'btc-address') ? decodeURIComponent(code.replace(/^bitcoin:/i, '').split('?')[0]).toLowerCase() : code
   }
-  const before = await S('figure ' + o.to, to.figure(o.asset))
+  const address = o.how === 'address' || o.how === 'btc-address'
+  const read = async () => to.balance ? to.balance(o.asset) : { counted: await to.figure(o.asset), arriving: 0 }
+  const before = await S('figure ' + o.to, read())
+  // Address watches allow small trades in the meantime. Lightning can deduct a receiving fee.
+  const rise = address ? Number(amount) * 0.9 : Number(amount) * (o.asset === 'BTC' ? 0.5 : 1) - 1e-9
+  const receive = new Receive(before, rise)
   let closedAt = null
   let closedHow = null
   if (o.how === 'closed') { const c = await S('close', to.close()); closedAt = Date.now(); closedHow = c.process; if (!c.killed) throw new Error('the app did not close') }
   const base = { id: o.id, from: o.from, to: o.to, how: o.how, asset: o.asset, amount, kind: kindOf(from), ...(named != null ? { named, to_text: named ? recipient : 'code' } : {}) }
-  const s = await S('send ' + o.from, from.send(recipient, o.asset, amount), 2400000)
+  const sending = S('send ' + o.from, from.send(recipient, o.asset, amount), 2400000)
+  const s = to.balance ? await receive.duringSend(sending, () => to.balance(o.asset, { quiet: true })) : await sending
   if (s.refused) {
     record({ ...base, op: 'payment', outcome: 'refused', said: s.refused, seconds: 0 })
     if (o.how === 'closed') await to.open()
@@ -382,70 +391,46 @@ async function run (o, W, record, trace, later, got, lock, watched) {
   const silent = /^no answer/.test(s.status)
   // A payment refused before anything moved: its receiver had nothing coming either.
   if (!sent && !silent) { if (o.how === 'closed') await to.open(); record({ ...base, op: 'receive', kind: kindOf(to), outcome: payOutcome === 'refused' || /came back|nothing/i.test(s.status) ? 'refused' : 'failed', said: 'the payer said: ' + s.status, seconds: 0 }); return }
-  if (o.how === 'address' || o.how === 'btc-address') {
-    const t0 = s.clickedAt
-    const key = o.how === 'btc-address' ? 'BTC:' + o.to : o.to
-    const rise = Number(amount) * 0.9
-    watched.add(key)
-    later((async () => {
-      // Arrival: the figure 0.9 or more above the lowest it has read since the payment (a sale of
-      // OILX in the meantime lowers it; a purchase adds a few hundredths).
-      let low = before; let seen = null
-      while (Date.now() - t0 < 7200000) {
-        const f = await lock([o.to], () => to.figure(o.asset)).catch(() => null)
-        if (f != null) { low = Math.min(low, f); if (f - low >= rise) { seen = f; break } }
-        await sleep(30000)
-      }
-      const secs = (Date.now() - t0) / 1000
-      watched.delete(key)
-      record({ ...base, op: 'receive', kind: kindOf(to), outcome: seen != null ? 'settled' : 'failed', said: seen != null ? `${o.to} shows ${seen} ${o.asset} (lowest since the payment ${low}, was ${before})` : `${o.to} never showed it in two hours (was ${before})`,
-        seconds: secs, bound, within: seen != null && bound ? secs <= bound : false })
-    })())
-    return
-  }
   let t0 = s.clickedAt; let opened = null
   if (o.how === 'closed') { await sleep(20000); const t = Date.now(); await S('open ' + o.to, to.open()); opened = (Date.now() - t) / 1000; t0 = t }
-  // BTC over Lightning arrives less the receiving side's fee: half the amount counts as its arrival,
-  // and the line says what came.
-  const want = before + Number(amount) * (o.asset === 'BTC' ? 0.5 : 1) - 1e-9
-  let seen = null
-  // The figure read before may still have counted a payment the receiver had just made (a wallet
-  // shows what it sent a moment after "Sent"): the arrival is also a rise of the amount above the
-  // lowest figure read since.
-  let low = before
-  const rise = Number(amount) * (o.asset === 'BTC' ? 0.5 : 1) - 1e-9
   const rb = o.how === 'closed' ? 60 : bound
-  const shown = (seen, secs) => `${o.to} shows ${seen} ${o.asset} (was ${before}${low < before ? `, lowest since ${low}` : ''}: +${Number((seen - Math.min(before, low)).toPrecision(8))} of ${amount})${opened != null ? `; opened ${opened}s, closed ${((t0 - closedAt) / 1000).toFixed(0)}s before, its process ${closedHow}` : ''}`
-  // Watched in front for the time the wallet stated, with a minute to spare (a payer that never
-  // answered: 20 minutes): past it the receive is a miss, recorded at once, and the arrival is
-  // watched on behind the run for an hour from the click, its wallet free for other operations
-  // that do not move this asset, so one late payment does not hold the run up. The arrival's line
-  // (`op: arrival`, not an operation) tells a late payment from a lost one.
-  const front = silent ? 1200000 : Math.max(120000, ((rb || 600) + 60) * 1000)
-  while (Date.now() - t0 < front) {
-    const f = await S('figure ' + o.to, to.figure(o.asset))
-    low = Math.min(low, f)
-    if (f >= want || f - low >= rise) { seen = f; break }
-    await sleep(1500)
+  const receiver = { ...base, op: 'receive', kind: kindOf(to) }
+  const finish = (late = false) => {
+    const { figure, low, outcome } = receive
+    const limit = address ? 'two hours' : silent ? '20 minutes' : 'an hour'
+    const said = figure != null
+      ? `${o.to} shows ${figure} ${o.asset} (was ${before.counted}${low < before.counted ? `, lowest since ${low}` : ''}: +${Number((figure - low).toPrecision(8))} of ${amount})${opened != null ? `; opened ${opened}s, closed ${((t0 - closedAt) / 1000).toFixed(0)}s before, its process ${closedHow}` : ''}`
+      : `${o.to} ${receive.arriving != null ? 'showed it arriving but never counted it' : 'never showed it'} in ${limit} (was ${before.counted})`
+    record({ ...receiver, ...(late ? { op: 'arrival', drive_skip: true } : {}), outcome, said, ...receive.timing(t0, rb) })
   }
-  const secs = (Date.now() - t0) / 1000
-  if (seen != null) { record({ ...base, op: 'receive', kind: kindOf(to), outcome: 'settled', said: shown(seen, secs), seconds: secs, bound: rb, within: rb ? secs <= rb : null }); return }
-  record({ ...base, op: 'receive', kind: kindOf(to), outcome: 'late', said: `${o.to} had not shown it by ${secs.toFixed(0)} s (was ${before}); watched on behind the run`, seconds: secs, bound: rb, within: false })
-  const key = o.asset + ':' + o.to
+  // An address is watched in the background from the start. Otherwise allow a minute
+  // beyond the stated time in front, then release the wallet for other assets.
+  const front = address ? 0 : silent ? 1200000 : Math.max(120000, ((rb || 600) + 60) * 1000)
+  while (receive.counted == null && Date.now() - t0 < front) {
+    receive.observe(await S('figure ' + o.to, read()))
+    if (receive.counted == null) await sleep(1500)
+  }
+  if (receive.counted != null) return finish()
+  // Only an unseen payment is late. If already arriving, keep its first time and
+  // write one receive with both readings when the background watch ends.
+  const late = !address && receive.arriving == null
+  if (late) {
+    const timing = receive.timing(t0, rb)
+    record({ ...receiver, outcome: 'late', said: `${o.to} had not shown it by ${timing.seconds.toFixed(0)} s (was ${before.counted}); watched on behind the run`, ...timing })
+  }
+  const key = o.how === 'address' ? o.to : o.asset + ':' + o.to
   watched.add(key)
   later((async () => {
-    let got = null
-    while (Date.now() - t0 < (silent ? 1200000 : 3600000)) {
-      await sleep(15000)
-      const f = await lock([o.to], () => to.figure(o.asset)).catch(() => null)
-      if (f == null) continue
-      low = Math.min(low, f)
-      if (f >= want || f - low >= rise) { got = f; break }
+    const until = t0 + (address ? 7200000 : silent ? 1200000 : 3600000)
+    while (Date.now() < until) {
+      if (!address) await sleep(15000)
+      const balance = await lock([o.to], read).catch(() => null)
+      if (balance != null) receive.observe(balance)
+      if (receive.counted != null) break
+      if (address) await sleep(30000)
     }
     watched.delete(key)
-    const at = (Date.now() - t0) / 1000
-    record({ ...base, op: 'arrival', kind: kindOf(to), outcome: got != null ? 'settled' : 'failed', drive_skip: true,
-      said: got != null ? shown(got, at) : `${o.to} never showed it in ${silent ? '20 minutes' : 'an hour'} (was ${before}): to be read again at the run's end`, seconds: at })
+    finish(late)
   })())
 }
 
