@@ -50,12 +50,15 @@ async function walletCall (run, project = (r) => r, confirming = false) {
 
 function receipt (method, params, review, result) {
   if (method === 'placePerpOrder') {
-    if (result.filled !== params.size || result.state_seq !== String(BigInt(review.state_seq) + 1n)) throw new Error('wrong receipt')
-    return { filled: result.filled, state_seq: result.state_seq }
+    const filled = result.filled
+    const stateSeq = result.state_seq
+    if (filled !== params.size || stateSeq !== String(BigInt(review.state_seq) + 1n)) throw new Error('wrong receipt')
+    return { filled, state_seq: stateSeq }
   }
   if (params.paylock || params.paylock_covenant) {
-    if (!['pending', 'settled'].includes(result.state)) throw new Error('wrong receipt')
-    return { swapId: hex(result.swapId, 'swap id'), state: result.state }
+    const state = result.state
+    if (!['pending', 'settled'].includes(state)) throw new Error('wrong receipt')
+    return { swapId: hex(result.swapId, 'swap id'), state }
   }
   return { txid: hex(result.txid, 'transaction id') }
 }

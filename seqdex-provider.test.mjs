@@ -318,13 +318,53 @@ test('the two reads are silent and answer only checked, documented fields', asyn
   }
   const position = account.positions[0]
   for (const bad of [{ positions: [position, position] }, { positions: [{ ...position, size: '0' }] }, { positions: {} },
-    { settle: { ...account.settle, ticker: 'X' } }, { settle: null }, { btc_pledge: { sats: '50000' } }, { ok: false }]) {
+    { settle: { ...account.settle, ticker: 'X' } }, { settle: null }, { btc_pledge: { sats: '50000' } },
+    { btc_pledge: undefined }, { collateral: undefined }, { collateral: null }, { ok: false }]) {
     h.hooks.getPerpAccount = async () => ({ ...account, ...bad })
     refused(await h.run('getPerpAccount'), 'SEQDEX_FAILED', 'The wallet could not verify the request.')
   }
+  const withoutPledge = { ...account }
+  delete withoutPledge.btc_pledge
+  h.hooks.getPerpAccount = async () => withoutPledge
+  refused(await h.run('getPerpAccount'), 'SEQDEX_FAILED', 'The wallet could not verify the request.')
+  // A getter returning a valid value first and a different one second must never alter the returned result.
+  let tickerReads = 0
+  h.hooks.getPerpAccount = async () => ({
+    ...account,
+    settle: {
+      get ticker () { return tickerReads++ === 0 ? 'USDC' : 'EVIL' },
+      decimals: account.settle.decimals,
+      balance: account.settle.balance,
+    },
+  })
+  assert.equal((await h.run('getPerpAccount')).result.settle.ticker, 'USDC')
   h.hooks.getPerpAccount = async () => null
   refused(await h.run('getPerpAccount'), 'SEQDEX_FAILED')
   assert.deepEqual([h.shown, h.attention], [[], 0])
+})
+
+test('non-plain objects, receipt getter changes and numeric -0 market ids are rejected', async () => {
+  const h = await wallet()
+  let stateReads = 0
+  const baseSwap = h.hooks.dexFillPayLock.confirm
+  h.hooks.dexFillPayLock.confirm = async () => ({
+    swapId: asset,
+    get state () { return stateReads++ === 0 ? 'pending' : 'settled' },
+  })
+  assert.equal((await h.run('dexFillPayLock')).result.state, 'pending')
+  h.hooks.dexFillPayLock.confirm = baseSwap
+  for (const method of ['getPerpAccount', 'exitPerpAccount']) {
+    for (const bad of [new Date(), new Map(), new Set()]) {
+      refused(await h.ask(method, bad), 'INVALID_PARAMS', /^INVALID_PARAMS: /)
+    }
+  }
+  const origPrepare = h.hooks.placePerpOrder.prepare
+  h.hooks.placePerpOrder.prepare = async (ctx) => {
+    const r = await origPrepare(ctx)
+    return { ...r, fills: r.fills.map((f, i) => i === 1 ? { ...f, marketId: -0 } : f) }
+  }
+  refused(await h.run('placePerpOrder'), 'SEQDEX_FAILED')
+  h.hooks.placePerpOrder.prepare = origPrepare
 })
 
 test('invalid input reaches neither the wallet nor a dialog', async () => {

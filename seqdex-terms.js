@@ -32,6 +32,8 @@ function check (ok, why) {
 
 function fields (v, names) {
   check(v && typeof v === 'object' && !Array.isArray(v), 'expected an object')
+  const proto = Object.getPrototypeOf(v)
+  check(proto === Object.prototype || proto === null, 'expected an object')
   for (const k of names) check(Object.hasOwn(v, k), k + ' is required')
   check(Object.keys(v).length === names.length, 'unexpected fields in request')
 }
@@ -207,7 +209,7 @@ function tradeRows (p, r, rows) {
   check(Array.isArray(r.fills) && r.fills.length === (cross ? 2 : 1), 'wrong number of legs for this pair')
   const legs = Array.from(r.fills, (f, i) => {
     fields(f, ['marketId', 'delta', 'price', 'aggressor', 'before'])
-    check(f.marketId === (i ? 0 : p.market_id), 'wrong market for trade leg')
+    check(market(f.marketId) === (i ? 0 : p.market_id), 'wrong market for trade leg')
     const delta = BigInt(count(f.delta, 'position change', -MAX, MAX))
     const before = BigInt(count(f.before, 'previous position', -MAX, MAX))
     check(delta !== 0n && abs(before + delta) <= MAX, 'invalid position size')
@@ -335,31 +337,46 @@ function vaultDisplay (page, method, p, r, { amount }) {
 // Return only public fields of this site's account. Amounts follow the
 // integer units in SeqDEX's perp-feed and perp-math modules.
 export function accountResult (a) {
+  check(a && typeof a === 'object' && !Array.isArray(a), 'invalid account')
   const s = a.settle
-  check(['USDC', 'USDT'].includes(s.ticker) && [6, 8].includes(s.decimals), 'unknown settlement asset')
+  check(s && typeof s === 'object' && !Array.isArray(s), 'invalid settlement asset')
+  const ticker = s.ticker
+  const decimals = s.decimals
+  const balance = count(s.balance, 'balance', 0n)
+  check(['USDC', 'USDT'].includes(ticker) && [6, 8].includes(decimals), 'unknown settlement asset')
   const list = (items, max, read) => {
     check(Array.isArray(items) && items.length <= max, 'invalid account entries')
     const out = Array.from(items, read)
     check(new Set(out.map((x) => x.market_id)).size === out.length, 'duplicate market')
     return out
   }
+  check(Object.hasOwn(a, 'btc_pledge'), 'btc_pledge is required')
   const b = a.btc_pledge
-  if (b != null) check(typeof b.credit_active === 'boolean', 'unknown pledge status')
+  let btcPledge = null
+  if (b !== null) {
+    check(b && typeof b === 'object' && !Array.isArray(b), 'invalid pledge')
+    const creditActive = b.credit_active
+    check(typeof creditActive === 'boolean', 'unknown pledge status')
+    btcPledge = { sats: count(b.sats, 'pledged sats', 50000n, MAX_SATS), credit_active: creditActive }
+  }
   const funding = 10n ** 20n * (1n << 32n)
+  const realized = count(a.realized_pnl_usd, 'realized PnL', -(10n ** 18n), 10n ** 18n)
+  const collateral = list(a.collateral, 2, (c) => ({
+    market_id: market(c.market_id), balance: count(c.balance, 'collateral', 0n),
+    init_bps: integer(c.init_bps, 'initial weight', 0, 10000), maint_bps: integer(c.maint_bps, 'maintenance weight', 0, 10000),
+  }))
+  const positions = list(a.positions, 16, (v) => {
+    const size = count(v.size, 'position', -MAX, MAX)
+    check(size !== '0', 'empty position')
+    return { market_id: market(v.market_id), size, entry_price: count(v.entry_price, 'entry price', 1n, MAX),
+      entry_funding: count(v.entry_funding, 'entry funding', -funding, funding) }
+  })
   return {
-    settle: { ticker: s.ticker, decimals: s.decimals, balance: count(s.balance, 'balance', 0n) },
-    realized_pnl_usd: count(a.realized_pnl_usd, 'realized PnL', -(10n ** 18n), 10n ** 18n),
-    btc_pledge: b == null ? null : { sats: count(b.sats, 'pledged sats', 50000n, MAX_SATS), credit_active: b.credit_active },
-    collateral: list(a.collateral ?? [], 2, (c) => ({
-      market_id: market(c.market_id), balance: count(c.balance, 'collateral', 0n),
-      init_bps: integer(c.init_bps, 'initial weight', 0, 10000), maint_bps: integer(c.maint_bps, 'maintenance weight', 0, 10000),
-    })),
-    positions: list(a.positions, 16, (v) => {
-      const size = count(v.size, 'position', -MAX, MAX)
-      check(size !== '0', 'empty position')
-      return { market_id: market(v.market_id), size, entry_price: count(v.entry_price, 'entry price', 1n, MAX),
-        entry_funding: count(v.entry_funding, 'entry funding', -funding, funding) }
-    }),
+    settle: { ticker, decimals, balance },
+    realized_pnl_usd: realized,
+    btc_pledge: btcPledge,
+    collateral,
+    positions,
   }
 }
 
