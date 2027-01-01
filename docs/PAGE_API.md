@@ -129,6 +129,9 @@ answers and refusals:
 | `delegateToPool({ signer })` | this page's dialog: "Join staking pool for <site>?" or "Switch staking pool for <site>?" | `{ txid, action: 'join' \| 'move', poolSigner }`: validates 66-hex compressed `signer` (`INVALID_PARAMS` before any wallet work), refuses self-delegation (`SELF_DELEGATION`), already delegated (`ALREADY_DELEGATED`), pending step (`PENDING_DELEGATION`), unread/unsupported staking (`STAKING_UNAVAILABLE`), concurrent staking request (`STAKING_BUSY`), and non-BIP39 wallets (`UNSUPPORTED_WALLET`); shows site, action, pool name and target pool key, pool-board warnings (undeclared, off-board, no policy, direct/split pot), record atoms, max network fee, pending replacement warnings when applicable, and proportional pot forfeit warning when switching |
 | `undelegatePool()` | this page's dialog: "Leave staking pool for <site>?" | `{ txid, action: 'leave' }`: refuses if not currently delegated (`NOT_DELEGATED`), pending step (`PENDING_DELEGATION`), unread/unsupported staking (`STAKING_UNAVAILABLE`), concurrent staking request (`STAKING_BUSY`), or non-BIP39 wallet (`UNSUPPORTED_WALLET`); shows site, current pool key, returned atoms, max network fee, pending replacement warnings when applicable, and proportional pot forfeit warning |
 
+A wallet page with hooks for them also serves the nine methods of "SeqDEX Bitcoin fills and
+perpetuals" below. `getCapabilities` lists them only then.
+
 A connection lasts while the wallet page is open, for the site's page (its address without the
 query). Until then every method but the first three and `signMessage` refuses with
 `this site is not connected; call connect first`; a declined dialog refuses with
@@ -236,3 +239,139 @@ paid came back. The note says the same in the wallet's own words, with the minut
 waited, for a site to show beside its state. The wallet keeps how each of the site's trades ended
 after it no longer keeps the trade's own record; a trade that ended while the wallet was not
 watching, and whose record is gone, is `ended`, with no note.
+
+## SeqDEX Bitcoin fills and perpetuals
+
+Check `getCapabilities()` first. A wallet page serves each of these methods only when it was given
+a hook for it, and lists the method and its feature only then. The web wallet as it ships has no
+hooks for them: it lists none of the nine methods and none of the five features, and a connected
+site that calls one is refused with `SEQDEX_UNAVAILABLE`. They are served over the channel, to a
+site of this origin, and not on `window.sequentiaWallet`.
+
+| Feature | Listed when the wallet has hooks for |
+| --- | --- |
+| `paylock` | `dexFillPayLock`, for interactive and covenant fills |
+| `confidential-btc` | `dexSwapConfidentialBtc` |
+| `fee-credit` | `getFeeCreditStatus` |
+| `perp-vault` | `getPerpAccount`, `openPerpAccount`, `placePerpOrder`, `splicePerpAccount`, `pledgePerpBtc` and `exitPerpAccount`, all six |
+| `perp-btc-pairs` | `placePerpOrder`, with atomic BTC cross-pairs |
+
+| Method | Approval | Answers |
+| --- | --- | --- |
+| `dexFillPayLock({ base, quote, offerId, side, takeBase, paylock \| paylock_covenant })` | this page's dialog: "Fill a Bitcoin order with PayLock for SeqDEX?" | `{ swapId, state }`, `state` `'pending'` or `'settled'` |
+| `dexSwapConfidentialBtc({ base, quote, offerId, side, takeBase, paylock })` | this page's dialog: "Swap bitcoin with a confidential Sequentia payment for SeqDEX?" | `{ swapId, state }` |
+| `getFeeCreditStatus({ asset })` | silent | `{ asset, creditAsset, availableAtoms, lockedAtoms }` |
+| `getPerpAccount()` | silent | `{ settle, realized_pnl_usd, collateral, btc_pledge, positions }` |
+| `openPerpAccount({ asset, amount })` | this page's dialog: "Open a perpetuals vault for SeqDEX?" | `{ txid }` |
+| `placePerpOrder({ market_id, side, type, size, priced_in, price, price_decimals, rest, reduce_only, leverage })` | this page's dialog: "Sign a perpetuals trade for SeqDEX?" | `{ filled, state_seq }` |
+| `splicePerpAccount({ direction, asset, amount })` | this page's dialog: "Change your vault collateral for SeqDEX?" | `{ txid }` |
+| `pledgePerpBtc({ sats })` | this page's dialog: "Lock bitcoin as collateral for SeqDEX?" | `{ txid }` |
+| `exitPerpAccount()` | this page's dialog: "Start a unilateral vault exit for SeqDEX?" | `{ txid }` |
+
+Every one of them, the two silent reads included, needs `connect` first and an unlocked wallet.
+Amounts, sizes and prices are decimal integer strings with no sign, no leading zero and no space;
+an amount to move is at least 1. Sequentia asset ids are 64 hex characters, answered in lower case.
+`market_id`, `price_decimals` and `leverage` are JSON integers. Only the fields listed are accepted:
+a site supplies neither transaction data nor the dialog's words.
+
+Each change has one dialog of its own. The wallet reads the offer or the vault itself and quotes
+the terms before the dialog opens, and the page refuses a quote that differs from the request or
+does not add up. An asset is named from the wallet's record beside its full id, and by its id alone
+when the record has no name or one that could mislead (a control character, a mark that reorders
+text, more than 32 characters). The wallet goes ahead only while the same wallet is open and
+unlocked, the site is still connected and the terms are the ones shown.
+
+A refusal carries its `code` beside its words:
+
+- `INVALID_PARAMS`: the request is malformed. No wallet work was done and no dialog shown.
+- `SEQDEX_UNAVAILABLE`: the wallet has no hook for the method, or cannot serve it now.
+- `SEQDEX_MISMATCH`: the quote, the wallet or the dialog differed from the expected terms. Nothing
+  was signed.
+- `SEQDEX_FAILED`: the wallet could not verify the request, or could not confirm its outcome. In
+  the second case check the wallet before asking again.
+
+A declined dialog refuses with `the user rejected the request`, and a site that is not connected or
+a locked wallet as for every other method, all without a code.
+
+### `dexFillPayLock` and `dexSwapConfidentialBtc`
+
+A Bitcoin testnet4 order for a Sequentia asset: its id as `base`, `'BTC'` as `quote`, the relay's
+`offerId` (1 to 128 letters, digits, hyphens or underscores), `'buy'` or `'sell'` of the base as
+`side`, and the net base atoms as `takeBase`, with exactly one set of expected terms:
+
+- `paylock: { priceSat, feeMode }` for an interactive offer. `priceSat` is the whole price in
+  satoshis. `PREPAID_CREDIT` burns that many BtcFeeCredit atoms from escrow on claim. `SEQ_DRIP`
+  pays stakers from the locked asset.
+- `paylock_covenant: { priceSat, feeMode, priceSatNum, priceSatDen, minLot, bond: { asset, atoms } }`
+  reserves a resting order and buys its base. `priceSat` is
+  `ceil(takeBase * priceSatNum / priceSatDen)`. `minLot` is at least two atoms and costs at least
+  546 sats. The claim returns the bond; a refund leaves it with the seller.
+
+`dexSwapConfidentialBtc` takes `paylock` only, with `PREPAID_CREDIT`. The dialog shows both
+payments, the network and settlement fees, the bond when there is one, and the Bitcoin heights: the
+cancellation lock time is two blocks before the target and the emergency refund opens 288 blocks
+after it. For a confidential swap it also says that the Bitcoin payment is public and that the
+credit burn reveals the BTC price.
+
+### `getFeeCreditStatus` and `getPerpAccount`
+
+`getFeeCreditStatus` takes a Sequentia asset id for FeeCredit or `'BTC'` for BtcFeeCredit. Its two
+balances are credit atoms. `getPerpAccount` gives the site's cross-margin vault in SeqDEX units:
+
+```js
+{ settle: { ticker, decimals, balance }, realized_pnl_usd,
+  collateral: [{ market_id, balance, init_bps, maint_bps }],
+  btc_pledge: { sats, credit_active } | null,
+  positions: [{ market_id, size, entry_price, entry_funding }] }
+```
+
+Settlement balances use 6 or 8 decimals, USD prices and profit or loss 8. Position sizes are signed
+base atoms. Funding is in signed units of 1/2^32 of a USD price atom.
+
+### `placePerpOrder`
+
+Signs one fully quoted state step of the vault. `market_id` is the SeqDEX catalog's (0 to 24),
+`leverage` at most that market's maximum, `size` positive base atoms. `price` is the worst price
+for `'market'` and the limit for `'limit'`, with `price_decimals` 8 for `priced_in: 'USD'` and 12
+for `'BTC'`. Only a limit may ask `rest: true`, and it still fills whole at once or not at all: the
+signature gives no authority for a later fill.
+
+For `priced_in: 'BTC'` (any market but BTC itself), one signature covers the underlying's USD leg
+and the opposite BTC-USD hedge, in one atomic step. The hedge is rounded to the nearest satoshi,
+ties away from zero. The one dialog shows both legs: each one's side, size, price, notional and
+maker or taker role, both positions before and after, then the USD and BTC notionals, the leverage,
+the margin, and the one fee, charged on the larger taker notional. With `reduce_only` both legs must
+reduce their positions; a close of both in full may unwind a hedge that no longer matches the
+prices, and the dialog says so. `filled` and `state_seq` are strings: the base atoms and the new
+state's number.
+
+### The vault's collateral and the exit
+
+- `openPerpAccount` deposits settlement collateral into a new vault, at funding epoch and state
+  zero.
+- `splicePerpAccount` takes `direction` `'deposit'` or `'withdraw'`. The dialog shows the next
+  funding epoch; the vault as it was stays in force until the splice confirms.
+- `pledgePerpBtc` locks at least 50,000 sats on Bitcoin. The dialog shows their value, the height
+  their credit expires at, the seizure cutoff and the reclaim height. Losses can consume the
+  pledge, and without an early release the wait is 4,320 to 4,608 Bitcoin blocks.
+- `exitPerpAccount` starts a unilateral exit with the latest co-signed state. An uncontested exit
+  waits 120 Sequentia blocks; a higher state can restart the contest, and the payout depends on
+  settlement prices.
+
+### The wallet's hooks
+
+`mountPageApi`'s `site.seqdex` holds them, keyed by method (`seqdex-provider.js`):
+
+- `getFeeCreditStatus` and `getPerpAccount` are functions of `{ origin, method, params }`. What they
+  answer is checked, and only the fields above go to the site.
+- Each of the other seven is `{ prepare, confirm }`, and is served only with both. `prepare` takes
+  the same and answers `{ params, review, commitment }` from the wallet's own reading, without
+  signing, reserving coins or changing the vault. `commitment` is 64 hex characters that bind the
+  complete operation. `confirm` runs once the person approves, with
+  `{ origin, method, params, review, commitment, digest }`: it rebuilds the operation, checks the
+  commitment and uses the quote once. `digest` is the SHA-256 of what was asked, quoted and shown,
+  a receipt and never something to sign.
+
+`origin` is the site's page without its query, as in its connection. A hook's own error never
+reaches the site: `SEQDEX_UNAVAILABLE` and `SEQDEX_MISMATCH` keep their code with fixed words, and
+anything else is `SEQDEX_FAILED`.

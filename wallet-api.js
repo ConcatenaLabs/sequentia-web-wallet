@@ -21,6 +21,7 @@ import { ORDER_FEATURES } from './site-orders.js'
 import { approvalLines, allowList, refusalWords, kitRefusal } from './pset-scope.js'
 import { STAKE_WORDS, poolName } from './stake-words.js'
 import { STEP_WAITS } from './stake-records.js'
+import { createSeqdexProvider, SEQDEX_METHODS } from './seqdex-provider.js'
 
 export const CHANNEL = 'sequentia-wallet'
 export const NOT_DEVELOPER = 'leaves are a developer-mode rail: turn developer mode on in the wallet’s Settings'
@@ -95,6 +96,9 @@ export const PUBLIC_ERROR_CODES = Object.freeze(new Set([
   'STAKING_UNAVAILABLE',
   'STAKING_BUSY',
   'UNSUPPORTED_WALLET',
+  'SEQDEX_UNAVAILABLE',
+  'SEQDEX_MISMATCH',
+  'SEQDEX_FAILED',
 ]))
 
 export function publicErrorCode (err) {
@@ -224,7 +228,8 @@ export function formatDelegationState (raw) {
 //               { unlocked() -> bool, account() -> { network, address }, balances() -> getBalances'
 //               answer, orders (site-orders.js makeSiteOrders), attention() (bring this page forward),
 //               signMessage(message) -> { address, signature } (the Sign tab's signature, by the key
-//               of the address account() names) }
+//               of the address account() names), seqdex: the hooks of the SeqDEX methods this
+//               wallet can serve, keyed by method (seqdex-provider.js); optional }
 export function mountPageApi (ctx) {
   const { leaves } = ctx
   const listeners = new Map()
@@ -386,6 +391,7 @@ export function mountPageApi (ctx) {
   if (!channel && ctx.win && typeof ctx.win.BroadcastChannel === 'function') channel = new ctx.win.BroadcastChannel(CHANNEL)
   const walletId = Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2)
   const connected = new Set()   // the pages approved by this wallet page, while it is open
+  let walletGen = 0             // counts the times the wallet was locked or another one opened
   if (channel) {
     channel.onmessage = (ev) => {
       const m = (ev && ev.data) || {}
@@ -419,6 +425,20 @@ export function mountPageApi (ctx) {
     stakingInFlight = true
     try { return await fn() } finally { stakingInFlight = false }
   }
+  function requireSite (pageKey) {
+    if (!connected.has(pageKey)) throw new Error('this site is not connected; call connect first')
+    if (!ctx.site.unlocked()) throw new Error('the wallet is locked; unlock it in its own page first')
+  }
+  // The SeqDEX methods this wallet has hooks for: none unless ctx.site.seqdex gives them.
+  const seqdex = () => createSeqdexProvider({
+    backend: ctx.site.seqdex,
+    siteName,
+    assetMeta: ctx.assetMeta,
+    requireSite,
+    walletGen: () => walletGen,
+    exclusive: oneAtATime,
+    approve: (display) => { ctx.site.attention && ctx.site.attention(); return approved(display) },
+  })
   async function siteRequest (page, method, params) {
     const site = ctx.site
     if (!site) throw new Error('this wallet page serves no site')
@@ -429,13 +449,15 @@ export function mountPageApi (ctx) {
         const psets = typeof site.signPset === 'function'
         const hasStaking = !!(site.staking && typeof site.staking.delegationState === 'function')
         const hasStakerKey = hasStaking || typeof site.stakerPublicKey === 'function'
+        const dex = seqdex()
         const methods = [
           ...SITE_METHODS,
           ...(psets ? PSET_METHODS : []),
           ...(hasStaking ? STAKING_METHODS : (hasStakerKey ? ['getStakerPublicKey'] : [])),
+          ...dex.methods,
         ]
         return { provider: PROVIDER, methods, events: ['accountsChanged', 'modeChanged'],
-          features: ['orders', 'balances-total', 'sign-message', ...(psets ? ['pset-site-built', 'pset-sighash', 'prepare-coins'] : []), ...ORDER_FEATURES] }
+          features: ['orders', 'balances-total', 'sign-message', ...(psets ? ['pset-site-built', 'pset-sighash', 'prepare-coins'] : []), ...ORDER_FEATURES, ...dex.features] }
       }
       case 'getWalletMode':
         return { mode: leaves.mode() }
@@ -471,8 +493,8 @@ export function mountPageApi (ctx) {
         })
       }
     }
-    if (!isConnected()) throw new Error('this site is not connected; call connect first')
-    if (!site.unlocked()) throw new Error('the wallet is locked; unlock it in its own page first')
+    requireSite(pageKey)
+    if (SEQDEX_METHODS.includes(method)) return seqdex().request(pageKey, method, params)
     switch (method) {
       case 'getBalances':
         return await site.balances()
@@ -733,6 +755,7 @@ export function mountPageApi (ctx) {
     // The wallet was locked or another one opened: every site connected here hears it.
     accountsChanged () {
       connected.clear()
+      walletGen++
       if (channel) try { channel.postMessage({ type: 'event', event: 'accountsChanged', data: { accounts: [] }, wallet: walletId }) } catch {}
     },
     // The leaf events reach the page in developer mode only.
