@@ -21,6 +21,7 @@
 //                 state, cross_openings: [[fill, btcFill]] }
 //               `state` and `aux` are SWK's Portfolio and [AuxRisk]; `cross_openings` are the pairs
 //               this wallet opened and has not closed.
+//     traderKey({ origin })  the wallet's own key for a new vault of this site, x-only hex
 //     quote({ method, params, vault })  the venue's offer, never trusted (see each builder below).
 //               `oracle: { attestations: [5], proofs: [[5 of one market], ...] }` prices it.
 //     verifyTransaction(operation)  reads operation.transaction and throws unless it does what the
@@ -28,7 +29,8 @@
 //               pledge, btc_fee_sats and fund_height, all from the transaction and the chain.
 //     cosign({ operation, live })  both signatures of operation.digest: { trader, clearing }
 //     commit({ operation, signatures, live })  keeps the co-signed state, and for an operation
-//               with a transaction signs and sends it: { txid }
+//               with a transaction signs and sends it: { txid }. It answers only once vault()
+//               tells of the new state: the next confirmation is checked against that.
 //   paylock, confidential   the two kinds of swap, each:
 //     quote({ method, params })    the seller's terms and transactions, never trusted
 //     verify({ method, params, quote })  SWK's verifier over them, which unblinds what is blinded.
@@ -129,6 +131,15 @@ export function createSeqdexHooks (deps) {
     const s = session()
     if (s === null || s === undefined || s === false) throw mismatch('the wallet is locked')
     return s
+  }
+
+  // Several approvals may be held at once, and two of them may rest on one state. Confirmed one at
+  // a time, the second is checked against what the first left, never beside it.
+  let turn = Promise.resolve()
+  function inTurn (run) {
+    const out = turn.then(run)
+    turn = out.then(() => {}, () => {})
+    return out
   }
 
   // ---- SWK's verifiers: a throw, a false or an unreadable answer all refuse ----
@@ -287,13 +298,16 @@ export function createSeqdexHooks (deps) {
   async function buildOpen (ctx) {
     const { params: p, quote: q, policy } = ctx
     const settle = settlementOf(policy, p.asset)
+    // With a key of the venue's as the trader's, both signatures of the new vault would be its own.
+    const own = hex(await perp.traderKey({ origin: ctx.origin }), 'trader key')
+    need(q.trader_key === own && hex(q.clearing_key, 'clearing key') !== own, 'the vault is not for a key of this wallet')
     checkClock(ctx, q.time, q.height)
     const state = { state_seq: '0', state_time_s: q.time, min_seq_height: q.height, trader: p.amount, reserve: q.reserve, fees: '0',
       release_bond: '0', realized_pnl_usd: '0', aux: [], pledge: null, positions: [] }
     await verify('perpValidatePortfolio', state, totalOf(state), '0')
     const vault = { settle, fee_floor: '0', liq_bond_atoms: q.liq_bond_atoms, aux: [], btc_credit_active: false }
     const operation = await withDigest(ctx, { kind: 'open', origin: ctx.origin, vault_id: q.vault_id, epoch: '0', state, settle_asset: settle.id,
-      liq_bond_atoms: q.liq_bond_atoms, trader_key: q.trader_key, clearing_key: q.clearing_key, transaction: q.transaction })
+      liq_bond_atoms: q.liq_bond_atoms, trader_key: own, clearing_key: q.clearing_key, transaction: q.transaction })
     const { fee } = await readTransaction(operation)
     return { review: reviewOf(q.vault_id, '0', '0', fee, await marginOf(riskOf(vault, state, []), state)), operation }
   }
@@ -443,13 +457,10 @@ export function createSeqdexHooks (deps) {
       return { params, review, commitment }
     }
 
-    async function confirm (raw) {
-      let rec, operation
+    async function signApproved (said, rec) {
+      let operation
       // Nothing is signed in here, so every refusal says so.
       try {
-        const said = snapshot(raw)
-        rec = pending.get(said.commitment)
-        pending.delete(said.commitment)   // a quote is used once, whatever comes of it
         need(rec && rec.method === method, 'no such quote')
         const { origin, params } = readIntent(said)
         need(origin === rec.origin && same(params, rec.params) && same(said.review, rec.review), 'the approval is for other terms')
@@ -475,6 +486,16 @@ export function createSeqdexHooks (deps) {
         if (e === refusal) throw e
         throw failed('the outcome is not known')
       }
+    }
+
+    async function confirm (raw) {
+      let said, rec
+      try {
+        said = snapshot(raw)
+        rec = pending.get(said.commitment)
+      } catch { throw mismatch('unreadable approval') }
+      pending.delete(said.commitment)   // a quote is used once, whatever comes of it
+      return inTurn(() => signApproved(said, rec))
     }
     return { prepare, confirm }
   }
@@ -518,7 +539,7 @@ export function createSeqdexHooks (deps) {
     if (has(side, desk) && has(credits, ['assetOf'])) hooks[method] = signingHook(method, buildSwap(method, side), (op, live) => sendSwap(side, op, live))
   }
   if (has(credits, ['assetOf', 'balance'])) hooks.getFeeCreditStatus = readHook('getFeeCreditStatus', readCredits)
-  if (has(perp, ['policy', 'vault', 'quote', 'verifyTransaction', 'cosign', 'commit']) && has(wasm, VERIFIERS)) {
+  if (has(perp, ['policy', 'vault', 'traderKey', 'quote', 'verifyTransaction', 'cosign', 'commit']) && has(wasm, VERIFIERS)) {
     hooks.getPerpAccount = readHook('getPerpAccount', readAccount)
     for (const [method, build] of Object.entries({ openPerpAccount: buildOpen, placePerpOrder: buildOrder, splicePerpAccount: buildSplice,
       pledgePerpBtc: buildPledge, exitPerpAccount: buildExit })) {
