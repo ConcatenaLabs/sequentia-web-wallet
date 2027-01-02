@@ -207,6 +207,7 @@ const ASKS = {
 }
 const SIGNS = Object.keys(ASKS).filter((m) => !/^get/.test(m))
 const PERP_SIGNS = SIGNS.filter((m) => !/^dex/.test(m))
+const COSIGNED = ['openPerpAccount', 'placePerpOrder', 'splicePerpAccount']
 
 const STATE = { state_seq: '7', state_time_s: TIME - 600, min_seq_height: 900, trader: '5000000000', reserve: '5000000000', fees: '0',
   release_bond: '0', realized_pnl_usd: '0', aux: [], pledge: null, positions: [] }
@@ -277,7 +278,12 @@ function wallet ({ vault = vaultOf(), deps: more = {}, ttlMs } = {}) {
         w.calls.push(['cosign', operation])
         return { trader: sign(operation.trader_key, operation.digest), clearing: sign(operation.clearing_key, operation.digest) }
       },
-      commit: async ({ operation }) => { w.calls.push(['commit', operation]); return { txid: TXID, pset: PSET } },
+      // A step's commit signs nothing, so an adapter need not ask there.
+      commit: async ({ operation, live: check }) => {
+        if (operation.kind !== 'step') check()
+        w.calls.push(['commit', operation])
+        return { txid: TXID, pset: PSET }
+      },
     },
     ...more,
   }
@@ -626,10 +632,79 @@ test('a wallet locked at the signature itself: nothing signed is said only when 
   step.atCosign = () => { step.session = null }
   assert.deepEqual(await step.ask('placePerpOrder'), { filled: '100000000', state_seq: '8' })
   assert.deepEqual(step.kinds(), ['cosign', 'commit'])
+  // Kept too by an adapter that always asks, whatever ended the approval while it was co-signed.
+  for (const end of [(w) => { w.session = null }, (w) => { w.session = 'wallet-2/unlock-1' }, (w) => { w.clock += APPROVAL_MS }]) {
+    const w = wallet(), { commit } = w.deps.perp
+    w.deps.perp.commit = async (ask) => { ask.live(); return commit(ask) }
+    w.atCosign = () => end(w)
+    assert.deepEqual(await w.ask('placePerpOrder'), { filled: '100000000', state_seq: '8' })
+    assert.deepEqual(w.kinds(), ['cosign', 'commit'])
+    assert.equal(w.calls[1][1].state.state_seq, '8')
+  }
   const splice = wallet()
   splice.atCosign = () => { splice.session = null }
   await assert.rejects(splice.ask('splicePerpAccount'), { code: 'SEQDEX_FAILED', message: /Check your wallet/ })
   assert.deepEqual(splice.kinds(), ['cosign'])
+})
+
+test('the same terms prepared twice are two approvals of one quote', async () => {
+  const digest = key(1)
+  for (const method of SIGNS) {
+    const intent = { origin: PAGE, method, params: ASKS[method] }
+    const twice = async () => {
+      const w = walletFor(method), hook = w.hooks[method], first = await hook.prepare(intent)
+      w.clock += 1000
+      const second = await hook.prepare(intent)
+      assert.deepEqual([first.params, first.review], [second.params, second.review], 'the same terms')
+      assert.notEqual(first.commitment, second.commitment, method)
+      return [w, hook, ...[first, second].map((plan) => ({ ...intent, ...plan, digest }))]
+    }
+    const signed = COSIGNED.includes(method) ? ['cosign', 'commit'] : ['commit']
+    const used = { code: 'SEQDEX_MISMATCH', message: 'no such quote' }
+
+    // Approved both at once, in either order: signed once.
+    for (const order of [(a, b) => [a, b], (a, b) => [b, a]]) {
+      const [w, hook, ...plans] = await twice()
+      const both = await Promise.allSettled(order(...plans).map((p) => hook.confirm(p)))
+      assert.deepEqual(both.map((r) => r.status), ['fulfilled', 'rejected'], method)
+      assert.deepEqual([both[1].reason.code, both[1].reason.message], [used.code, used.message])
+      assert.deepEqual(w.kinds(), signed, method)
+    }
+
+    // The first expires on its own time, and its refusal leaves the newer one.
+    const [w, hook, first, second] = await twice()
+    w.clock = TIME * 1000 + APPROVAL_MS
+    await assert.rejects(hook.confirm(first), { code: 'SEQDEX_MISMATCH', message: 'the approval expired' })
+    assert.deepEqual(w.calls, [], method)
+    await hook.confirm(second)
+    for (const p of [first, second]) await assert.rejects(hook.confirm(p), used)
+    assert.deepEqual(w.kinds(), signed, method)
+  }
+})
+
+test('what is unavailable after the approval says so, and a vault that is gone is a change', async () => {
+  const coded = (code) => async () => { throw Object.assign(new Error(PSET), { code }) }
+  const vault = [['perp', 'policy'], ['perp', 'vault']], moves = [...vault, ['perp', 'verifyTransaction']]
+  const adapters = { dexFillPayLock: [['paylock', 'verify'], ['credits', 'assetOf']], dexSwapConfidentialBtc: [['confidential', 'verify'], ['credits', 'assetOf']],
+    openPerpAccount: [...moves, ['perp', 'traderKey']], placePerpOrder: vault, splicePerpAccount: moves, pledgePerpBtc: moves, exitPerpAccount: moves }
+  for (const method of SIGNS) {
+    for (const [group, name] of adapters[method]) {
+      for (const [code, expected] of [
+        ['SEQDEX_UNAVAILABLE', { code: 'SEQDEX_UNAVAILABLE', message: 'This operation is unavailable in this wallet.' }],
+        ['SEQDEX_OTHER', { code: 'SEQDEX_MISMATCH', message: /Nothing was signed/ }],
+      ]) {
+        const w = walletFor(method)
+        w.during = () => { w.deps[group][name] = coded(code); return true }
+        await assert.rejects(w.ask(method), expected, method + ' ' + name)
+        assert.deepEqual([w.shown.length, w.calls], [1, []], method + ' ' + name)
+      }
+    }
+    if (!PERP_SIGNS.includes(method)) continue
+    const moved = walletFor(method)
+    moved.during = () => { moved.vault = moved.vault ? null : vaultOf(); return true }
+    await assert.rejects(moved.ask(method), { code: 'SEQDEX_MISMATCH', message: /Nothing was signed/ }, method)
+    assert.deepEqual(moved.calls, [], method)
+  }
 })
 
 test('a vault is never funded, and a step never kept, without both valid signatures', async () => {
@@ -687,6 +762,15 @@ test('a quote is read once too: a getter cannot show one fee and sign another', 
     w.tamper = (q) => ({ ...q, transaction: { ...q.transaction, memo } })
     await reason(w, 'exitPerpAccount', /expected (plain data|a plain object|whole numbers)/)
   }
+  // And only so deep and so wide. The quote is at depth 0, so `memo` is at 1.
+  const nested = (n, leaf) => n ? { a: nested(n - 1, leaf) } : leaf, lists = (n) => n ? [lists(n - 1)] : []
+  const entries = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => ['k' + i, i]))
+  const noted = (memo) => { const w = wallet(); w.tamper = (q) => ({ ...q, memo }); return w }
+  for (const memo of [nested(14, {}), nested(15, 'text'), lists(14), entries(4096), Array(4096).fill(0)]) {
+    assert.deepEqual(await noted(memo).ask('exitPerpAccount'), { txid: TXID })
+  }
+  for (const memo of [nested(15, {}), lists(15)]) await reason(noted(memo), 'exitPerpAccount', 'expected plain data')
+  for (const memo of [entries(4097), Array(4097).fill(0)]) await reason(noted(memo), 'exitPerpAccount', 'too many entries')
 })
 
 test('a vault or a transaction that changed during the approval signs nothing', async () => {
@@ -744,6 +828,21 @@ test('a new vault is only ever for the key of this wallet', async () => {
   const none = walletFor('openPerpAccount')
   none.tamper = ({ trader_key: _, ...q }) => q
   await none.refused('openPerpAccount', undefined, 'SEQDEX_MISMATCH')
+
+  // However the venue writes its ids, the wallet signs, keeps and shows one spelling.
+  const upper = walletFor('openPerpAccount')
+  upper.tamper = patch((q) => { q.vault_id = key(0xab).toUpperCase(); q.clearing_key = key(0xcd).toUpperCase() })
+  await upper.ask('openPerpAccount')
+  for (const [, op] of upper.calls) assert.deepEqual([op.vault_id, op.clearing_key], [key(0xab), key(0xcd)])
+  assert.equal(upper.calls.length, 2)
+  const plan = await upper.hooks.openPerpAccount.prepare({ origin: PAGE, method: 'openPerpAccount', params: ASKS.openPerpAccount })
+  assert.equal(plan.review.vault_id, key(0xab))
+  for (const vault_id of ['x', null, VAULT + '00']) {
+    const w = walletFor('openPerpAccount')
+    w.tamper = patch((q) => { q.vault_id = vault_id })
+    await w.refused('openPerpAccount')
+    await reason(w, 'openPerpAccount', /vault id/)
+  }
 
   // The wallet is asked for the key of this site, and it is that one which is signed for.
   const w = walletFor('openPerpAccount'), asked = []
@@ -941,6 +1040,13 @@ test('fee credits: the balances alone, of the credit the wallet derives', async 
     await w.refused('getFeeCreditStatus', undefined, 'SEQDEX_FAILED')
   }
   await assert.rejects(w.hooks.getFeeCreditStatus({ origin: PAGE, method: 'getPerpAccount', params: { asset: 'BTC' } }), /not a request for this hook/)
+  // A read names its site as a signature does.
+  for (const method of ['getFeeCreditStatus', 'getPerpAccount']) {
+    for (const origin of [undefined, null, '', 1, {}, [PAGE]]) {
+      const intent = { method, params: ASKS[method], ...(origin === undefined ? {} : { origin }) }
+      await assert.rejects(wallet().hooks[method](intent), { code: 'SEQDEX_MISMATCH', message: 'not a request for this hook' })
+    }
+  }
   w.deps.credits.assetOf = async () => 'BTC'
   await w.refused('getFeeCreditStatus', undefined, 'SEQDEX_FAILED')
 })

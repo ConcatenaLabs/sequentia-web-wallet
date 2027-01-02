@@ -44,8 +44,10 @@
 //               balance(creditAsset) { available, locked } in atoms
 //
 // cosign and commit call live() right before each signature: it throws once the wallet was locked,
-// another one opened or the approval expired. A method whose deps are missing gets no hook, so the
-// wallet never advertises it. Every answer is JSON data: an undefined field refuses it too.
+// another one opened or the approval expired. For the commit of a step it never does: that state is
+// co-signed already and has to be kept. A method whose deps are missing gets no hook, so the wallet
+// never advertises it. Every answer is JSON data: an undefined field refuses it too. An adapter that
+// cannot serve for now throws an error with the code SEQDEX_UNAVAILABLE.
 import { sha256 } from './btc.js'
 import { normalize, hex, codedError, approvalDisplay, accountResult, creditResult } from './seqdex-terms.js'
 
@@ -89,7 +91,9 @@ function snapshot (v, depth = 0) {
   const proto = Object.getPrototypeOf(v)
   need(proto === Object.prototype || proto === null, 'expected a plain object')
   const out = {}
-  for (const k of Object.keys(v)) {
+  const keys = Object.keys(v)
+  need(keys.length <= 4096, 'too many entries')
+  for (const k of keys) {
     need(k !== '__proto__', 'expected plain data')
     out[k] = snapshot(v[k], depth + 1)
   }
@@ -107,7 +111,8 @@ const notional = (quantity, price, decimals) => {
   const unit = 10n ** BigInt(decimals)
   return (abs(big(quantity)) * big(price) + unit - 1n) / unit
 }
-const hash = (v) => Array.from(sha256(new TextEncoder().encode(text(v))), (b) => b.toString(16).padStart(2, '0')).join('')
+const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+const hash = (v) => toHex(sha256(new TextEncoder().encode(text(v))))
 
 // The dialog of one action: { title, text, rows, warning }, the same the provider shows.
 // summary: { page, siteName, assetMeta?, params, review }. It throws unless the review is complete,
@@ -300,16 +305,17 @@ export function createSeqdexHooks (deps) {
     const settle = settlementOf(policy, p.asset)
     // With a key of the venue's as the trader's, both signatures of the new vault would be its own.
     const own = hex(await perp.traderKey({ origin: ctx.origin }), 'trader key')
-    need(q.trader_key === own && hex(q.clearing_key, 'clearing key') !== own, 'the vault is not for a key of this wallet')
+    const vaultId = hex(q.vault_id, 'vault id'), clearing = hex(q.clearing_key, 'clearing key')
+    need(q.trader_key === own && clearing !== own, 'the vault is not for a key of this wallet')
     checkClock(ctx, q.time, q.height)
     const state = { state_seq: '0', state_time_s: q.time, min_seq_height: q.height, trader: p.amount, reserve: q.reserve, fees: '0',
       release_bond: '0', realized_pnl_usd: '0', aux: [], pledge: null, positions: [] }
     await verify('perpValidatePortfolio', state, totalOf(state), '0')
     const vault = { settle, fee_floor: '0', liq_bond_atoms: q.liq_bond_atoms, aux: [], btc_credit_active: false }
-    const operation = await withDigest(ctx, { kind: 'open', origin: ctx.origin, vault_id: q.vault_id, epoch: '0', state, settle_asset: settle.id,
-      liq_bond_atoms: q.liq_bond_atoms, trader_key: own, clearing_key: q.clearing_key, transaction: q.transaction })
+    const operation = await withDigest(ctx, { kind: 'open', origin: ctx.origin, vault_id: vaultId, epoch: '0', state, settle_asset: settle.id,
+      liq_bond_atoms: q.liq_bond_atoms, trader_key: own, clearing_key: clearing, transaction: q.transaction })
     const { fee } = await readTransaction(operation)
-    return { review: reviewOf(q.vault_id, '0', '0', fee, await marginOf(riskOf(vault, state, []), state)), operation }
+    return { review: reviewOf(vaultId, '0', '0', fee, await marginOf(riskOf(vault, state, []), state)), operation }
   }
 
   // quote: { time, height, transaction, oracle }
@@ -371,7 +377,10 @@ export function createSeqdexHooks (deps) {
 
   const buildVault = (method, build) => async ({ origin, params, quote, at }) => {
     const policy = await readPolicy(), vault = await readVault(origin, policy)
-    if ((method === 'openPerpAccount') !== (vault === null)) throw unavailable(vault ? 'this site has a vault already' : 'this site has no vault')
+    if ((method === 'openPerpAccount') !== (vault === null)) {
+      // With a kept quote this was approved already, so the vault changed in the meantime.
+      throw (quote ? mismatch : unavailable)(vault ? 'this site has a vault already' : 'this site has no vault')
+    }
     const ctx = { origin, params, at, policy, vault }
     ctx.quote = quote ?? await take(() => perp.quote({ method, params, vault }))
     return { ...await build(ctx), quote: ctx.quote }
@@ -416,7 +425,7 @@ export function createSeqdexHooks (deps) {
     // transaction is not: it is not sent once the wallet was locked, and never before the state
     // that gets the money back carries both signatures.
     if (operation.kind === 'step') {
-      await perp.commit({ operation, signatures, live })
+      await perp.commit({ operation, signatures, live: () => {} })
       return { filled: String(abs(big(operation.step.fills[0].delta))), state_seq: operation.state.state_seq }
     }
     if (signatures) live()
@@ -430,12 +439,14 @@ export function createSeqdexHooks (deps) {
       need(methodOf(intent.method) === method && typeof intent.origin === 'string' && intent.origin, 'not a request for this hook')
       return { intent, origin: intent.origin, params: snapshot(normalize(method, intent.params)) }
     }
-    const commitmentOf = (origin, params, built) => hash(['seqdex-hooks/1', origin, method, params, built.review, built.operation])
-    // A builder's figures have to make a dialog before one is ever shown.
-    const finish = (origin, params, built) => {
+    // A builder's figures have to make a dialog before one is ever shown. `id` is of one preparation
+    // alone: the same terms prepared again are another commitment, with an expiry of its own.
+    // `terms` is what the two have in common.
+    const finish = (id, origin, params, built) => {
       const review = snapshot(built.review), operation = snapshot(built.operation)
       try { formatSeqdexApproval(method, { page: origin, siteName: 'This site', params, review }) } catch (e) { throw mismatch(e.message) }
-      return { review, operation, commitment: commitmentOf(origin, params, { review, operation }) }
+      const terms = hash([origin, method, params, review, operation])
+      return { review, operation, terms, commitment: hash(['seqdex-hooks/1', id, terms]) }
     }
     function checkStill (rec) {
       need(signedIn() === rec.session, 'the wallet changed')
@@ -447,10 +458,11 @@ export function createSeqdexHooks (deps) {
       const held = signedIn(), at = now()
       const { origin, params } = readIntent(raw)
       const built = await build({ origin, params, at })
-      const { review, commitment } = finish(origin, params, built)
+      const id = toHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))
+      const { review, terms, commitment } = finish(id, origin, params, built)
       const ends = built.quote.expires_at
       need(ends === undefined || Number.isSafeInteger(ends), 'unreadable quote expiry')
-      const rec = { method, origin, params, review, quote: built.quote, session: held, at, expires: Math.min(at + ttlMs, ends ?? Infinity) }
+      const rec = { id, terms, method, origin, params, review, quote: built.quote, session: held, at, expires: Math.min(at + ttlMs, ends ?? Infinity) }
       checkStill(rec)
       for (const [k, r] of pending) if (now() >= r.expires) pending.delete(k)
       pending.set(commitment, rec)
@@ -459,20 +471,22 @@ export function createSeqdexHooks (deps) {
 
     async function signApproved (said, rec) {
       let operation
-      // Nothing is signed in here, so every refusal says so.
+      // Nothing is signed in here. Every refusal says so, except that what is unavailable stays that.
       try {
         need(rec && rec.method === method, 'no such quote')
         const { origin, params } = readIntent(said)
         need(origin === rec.origin && same(params, rec.params) && same(said.review, rec.review), 'the approval is for other terms')
         hex(said.digest, 'approval digest')
         checkStill(rec)
-        const again = finish(origin, params, await build({ origin, params, at: rec.at, quote: rec.quote }))
+        const again = finish(rec.id, origin, params, await build({ origin, params, at: rec.at, quote: rec.quote }))
         need(again.commitment === said.commitment, 'the operation changed')
         operation = again.operation
         checkStill(rec)
       } catch (e) {
-        throw mismatch(e?.message || 'unreadable approval')
+        throw e?.code === 'SEQDEX_UNAVAILABLE' ? e : mismatch(e?.message || 'unreadable approval')
       }
+      // The same quote prepared more than once is still one quote: the other approvals of it end here.
+      for (const [k, r] of pending) if (r.terms === rec.terms) pending.delete(k)
       // From here on only the guard's own refusal, before it first let a signature through, can
       // promise that nothing was signed.
       let passed = false, refusal = null
@@ -489,13 +503,17 @@ export function createSeqdexHooks (deps) {
     }
 
     async function confirm (raw) {
-      let said, rec
+      let said, commitment
       try {
         said = snapshot(raw)
-        rec = pending.get(said.commitment)
+        ;({ commitment } = said)
       } catch { throw mismatch('unreadable approval') }
-      pending.delete(said.commitment)   // a quote is used once, whatever comes of it
-      return inTurn(() => signApproved(said, rec))
+      // Looked up only in its turn, so that the approval before it can have ended this one.
+      return inTurn(() => {
+        const rec = pending.get(commitment)
+        pending.delete(commitment)   // an approval is used once, whatever comes of it
+        return signApproved(said, rec)
+      })
     }
     return { prepare, confirm }
   }
@@ -504,7 +522,7 @@ export function createSeqdexHooks (deps) {
   const readHook = (method, read) => async (raw) => {
     const held = signedIn()
     const intent = snapshot(raw)
-    need(methodOf(intent.method) === method, 'not a request for this hook')
+    need(methodOf(intent.method) === method && typeof intent.origin === 'string' && intent.origin, 'not a request for this hook')
     const out = await read(normalize(method, intent.params), intent.origin)
     need(signedIn() === held, 'the wallet changed')
     return out
