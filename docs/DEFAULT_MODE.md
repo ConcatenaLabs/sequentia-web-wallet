@@ -222,6 +222,9 @@ its own view: the address, New address, Show blinded address, Show xpub, and the
 - **More options**, in this order:
   - "Your payment name is AmberFalcon@sequentiatestnet.com. You can change or remove it in
     Settings." (with a name);
+  - "Or copy the address here. It takes BTC and any Sequentia asset.", the address the code names, by
+    itself, and **Copy address**: for a payer that takes an address and nothing else, such as an
+    exchange's withdrawal form. New code moves it too. Not shown while Confidential is on;
   - **Request a specific amount**: one field, "Amount in BTC (optional)", with a menu beside it of
     what the amount is in (below); with an amount the QR code is the full code for it;
   - **New code**, and **Show full code** (with a name): the full code in the QR code and written

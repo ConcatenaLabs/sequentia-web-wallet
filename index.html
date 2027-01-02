@@ -958,6 +958,10 @@
         <div class="recv-more-toggle hide" id="recvMoreToggle"><button class="quiet" id="btnRecvMore" aria-expanded="false" aria-controls="recvMore">More options</button></div>
         <div id="recvMore" class="hide" style="margin-top:6px">
           <p class="sub hide" id="recvMoreName" style="margin:0 0 10px"></p>
+          <div id="recvBare" class="hide" style="margin:0 0 14px">
+            <p class="sub" id="recvBareTip" style="margin:0 0 6px"></p>
+            <div class="recv-amt-row"><div class="mono" id="recvBareAddr" style="flex:1 1 220px;min-width:0"></div><button class="ghost" id="btnRecvBare" style="flex:0 0 auto"></button></div>
+          </div>
           <label class="lbl hide" id="recvAmtLbl" for="recvAmt">Request a specific amount</label>
           <p id="recvFee" class="sub"></p>
           <div id="recvAmtRow" class="recv-amt-row hide"><input id="recvAmt" class="mono" inputmode="decimal" style="flex:1 1 auto;min-width:0"><select id="recvAsset" style="flex:0 0 auto;width:auto"></select></div>
@@ -9742,6 +9746,10 @@ function recvAssetChoices(){
   let legs=[]; try{ legs = leavesApi && leavesApi.isOpen() ? receivableAssets(leavesApi.info()) : []; }catch{}
   return ['BTC', ...legs];
 }
+// The wallet's address at the index shown, by itself: the same on both chains. Null before the wallet is open.
+function bareAddress(){
+  try{ return String(wollet.address(addrIndex==null?undefined:addrIndex).address().toUnconfidential()); }catch{ return null; }
+}
 function payCodeText(){
   if(!_recvCode) return null;
   if(!_recvArk && btcArk && btcArk.isOpen() && !_recvArkAsk)
@@ -9758,7 +9766,7 @@ function payCodeText(){
     _recvInvAsk = ask.then(inv=>{ _recvInv = { ...inv, sats: asset==='BTC' ? atoms : undefined, asset, atoms }; watchRecvInvoice(_recvInv); })
       .catch(e=>{ _recvInvFailed = key; console.warn('[receive code] invoice:', e?.message??e); }).finally(()=>{ _recvInvAsk = null; renderReceive(); });
   }
-  let address = null; try{ address = String(wollet.address(addrIndex==null?undefined:addrIndex).address().toUnconfidential()); }catch{}
+  const address = bareAddress();
   if(!address) return _recvCode.text;
   const inv = can && mine(_recvInv) ? _recvInv : null;
   // Without an amount, the wallet's payment name, which a Lightning wallet pays in an amount it
@@ -10032,6 +10040,12 @@ function paintRecvSimple(){
   $('btnRecvMore').setAttribute('aria-expanded', String(_recvMore));
   const nm = named ? (lnAddr.display() || lnAddr.address()) : null;
   $('recvMoreName').textContent = nm ? NAME_WORDS.settingsLine(nm) : ''; show('recvMoreName', !!nm);
+  // The address by itself, for whoever takes nothing else (an exchange's withdrawal form): the one the
+  // code names, so New code moves both.
+  const bare = _codeConf ? null : bareAddress();
+  show('recvBare', !!bare);
+  $('recvBareTip').textContent = DEFAULT_WORDS.bareAddress; $('recvBareAddr').textContent = bare || '';
+  $('btnRecvBare').textContent = DEFAULT_WORDS.copyAddress;
   const amount = codeMode && !_codeConf;
   $('recvAmtLbl').style.display = amount ? '' : 'none'; show('recvAmtRow', amount);
   if(amount) paintRecvAmount();
@@ -12653,6 +12667,7 @@ $('btnCopy').onclick=()=>copyToClipboard(nameViewOn() ? nameQrText(lnAddr.addres
 $('btnRecvFull').onclick=()=>{ _showFull=!_showFull; renderReceive(); };
 $('btnRecvMore').onclick=()=>{ _recvMore=!_recvMore; renderReceive(); };
 $('btnRecvNew').onclick=()=> $('btnNewAddr').click();
+$('btnRecvBare').onclick=()=> copyToClipboard($('recvBareAddr').textContent, $('btnRecvBare'));
 $('btnRecvOamp').onclick=()=>{ _recvOamp=!_recvOamp; renderReceive(); if(_recvOamp) try{ $('recvOampCard').scrollIntoView({ block:'nearest', behavior:'smooth' }); }catch{} };
 // New code (New address in developer mode) moves to an address not shown before, within what a
 // restore from the phrase finds (receive-index.js); the code's other parts are made new with it.
