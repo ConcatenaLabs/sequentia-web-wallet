@@ -37,6 +37,7 @@
 // reference-currency hints, and anchor-aware finality copy (never "instant").
 // ---------------------------------------------------------------------------
 
+import { tradeRefusal } from './trade-refusal.js';
 import * as seqob from './seqob.js';
 import * as xcourier from './xcourier.js';
 import { T4_WAIT, testnet4BlockAgeNow, blockAgeText } from './btc-wait.js';
@@ -636,6 +637,40 @@ async function verifyMakerBtcLeg(){
 // retired daemon. On the courier the maker mints the terms and locks its BTC leg
 // inside the session — see driveReverse.)
 
+// Sells through the payment lock (paylock.js) where the page offers it and the maker speaks it: this
+// wallet locks the asset, and the maker pays an ordinary address of its own. Answers 'taken' (under
+// way, or declined by the user), { retry: why } (not with this maker now; nothing was committed) or
+// 'hash' (sell to it the hash-locked way below, over a session of its own).
+function askingCard(text){
+  const w = C.$('xrStepper'); if (!w) return;
+  w.innerHTML = ''; w.classList.toggle('hide', !text);
+  if (text){ const c = C.el('div', 'card'); c.appendChild(C.el('div', 'status', text)); w.appendChild(c); }
+}
+async function sellWithPayLock(q){
+  if (!q.offer || !C.paylock || !(await C.paylock.ready())) return 'hash';
+  const whole = big(offerField(q.offer, 'want_amount', 'wantAmount', 'base_amount', 'baseAmount'));
+  const slice = big(q.seq_amount), pays = proportionalBtcFloor(big(offerField(q.offer, 'offer_amount', 'offerAmount')), slice, whole);
+  if (whole <= 0n || slice <= 0n || slice > whole || pays <= 0n
+      || minSafeBtcReason(slice, whole, pays, DEFAULT_SPEND_FEE_SATS)
+      || minSafeAssetReason(q.market.seq_asset, slice, whole, slice, DEFAULT_SPEND_FEE_SATS)) return 'hash';   // refused there, in its words
+  let s = null;
+  askingCard('Contacting the buyer…');
+  try {
+    s = await xcourier.openWhenFree(() => (C.openCourierSession || xcourier.openCourierSession)(q.offer, slice, ''),
+      () => askingCard('The buyer is finishing another trade. Trying again…'));
+    const r = await C.paylock.takeSell({ session: s, asset: q.market.seq_asset, atoms: slice, sats: pays });
+    askingCard('');
+    if (r.unsupported){ await s.fail('cancelled', 'trading the hash-locked way'); s.close(); return 'hash'; }
+    if (r.declined) s.close();
+    LAST_RQUOTE = null; SWAP = null; renderStepper(); if (C.onExit) C.onExit();
+    return 'taken';
+  } catch (e){
+    try { s && s.close(); } catch {}
+    askingCard('');
+    return { retry: e };
+  }
+}
+
 async function onOpen(){
   const { $ } = C;
   if ($('xrswapErr')) $('xrswapErr').textContent = '';
@@ -651,6 +686,18 @@ async function onOpen(){
   for (let i = 0; i < attempts.length; i++){
     const q = attempts[i];
     const sm = C.assetMeta(q.market.seq_asset);
+    const pl = await sellWithPayLock(q);
+    if (pl === 'taken') return;
+    if (pl.retry){
+      // Never the hash-locked way because this one failed: it is another trade, with other risks,
+      // and is offered only to a maker that says it has no other.
+      if (i < attempts.length - 1) continue;
+      LAST_RQUOTE = null;
+      if (C.onExit) C.onExit();
+      const known = tradeRefusal(pl.retry);
+      if (C.notice) C.notice(C.noteErr((known ? known.text : 'The sale did not start: ' + C.prettyErr(pl.retry)) + ' Nothing was sold.', pl.retry));
+      return;
+    }
     // REVIEW == EXECUTION: for a courier lift, driveReverse pays (and we CLAIM) the FLOOR-proportional BTC for
     // the slice (proportionalBtcFloor), which is what the seller actually receives — NOT the composer's
     // ceil q.btc_amount (a partial can round them apart by up to 1 sat). Show the floor here so the confirm
@@ -676,7 +723,7 @@ async function onOpen(){
       ok.onclick = () => { ok.disabled = true; st.className = 'status'; st.innerHTML = '<span class="spin"></span>Starting the swap…'; resolve(true); };
       const no = modal.querySelector('.ghost'); if (no) no.onclick = () => { modal.remove(); resolve(false); };
     });
-    if (!go) return;   // user cancelled — stop the whole flow
+    if (!go){ LAST_RQUOTE = null; if (C.onExit) C.onExit(); return; }   // user cancelled — stop the whole flow, back to the composer
 
     try {
       modal.remove();

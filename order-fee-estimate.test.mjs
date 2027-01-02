@@ -73,7 +73,7 @@ test('the order review hands the sold and fee assets to the error wording', () =
   const src = readFileSync(new URL('./swap.js', import.meta.url), 'utf8')
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
   assert.match(src, /'Could not place order: ' \+ C\.prettyErr\(e, \{ soldAsset: pay, feeAsset \}\)/)
-  assert.match(html, /function prettyErr\(e, spend\)\{[\s\S]{0,120}balanceShortText\(m, spend\)/)
+  assert.match(html, /function prettyErrWords\(e, spend\)\{[\s\S]{0,120}balanceShortText\(m, spend\)/)
 })
 
 test('a supervised asset is not the default fee beside a blinded coin of the asset paid', () => {

@@ -36,6 +36,10 @@ export const XcType = Object.freeze({
   BtcLegLocked:   'btc_leg_locked',   // reverse: maker locked the BTC leg
   SeqLegFunded:   'seq_leg_funded',   // reverse: taker funded the SEQ leg
   SecretRevealed: 'secret_revealed',  // reverse: maker reveals s after claiming SEQ
+  PayLockTerms:   'pay_lock_terms',   // payment lock (paylock.js): the maker's terms, both directions
+  PayLockAccept:  'pay_lock_accept',  // payment lock: a buying taker accepts them
+  PayLockLocked:  'pay_lock_locked',  // payment lock: the seller locked the asset
+  PayLockClaims:  'pay_lock_claims',  // payment lock: the buyer's signed claims, a courtesy
   Fail:           'fail',
 });
 
@@ -77,12 +81,13 @@ export class CourierSession {
     this.transport.send({ swap_msg: { session_id: this.sessionId, ciphertext: b64encode(sealed) } });
   }
 
-  // recv returns the next XcMsg of type wantType, skipping unknown/out-of-order
+  // recv returns the next XcMsg of type wantType (or of any of several, given an array), skipping unknown/out-of-order
   // messages (the courier is at-least-once-ish and a peer may add courtesy
   // messages). Throws on an XcFail from the peer or on timeout. Mirrors the Go
   // recvXcType.
   async recv(wantType, timeoutMs){
     const deadline = Date.now() + (timeoutMs || 120000);
+    const wanted = Array.isArray(wantType) ? wantType : [wantType];
     let undecryptable = 0, otherTypes = 0, seen = 0;
     for (;;){
       const remaining = deadline - Date.now();
@@ -119,7 +124,7 @@ export class CourierSession {
         // bounds the loop), matching the Go driver's continue-on-open-failure.
         continue;
       }
-      if (xc.type === wantType) return xc;
+      if (wanted.includes(xc.type)) return xc;
       if (xc.type === XcType.Fail) throw new Error('peer failed the lift: ' + (xc.code || '') + ' ' + (xc.message || ''));
       otherTypes++;
       // otherwise skip and keep waiting
@@ -278,6 +283,19 @@ export async function openCourierSession(offer, takeAtoms, feeAsset, opts){
   } catch (e){
     try { ws.close(); } catch {}
     throw e;
+  }
+}
+
+// The relay holds an offer for some fifteen seconds after a taker leaves it, in case that taker comes
+// back: a trade cancelled and placed again meets its own hold. Waits it out instead of failing.
+export async function openWhenFree(open, onWait, { tries = 9, everyMs = 3000 } = {}){
+  for (let i = 1; ; i++){
+    try { return await open(); }
+    catch (e){
+      if (i >= tries || !/lift in progress/i.test(String(e && e.message))) throw e;
+      if (i === 1 && onWait) onWait();
+      await new Promise((r) => setTimeout(r, everyMs));
+    }
   }
 }
 

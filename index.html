@@ -419,6 +419,7 @@
          border-radius:10px;padding:12px 16px;font-size:13.5px;max-width:92vw;box-shadow:0 8px 30px #0008;z-index:60}
   .toast-stack{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;width:max-content;max-width:92vw;z-index:61}
   .toast-stack .toast{position:static;transform:none;max-width:none}
+  .err-more{margin-top:6px;flex:1 0 100%;font-size:12px;color:var(--dim)} .err-more summary{cursor:pointer} .err-more .mono{word-break:break-word;margin:4px 0;user-select:text} .err-more button{padding:2px 10px;font-size:12px;margin:0}
   .toast-stack .toast button{margin-left:12px;padding:3px 12px;font-size:12px}
 
   /* ===== SeqDEX swap composer (the symmetric Pay -> Receive signature) ===== */
@@ -1038,6 +1039,8 @@
     <!-- swap (SeqDEX: one symmetric Pay -> Receive composer; routes to the
          same-chain atomic swap or the cross-chain BTC HTLC wizard automatically) -->
     <section data-panel="swap" class="hide">
+      <!-- BTC trades on the chain under way with the payment lock (paylock-view.js) -->
+      <div id="plSwaps" class="hide"></div>
 
       <!-- user mode: the composer is three inputs and one button (user-composer.js); the rest of
            this tab is developer mode's -->
@@ -1968,6 +1971,10 @@
   // The Bitcoin ark that holds default mode's BTC (btc-ark.js): its server (gRPC-web, same origin)
   // and the Esplora server the wallet reads testnet4 from. A page that sets SEQ_BTC_ARK = null
   // first keeps BTC on the chain and Lightning only.
+  // The payment lock (paylock.js): the completion services this page trades BTC through on the
+  // chain, each { url }, best run by operators who do not know each other. Null: BTC trades on the
+  // chain settle with hash locks only.
+  if(window.SEQ_PAYLOCK === undefined) window.SEQ_PAYLOCK = null;
   // Where Report a problem sends (problem-report.js): Emissio's intake on this site.
   if(window.SEQ_REPORT_URL === undefined) window.SEQ_REPORT_URL = location.origin + '/emissio/api/problem-reports';
   if(window.SEQ_BTC_ARK === undefined) window.SEQ_BTC_ARK = {
@@ -2030,6 +2037,9 @@ import { lnHistoryRows, swapLine as lnSwapLine, railLine as lnRailLine, plainLin
 import { displayPair } from './swap.js';
 import { esc, multiTxTrades, lnTradeHistory, initSwap, renderSwap, scanLostOrders, resumeCrossMakers, resumeCovenantOrders, resumePegIns, resumePegOuts, resumeMixedSwap, resumeSell, resumeBuy, resumeBridged, resumeSubswap, hasBuyInFlight, hasBridgeInFlight, hasSubswapInFlight, companionWollet, applyCompanionUpdate, resetCompanion, setConfidentialReceive, confidentialReceive, logTrade, partitionHidden, setAssetHidden, isAssetHidden, walletTag as swapWalletTag } from './swap.js';
 import { initXswap, renderXswap, fetchXmarkets, fetchXquote, fetchXbook, openFromComposer, hasInFlight } from './xswap.js';
+import { mountPayLock } from './paylock-view.js';
+import { createRecovery } from './paylock-recover.js';
+import { bitcoinSide, sequentiaSide, browserStore, exclusively, feeEstimate, ownSpends } from './paylock-host.js';
 import { initXrswap, fetchRQuote, openReverseFromComposer, hasInFlight as hasReverseInFlight, renderReverse, driveReverse } from './xrswap.js';
 import { initXmaker, startForwardMaker, startReverseMaker, liveMakerOffers, resumeMakerSwaps } from './xmaker.js';
 import { initSeqln, connectDevice as lnConnectDevice, disconnectDevice as lnDisconnect,
@@ -2048,6 +2058,9 @@ import { signMessage, verifyAddress } from './signmessage.js';
 import { accountDescriptors } from './descriptor.js';
 import * as stakeRecords from './stake-records.js';
 import * as idleStake from './idle-stake.js';
+import { createErrorDetails } from './error-details.js';
+import { tradeRefusal } from './trade-refusal.js';
+import { inputText, addressProblem, btcDustOf, INPUT_WORDS } from './input-help.js';
 import { STAKE_WORDS, poolName, formatDate, poolPayout } from './stake-words.js';
 import { mountLeaves, devModeOn, frozenSentence, servedPairs } from './leaves.js';
 import { REPORT_WORDS, REPORT_URL, createErrorLog, buildReport, refusal, sendReport, sentWords } from './problem-report.js';
@@ -2067,7 +2080,7 @@ import { mountArkRail } from './ark-rail.js';
 import { isStaleTipError } from './reorg.js';
 import { makeSiteOrders } from './site-orders.js';
 import { mountUserComposer } from './user-composer.js';
-import { attachChooser, PICKER_WORDS } from './asset-picker.js';
+import { attachChooser, closePicker, PICKER_WORDS } from './asset-picker.js';
 import { mountBtcArk, arkConfig, BTC_WORDS, splitPay, heldBesideBoard, boardSeen, arkRefused } from './btc-ark.js';
 import { dueNow, markRaised, raiseRate, btcChildPlan, SPEED_WORDS } from './speed-up.js';
 import { createEngine as createUserTrade, tradeStateWord, USER_WORDS } from './user-trade.js';
@@ -3062,13 +3075,13 @@ async function btcScan(){
 
 // gather spendable utxos across the full scanned range (same window as btcScan, plus any
 // in-session change index not yet re-scanned), each carrying its signing key
-async function btcGatherUtxos(){
+async function btcGatherUtxos(strict){   // strict: an address that could not be read throws, rather than reading as empty
   const lim = Math.max(btcScanLimit, btcChangeNext+1);
   const jobs=[];
   for(const internal of [false,true]) for(let i=0;i<lim;i++) jobs.push([internal,i]);
   const lists = await Promise.all(jobs.map(async([internal,i])=>{
     const node=btcNode(internal,i); const p=btc.p2wpkh(node.publicKey, btc.TEST_NETWORK);
-    const us=await fetch(`${T4_API}/address/${p.address}/utxo`).then(r=>r.json()).catch(()=>[]);
+    const us=await fetch(`${T4_API}/address/${p.address}/utxo`).then(r=>{ if(strict && !r.ok) throw new Error('the Bitcoin explorer answered '+r.status); return r.json(); }).catch((e)=>{ if(strict) throw e; return []; });
     return us.map(u=>({txid:u.txid, vout:u.vout, value:BigInt(u.value), address:p.address, script:p.script, priv:node.privateKey, confirmed:!!(u.status && u.status.confirmed)}));
   }));
   // A board just sent spends its coins even where the read has not seen it yet.
@@ -4546,7 +4559,7 @@ function renderRoomStepper(host){
   next.onclick=()=>{ if(i<S.length-1){ i++; paint(); } };
   paint();
 }
-function tab(name){
+function tab(name){ closePicker();
   // Receive's Confidential switch is a choice for one payment: it is off again once Receive is left.
   if(name!=='receive'){ _codeConf=false; _showFull=false; _recvMore=false; _recvOamp=false; }
   // The open tab is kept for the browser tab's session: a reload opens on it again.
@@ -5756,7 +5769,7 @@ function userTradeOn(){ return window.SEQ_USER_TRADE !== false; }
 function applyTradeMode({ follow = true } = {}){
   const sec = document.querySelector('section[data-panel="swap"]'); if(!sec) return;
   const user = !devMode() && userTradeOn();
-  for(const c of sec.children){ if(c.id === 'userComposerRoot') c.classList.toggle('hide', !user); else c.classList.toggle('uc-dev-hidden', user); }
+  for(const c of sec.children){ if(c.id === 'userComposerRoot') c.classList.toggle('hide', !user); else if(c.id !== 'plSwaps') c.classList.toggle('uc-dev-hidden', user); }   // swaps under way show in both modes
   if(!user && userComposer) userComposer.suspend();
   if(user && userComposer) userComposer.render();
   // Open trades move on in either mode: a site's trade, or one made before the mode changed, ends
@@ -8426,6 +8439,51 @@ function updateLnMoveBanner(){
     b.remove();
   };
 }
+// The payment lock (paylock.js) over this page's wallet: its coins, its keys and its explorers.
+let payLock = null;
+function startPayLock(){
+  if(payLock){ payLock.stop(); payLock = null; }
+  const conf = window.SEQ_PAYLOCK;
+  if(!conf || !Array.isArray(conf.services) || !conf.services.length || typeof lwk.payLockComplete !== 'function') return;
+  const estimate = feeEstimate(T4_API);
+  payLock = mountPayLock({
+    wasm: lwk, signer: ()=>signer, walletId: walletTag, btcNetwork: 'testnet', services: conf.services,
+    btc: bitcoinSide(T4_API, { gather: ()=>btcGatherUtxos(true), changeAddress: ()=>btcAddr(true, btcChangeNext),
+      usedChange: ()=>{ btcChangeNext++; }, feeRate: async ()=> Math.max(btcFeeRate(), await estimate()) }),
+    seq: sequentiaSide(ESPLORA, { lwk, network: ()=>network, wollet: ()=>wollet, signer: ()=>signer, exclusive: withWollet,
+      ownSpk: ()=>seqLeg.ownDestSpk(), feeRateOf: feeRateFor, feeRate: DEFAULT_FEERATE, policy: ()=>POLICY_HEX,
+      onSent: (tx)=> withWollet(()=>{ try{ keepChange(tx, wollet.applyTransaction(tx)); }catch{} noteOwnTx(tx); }) }),
+    root: ()=>btcRoot, store: browserStore(), exclusive: exclusively, log: (...a)=>console.warn('[paylock]', ...a),
+    host: ()=>$('plSwaps'), el, fmtAtoms, assetMeta, modalRows, toast, logTrade, changed: ()=>{ sync(); },
+    started: ()=>{ for(const id of ['swPayAmt','swRecvAmt']){ const f=$(id); if(f){ f.value=''; f.dispatchEvent(new Event('input',{bubbles:true})); } } },
+  });
+}
+// Sales this wallet made that this browser has no record of: a wallet restored from its phrase, or
+// open on two devices. Looked for after the first sync and every ten minutes (paylock-recover.js).
+const SALES_SEEN = 'swk.sequentia.paylockSeen.';
+let _salesFor = null, _salesAt = 0, _salesBusy = false;
+async function recoverSales(){
+  const pl = payLock, tag = walletTag();
+  if(!pl || !pl.engine.available() || _salesBusy || !btcRoot || (_salesFor === tag && Date.now() - _salesAt < 600_000)) return;
+  _salesBusy = true;
+  try{
+    let seen; try{ seen = new Set(JSON.parse(localStorage.getItem(SALES_SEEN + tag) || '[]')); }catch{ seen = new Set(); }
+    const spends = ownSpends(wollet);
+    if(!spends.length) return;                    // the history is not here yet
+    const n = await pl.recover(createRecovery({ wasm: lwk, btcNetwork: 'testnet', signer: ()=>signer, btc: pl.sides.btc, seq: pl.sides.seq, root: ()=>btcRoot,
+      services: window.SEQ_PAYLOCK.services, ask: pl.engine.ask, ownSpends: ()=>spends, checked: { has: (t)=>seen.has(t), add: (t)=>seen.add(t) },
+      known: ()=> new Set(pl.engine.list().filter(r=>r.wallet === tag && r.lock).map(r=>r.lock.txid + ':' + r.lock.vout)), log: (...a)=>console.warn('[paylock]', ...a) }),
+      ()=> payLock === pl && walletTag() === tag);
+    if(payLock !== pl || walletTag() !== tag) return;
+    _salesFor = tag; _salesAt = Date.now();
+    try{ localStorage.setItem(SALES_SEEN + tag, JSON.stringify([...seen].slice(-5000))); }catch{}
+    if(n) toast(n > 1 ? 'Found ' + n + ' sales under way. They go on by themselves.' : 'Found a sale under way. It goes on by itself.');
+  }catch(e){ console.warn('[paylock] looking for sales:', e?.message ?? e); }
+  finally{ _salesBusy = false; }
+}
+// A purchase confirmed and not yet paid needs this page: the browser asks before it closes.
+window.addEventListener('beforeunload', (e)=>{ if(payLock && payLock.mustStayOpen()){ e.preventDefault(); e.returnValue = ''; } });
+
 // Hand the Swap module everything it needs from the app: the wasm classes, the
 // live wallet/signer/network handles (read fresh via getters so a re-open keeps
 // them current), and the shared UI helpers it must reuse (equal-standing asset
@@ -8450,7 +8508,9 @@ function initSwapTab(){
       return null;
     } catch { return null; }
   }
+  startPayLock();
   initXswap({
+    get paylock(){ return payLock; },         // an asset for BTC with the payment lock, where offered
     // The cross-chain bindings are module-level free functions in the pkg, so
     // they're passed alongside the classes here.
     wasm: { Wollet, Signer, AssetId, Address, Pset, Txid, Transaction,
@@ -8461,7 +8521,7 @@ function initSwapTab(){
     get POLICY(){ return POLICY; }, get POLICY_HEX(){ return POLICY_HEX; },
     get addrIndex(){ return addrIndex; },
     el, $, assetMeta, balObj, fmtAtoms, parseAtoms,
-    refValueStr, attachRefHint, prettyErr, modalRows, toast, sync,
+    refValueStr, attachRefHint, prettyErr, noteErr: errDetails.note, modalRows, toast, sync,
     logTrade,                                 // shared completed-trade history log (W6)
     feeRateFor, DEFAULT_FEERATE, EXCHANGE_RATE_SCALE,   // open-fee-market SEQ-leg claim fee
     btcLeg,                                   // the BTC-leg bridge (testnet4)
@@ -8479,12 +8539,13 @@ function initSwapTab(){
   // explicit output (the seqLeg bridge) and claims the maker's BTC leg with the
   // revealed secret (the btcLeg bridge's claim path).
   initXrswap({
+    get paylock(){ return payLock; },
     wasm: { buildSeqHtlcRedeemScript, buildSeqHtlcRefundTx, Transaction },
     noteOwnTx: noteAppliedOwnTx, withWollet,   // spend-tracking ring + the wollet/client wasm queue
     get wollet(){ return wollet; }, get signer(){ return signer; },
     get network(){ return network; }, get client(){ return client; },
     get addrIndex(){ return addrIndex; },
-    el, $, assetMeta, fmtAtoms, refValueStr, prettyErr, modalRows, toast, sync,
+    el, $, assetMeta, fmtAtoms, refValueStr, prettyErr, noteErr: errDetails.note, modalRows, toast, sync,
     logTrade,                                 // shared completed-trade history log (W6)
     feeRateFor, DEFAULT_FEERATE, EXCHANGE_RATE_SCALE, get POLICY_HEX(){ return POLICY_HEX; }, // open-fee-market refund fee
     btcLeg, seqLeg,                            // the BTC-leg + SEQ-leg bridges
@@ -8754,14 +8815,17 @@ function swapNotice(msg){
   const err=$('swErr'); if(!err) return;
   let n=$('swNotice');
   if(!n){
-    n=el('div','status err'); n.id='swNotice'; n.style.cssText='display:flex;gap:10px;align-items:flex-start';
+    n=el('div','status err'); n.id='swNotice'; n.style.cssText='display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start';
     err.parentNode.insertBefore(n, err);
     for(const id of ['swPayAmt','swRecvAmt']){ const i=$(id); if(i) i.addEventListener('input', ()=>{ const x=$('swNotice'); if(x) x.remove(); }); }
   }
   n.innerHTML='';
-  n.appendChild(el('span','grow', msg));
+  const text=el('span','grow', msg); text.style.cssText='flex:1 1 0;min-width:0'; n.appendChild(text);
   const x=el('button','ghost','×'); x.setAttribute('aria-label','Close'); x.style.cssText='padding:0 8px;line-height:1.4'; x.onclick=()=>n.remove();
   n.appendChild(x);
+  // Said where the order is placed, below the fold on most screens: shown, or it reads as nothing happened.
+  // After the composer has repainted, which moves it.
+  setTimeout(()=>{ if(!n.isConnected || !n.getClientRects().length) return; const r=n.getBoundingClientRect(); if(r.top<0 || r.bottom>innerHeight) n.scrollIntoView({ block:'center' }); }, 600);
 }
 
 // ---------- sync + balance ----------
@@ -8987,6 +9051,7 @@ async function _syncImpl(){
         // again from empty, and that read decides, as every scan does (once per spender: _goneRead).
         if(!update) await readForGoneSpender();
         scanLostOrders().catch(() => {});
+        recoverSales();
         // SWK #118: when a scan takes away a transaction (a send another one replaced), the kit counts
         // its coins as unspent again even when a transaction the wallet holds spends them. Checked at
         // every sync, an update or not (a wallet the page cached with such a coin is read again at its
@@ -10226,8 +10291,13 @@ function balanceShortText(m, spend){
 }
 // The sentence for an error shown where the wallet used to print the raw message (Send, issuance,
 // staking): a shortfall or a node's refusal in words, anything else as it was.
-function plainErr(e){ const m=(e?.message??String(e)); return balanceShortText(m) || nodeRejectText(m) || m; }
-function prettyErr(e, spend){
+function plainErr(e){ const m=(e?.message??String(e)); return errDetails.note(balanceShortText(m) || nodeRejectText(m) || inputText(m) || m, e); }
+// The words for an error, wherever one is shown. What the code said stays behind them, under
+// "Technical details" (error-details.js). Every message is listed in docs/MESSAGES.md.
+const errDetails = createErrorDetails({ version: ()=>pageVersion() });
+errDetails.install(document);
+function prettyErr(e, spend){ return errDetails.note(prettyErrWords(e, spend), e); }
+function prettyErrWords(e, spend){
   const m=(e?.message??String(e));
   { const short=balanceShortText(m, spend); if(short) return short; }
   { const lim=lnLimitRefusal(m, lnLimitReference(seqlnPaymentLimits())); if(lim) return lim; }   // over the device's daily Lightning limit
@@ -10279,6 +10349,9 @@ function prettyErr(e, spend){
     return 'Your hosted Lightning node did not complete that request, so nothing was created. It may still be starting up — try again shortly, or with a smaller amount.';
   if(/lightning-rpc|connection refused|ECONNREFUSED/i.test(m))
     return 'Your Lightning node is not reachable right now, so nothing was sent. Reopen the wallet to reconnect it, then try again.';
+  { const typed=inputText(m); if(typed) return typed; }
+  // An offer that others took, replaced or are taking (trade-refusal.js).
+  { const r=/peer failed|active_amount|lift in progress/i.test(m) && tradeRefusal(m); if(r) return r.text+' Nothing was spent.'; }
   // A maker that refuses says why in plain words of its own (seqdex SealSwapFail).
   { const r=/maker refused: (the maker cannot fund this lift right now|the request does not match the offer|the maker could not co-sign this lift)/.exec(m);
     if(r) return 'The other side declined: '+r[1]+'. This wallet signed nothing, so nothing was traded.'; }
@@ -12497,6 +12570,8 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
     btn.textContent='Preparing…';
     await new Promise(r=>setTimeout(r,16));   // one frame, so 'Preparing…' is painted before the build runs
     const rows=collectRows();
+    // Before the address is read by anything: whose network it is on, in words.
+    for(const r of rows) if(!isOampAsset(r.asset)){ const problem = addressProblem(r.addr); if(problem) throw new Error(problem); }
     // A payment name (lnaddr.js): one of SEQ_LNADDR_DOMAIN is paid at the receive code its wallet
     // gives now, any asset; another service's is paid in BTC at the invoice it makes for the amount.
     // The store is this wallet's, taken before the lookups, and goes only to the review they open.
@@ -12549,7 +12624,7 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       });
       return;
     }
-    for(const r of rows){ const p=recipientProblem(r.addr, r.asset); if(p) throw new Error(p); }
+    for(const r of rows){ const p=recipientProblem(r.addr, r.asset); if(p) throw new Error(p); if(!r.amtS) throw new Error(INPUT_WORDS.noAmount); }
     if(rows.some(r=>isConfidentialAddress(r.addr))){
       const sup = rows.find(r=>assetSupervised(r.asset));
       if(sup) throw new Error(DEFAULT_WORDS.supervisedConfidential(assetMeta(sup.asset).ticker));
@@ -12622,6 +12697,7 @@ $('btnReview').onclick=async()=>{ $('sendErr').textContent='';
       }
       const outputs=rows.map(r=>{ const amount=parseAtoms(r.amtS, 8);
         if(amount<=0n) throw new Error('amount must be greater than zero');
+        const least=btcDustOf(r.addr); if(amount<least) throw new Error(INPUT_WORDS.dust(fmtAtoms(least, 8)));
         return {address:r.addr, amount}; });
       await btcReviewBroadcast(outputs, reset, sendFee ? sendFee.perKvb/1000 : 0, byAddressNote(true), nameHold);
     } else {
@@ -12760,7 +12836,14 @@ async function confirmReveal(){
 $('btnRevealConfirm').onclick=confirmReveal;
 $('revealPass').addEventListener('keydown', (e)=>{ if(e.key==='Enter') confirmReveal(); });
 $('btnRevealCancel').onclick=()=>{ $('revealPass').value=''; $('revealErr').textContent=''; show('revealPassBox', false); $('btnReveal').classList.remove('hide'); };
-$('btnLock').onclick=()=>{ if(confirm('Remove this wallet from the browser? Make sure you have your recovery phrase.')){
+// A purchase needs this browser until its payment is sent; a sale is found again from the phrase.
+function swapUnderWay(){
+  const l = payLock ? payLock.engine.active() : [];
+  return !l.length ? '' : (l.some(s=>s.role==='buyer')
+    ? 'You are buying with BTC right now. Wait until its payment is sent: from then on the swap goes on without this browser, and what you bought, or your BTC, comes to this same phrase.'
+    : 'You have a sale under way. It goes on without this browser: import the same phrase again to follow it.') + '\n\n';
+}
+$('btnLock').onclick=()=>{ if(confirm(swapUnderWay()+'Remove this wallet from the browser? Make sure you have your recovery phrase.')){
   // What the staking steps noted for this wallet's key goes with it (stake-records.js forgetStakeNotes).
   try{ stakeRecords.forgetStakeNotes(localStorage, signer.stakerPublicKey()); }catch{}
   vault.remove(); location.reload(); } };

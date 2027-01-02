@@ -57,6 +57,7 @@
 // identically. The browser path uses C.btcLeg (wired from btc.js in index.html).
 // ---------------------------------------------------------------------------
 
+import { tradeRefusal } from './trade-refusal.js';
 import * as xc from './xcourier.js';       // cross-chain courier transport (order book)
 import { secp256k1 } from './btc.js';      // session key for the swap's reattach credential
 import * as seqob from './seqob.js';        // order-book relay client (fetchBook, base, Crypter)
@@ -535,7 +536,7 @@ async function runForwardCourier(q){
     market: { btc_asset: q.market.btc_asset, seq_asset: q.market.seq_asset, name: q.market.name },
     offer_id: offer.offer_id || offer.offerId,
     maker_pubkey: offer.maker_pubkey || offer.makerPubkey,
-    seq_amount: q.seq_amount, btc_amount: q.btc_amount, fee_btc: 0n, hash_hex: '',
+    seq_amount: q.seq_amount, btc_amount: q.btc_amount, fee_btc: 0n, hash_hex: '', asking: !!C.paylock,
   };
   renderStepper();
   setStepStatus('terms', 'Contacting the maker over the order-book relay…', true);
@@ -581,16 +582,36 @@ async function runForwardCourier(q){
         // and a wait for the CLTV refund. Generated here (not inside the courier) so it can be recorded.
         const sessPriv = (secp256k1.utils && secp256k1.utils.randomSecretKey)
           ? secp256k1.utils.randomSecretKey() : crypto.getRandomValues(new Uint8Array(32));
-        s = await (C.openCourierSession || xc.openCourierSession)(atOffer, atSeq, '', { sessPriv });
+        const open = () => (C.openCourierSession || xc.openCourierSession)(atOffer, atSeq, '', { sessPriv });
+        // Another offer may still be tried: only the last one is worth waiting for.
+        s = i < attempts.length - 1 ? await open() : await xc.openWhenFree(open);
         if (SWAP){
           SWAP.sess_priv = bytesToHexLocal(sessPriv);
           SWAP.session_id = s.sessionId;
           SWAP.relay_url = atOffer.relayUrl || atOffer._relay || null;
         }
         XSESSION = s;
-        await s.send({ type: xc.XcType.TermsRequest });
+        // The payment lock first, where the page offers it and the maker speaks it: the maker locks
+        // the asset, and this wallet pays with an ordinary Bitcoin payment (paylock.js). A maker
+        // without it has answered the same request with its hash-locked terms: those are used below.
+        let hashTerms = null;
+        if (oSeq > 0n && oBtc > 0n && C.paylock && await C.paylock.ready()){
+          const slice = (atSeq > 0n && atSeq < oSeq) ? atSeq : oSeq, pays = proportionalBtcCeil(oBtc, slice, oSeq);
+          const dust = minSafeBtcReason(slice, oSeq, pays, DEFAULT_SPEND_FEE_SATS)
+            || minSafeAssetReason(q.market.seq_asset, slice, oSeq, slice, DEFAULT_SPEND_FEE_SATS);
+          if (dust) throw await abortAmountTooSmall(s, dust);
+          const r = await C.paylock.takeBuy({ session: s, asset: q.market.seq_asset, atoms: slice, sats: pays });
+          if (!r.unsupported){
+            if (r.declined) s.close();
+            SWAP = null; renderStepper(); if (C.onExit) C.onExit();
+            return;
+          }
+          hashTerms = r.reply;
+        }
+        if (SWAP.asking){ delete SWAP.asking; renderStepper(); }
+        if (!hashTerms) await s.send({ type: xc.XcType.TermsRequest });
         setStepStatus('terms', i > 0 ? 'Waiting for the next maker’s terms…' : 'Waiting for the maker’s terms…', true);
-        const terms = await s.recv(xc.XcType.Terms, PRELOCK_TERMS_MS);
+        const terms = hashTerms || await s.recv(xc.XcType.Terms, PRELOCK_TERMS_MS);
 
         // The maker quotes the WHOLE offer in its terms (mirrors the Go maker, xdriver.go:739-748).
         const tSeq = big(pick(terms, 'seq_amount', 'seqAmount'));
@@ -684,11 +705,14 @@ async function runForwardCourier(q){
         break;
       } catch (e){
         lastErr = e; try { s && s.close(); } catch {}   // pre-lock only — nothing spent; fall to the next offer
+        if (e && e.noFunds) break;                      // no other offer changes what this wallet holds
       }
     }
     if (!fq){
-      const tried = attempts.length > 1 ? ` (tried ${attempts.length} resting offers)` : '';
-      const _m = 'No maker completed the handshake' + tried + ': ' + ((lastErr && lastErr.message) || 'no response') + ' Nothing was spent - try again in a moment.';
+      const tried = attempts.length > 1 ? ` (${attempts.length} offers tried)` : '';
+      const known = tradeRefusal(lastErr);
+      const _m = lastErr && lastErr.noFunds ? lastErr.message
+        : C.noteErr((known ? known.text : 'The trade did not start' + tried + ': ' + C.prettyErr(lastErr || 'no response')) + ' Nothing was spent.', lastErr || new Error('no response')).replace(/( Nothing was spent\.)\1$/, '$1');
       if ($('xswapErr')) $('xswapErr').textContent = _m;
       bounceToComposer(_m);
       return;
@@ -1964,6 +1988,8 @@ function renderStepper(){
   if (form) form.classList.add('hide');
   wrap.classList.remove('hide');
   wrap.innerHTML = '';
+  // Which way this trade settles is not known until the maker answers: no steps to show yet.
+  if (SWAP.asking){ const c = el('div', 'card'); c.appendChild(el('div', 'status', 'Contacting the seller…')); wrap.appendChild(c); return; }
 
   const sm = C.assetMeta(SWAP.market.seq_asset);
   const [blabel, bcls] = badge(SWAP.state);

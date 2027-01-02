@@ -103,11 +103,13 @@ export function startEsploraShim({ rpc, port, pools = null }) {
     const tip = await call('getblockcount');
     for (let height = indexed + 1; height <= tip; height++) {
       // The tip can move back while this runs (a rollback): the rest is indexed next time.
-      let hash, b;
-      try { hash = await call('getblockhash', [height]); b = await call('getblock', [hash, 2]); } catch { break; }
+      let hash, b, anchor;
+      try { hash = await call('getblockhash', [height]); b = await call('getblock', [hash, 2]); anchor = anchorOf(await call('getblockheader', [hash])); } catch { break; }
       for (const tx of b.tx) {
         if (!mempoolSeen.has(tx.txid) && !txJson.has(tx.txid)) indexTx(tx);
-        blockOf.set(tx.txid, { height, hash });
+        // A block settles which of two conflicting spends stands, whatever the mempool showed last.
+        tx.vin.forEach((i, n) => { if (i.txid) spentBy.set(`${i.txid}:${i.vout}`, { txid: tx.txid, vin: n }); });
+        blockOf.set(tx.txid, { height, hash, anchor });
       }
       atHeight.set(height, { hash, txids: b.tx.map((t) => t.txid) });
       indexed = height;
@@ -126,9 +128,11 @@ export function startEsploraShim({ rpc, port, pools = null }) {
     }
   }
 
+  // A Sequentia block's Bitcoin anchor, as the explorer reports it; a Bitcoin block has none.
+  function anchorOf(h) { return h.anchorheight != null ? { bitcoin_anchor: { height: h.anchorheight, hash: h.anchorhash } } : {}; }
   const status = (txid) => {
     const b = blockOf.get(txid);
-    return b ? { confirmed: true, block_height: b.height, block_hash: b.hash } : { confirmed: false };
+    return b ? { confirmed: true, block_height: b.height, block_hash: b.hash, ...b.anchor } : { confirmed: false };
   };
   // Only what is still on chain or in the mempool: a mempool tx that was
   // evicted (replaced, or refused at a fork) is forgotten here.
@@ -192,9 +196,10 @@ export function startEsploraShim({ rpc, port, pools = null }) {
       if (p === '/blocks/tip/height') return send(200, String(await call('getblockcount')));
       if ((m = p.match(/^\/block-height\/(\d+)$/))) return send(200, await call('getblockhash', [Number(m[1])]));
       if ((m = p.match(/^\/block\/([0-9a-f]{64})\/header$/))) return send(200, await call('getblockheader', [m[1], false]));
+      if ((m = p.match(/^\/block\/([0-9a-f]{64})\/txids$/))) return json((await call('getblock', [m[1], 1])).tx);
       if ((m = p.match(/^\/block\/([0-9a-f]{64})$/))) {
         const h = await call('getblockheader', [m[1]]);
-        return json({ id: h.hash, height: h.height, mediantime: h.mediantime, timestamp: h.time });
+        return json({ id: h.hash, height: h.height, mediantime: h.mediantime, timestamp: h.time, ...anchorOf(h) });
       }
       if ((m = p.match(/^\/address\/([^/]+)\/utxo$/))) {
         const s = await call('scantxoutset', ['start', [`addr(${m[1]})`]]);
@@ -246,7 +251,7 @@ export function startEsploraShim({ rpc, port, pools = null }) {
     }
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({
-    url: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${server.address().port}`,
     log,
     setRpc: (r) => { rpc = r; },
     failNextPost: (n = 1) => { postsUntilFailure = n; },
